@@ -1,0 +1,14 @@
+{
+  "name": "aimp-bridge-workspace",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "build": "pnpm --filter aimp-bridge build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vitest": "^3.2.7"
+  }
+}

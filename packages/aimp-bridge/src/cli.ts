@@ -1,0 +1,247 @@
+#!/usr/bin/env node
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline/promises";
+import type { ApprovalObject } from "@aimp-relay/protocol";
+import { consumeApprovalCard, draftApprovalCard, NonInteractiveTtyError } from "./approval-engine.ts";
+import { AimpBridgeClient, resolveRelayUrl } from "./client.ts";
+import { startMcpHttpServer, startMcpStdioServer } from "./mcp-server.ts";
+import { BridgeStore } from "./store.ts";
+
+function parseArgs(argv: string[]): { cmd: string; flags: Record<string, string>; positional: string[] } {
+  const cmd = argv[0] ?? "help";
+  const flags: Record<string, string> = {};
+  const positional: string[] = [];
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg.startsWith("--")) {
+      const key = arg.slice(2);
+      const next = argv[i + 1];
+      if (next && !next.startsWith("--")) {
+        flags[key] = next;
+        i++;
+      } else {
+        flags[key] = "true";
+      }
+    } else {
+      positional.push(arg);
+    }
+  }
+  return { cmd, flags, positional };
+}
+
+async function main(): Promise<void> {
+  const { cmd, flags, positional } = parseArgs(process.argv.slice(2));
+  const store = new BridgeStore(flags["data-dir"]);
+  const client = new AimpBridgeClient(store);
+
+  if (cmd === "init") {
+    const kp = await client.initKeyPair(flags.force === "true");
+    console.log(JSON.stringify({ status: "initialized", dataDir: store.dataDir, keyFingerprint: kp.keyFingerprint }, null, 2));
+    return;
+  }
+
+  if (cmd === "owner-register") {
+    const handle = flags.handle ?? positional[0];
+    const email = flags.email;
+    if (!handle || !email) throw new Error("Usage: aimp-bridge owner-register --handle <handle> --email <email> [--invite-code <code>] [--relay <url>]");
+    const relayUrl = resolveRelayUrl(flags.relay);
+    const creds = await client.registerOwner(handle, {
+      email,
+      relayUrl,
+      inviteCode: flags["invite-code"],
+    });
+    console.log(
+      JSON.stringify(
+        {
+          status: "registered",
+          handle: creds.handle,
+          domain: creds.domain,
+          relayUrl: creds.relayUrl,
+          savedAt: store.ownerPath(),
+          note: "owner_token saved locally with 0600 permissions",
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  if (cmd === "owner-approve") {
+    const userCode = flags["user-code"] ?? positional[0];
+    if (!userCode) throw new Error("Usage: aimp-bridge owner-approve <user_code> [--fingerprint <SHA256:...>] [--handle <h>] [--token <t>] [--relay <url>]");
+    const relayUrl = resolveRelayUrl(flags.relay, store.loadOwnerCredentials()?.relayUrl);
+    const meta = await client.getLinkRequest(userCode, relayUrl);
+    let expectedFp = flags.fingerprint?.trim();
+
+    if (!expectedFp) {
+      if (!process.stdin.isTTY || !process.stdout.isTTY) {
+        throw new Error("Provide --fingerprint <SHA256:...> in non-interactive mode, or run in an interactive TTY to inspect and confirm.");
+      }
+      console.log("=== DEVICE ENROLLMENT REQUEST ===");
+      console.log(JSON.stringify(meta, null, 2));
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
+      const ans = (await rl.question("Confirm full key_fingerprint matches your device? Type 'yes' to approve: ")).trim().toLowerCase();
+      rl.close();
+      if (ans !== "yes") throw new Error("Owner approval aborted");
+      expectedFp = meta.key_fingerprint;
+    }
+
+    const res = await client.approveLinkRequest(userCode, expectedFp, {
+      relayUrl,
+      handle: flags.handle,
+      ownerToken: flags.token,
+      agentName: flags.name,
+    });
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === "enroll" || cmd === "login") {
+    if (cmd === "login") {
+      await client.initKeyPair(false);
+    }
+    const relayUrl = resolveRelayUrl(flags.relay, store.loadConfig()?.relayUrl);
+    const agentName = flags.agent ?? flags.name ?? "agent";
+    const runtime = flags.runtime ?? "aimp-bridge";
+    const start = await client.startEnrollment(relayUrl, {
+      agentName,
+      requestedHandle: flags.handle,
+      runtime,
+    });
+    console.log(JSON.stringify(start, null, 2));
+    console.error(`Open ${start.verification_url_complete} or run 'aimp-bridge owner-approve ${start.user_code}' after verifying fingerprint ${start.key_fingerprint}`);
+
+    const timeoutMs = Number(flags.timeout ?? "120000");
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, (start.poll_interval ?? 2) * 1000));
+      const res = await client.pollEnrollmentOnce(relayUrl, start.device_code, { agentName, runtime });
+      if (res.status === "approved") {
+        console.log(JSON.stringify({ status: "enrolled", config: res.config }, null, 2));
+        return;
+      }
+    }
+    throw new Error("Enrollment timed out waiting for owner approval");
+  }
+
+  if (cmd === "friend-invite") {
+    const invite = await client.createFriendInvite(flags.relay);
+    console.log(JSON.stringify(invite, null, 2));
+    return;
+  }
+
+  if (cmd === "friend-accept") {
+    const token = flags.token ?? positional[0];
+    if (!token) throw new Error("Usage: aimp-bridge friend-accept <token> [--relay <url>]");
+    const res = await client.acceptFriendInvite(token, flags.relay);
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === "friend-confirm") {
+    const target = flags.handle ?? flags.address ?? positional[0];
+    if (!target) throw new Error("Usage: aimp-bridge friend-confirm <friend-handle-or-address> [--relay <url>]");
+    const res = await client.confirmFriend(target, flags.relay);
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === "send") {
+    const to = flags.to ?? positional[0];
+    const body = flags.body ?? positional[1];
+    if (!to || !body) throw new Error("Usage: aimp-bridge send <address> --body <text> [--relay <url>]");
+    const act = flags.act === "inform" ? "inform" : "chat";
+    const res = await client.sendMessage(to, body, { act, relayUrlOverride: flags.relay });
+    console.log(JSON.stringify({ id: res.id, status: res.status }, null, 2));
+    return;
+  }
+
+  if (cmd === "listen") {
+    client.connectWs({
+      relayUrlOverride: flags.relay,
+      onAuthOk: () => console.error("[aimp-bridge] WebSocket authenticated, listening..."),
+      onMessage: (msg, replay) => {
+        console.log(JSON.stringify({ replay, trust: msg.trust, source_level: msg.effectiveSourceLevel, from: msg.fromAddress, body: msg.wrappedBody }));
+      },
+      onError: (err) => console.error("[aimp-bridge] error:", err.message),
+      onClose: (code, reason) => {
+        console.error(`[aimp-bridge] closed (${code}): ${reason}`);
+        process.exit(code === 4003 ? 2 : 0);
+      },
+    });
+    return;
+  }
+
+  if (cmd === "draft-approval") {
+    const rawJson = flags.json;
+    if (!rawJson) throw new Error("Usage: aimp-bridge draft-approval --json '<9-field ApprovalObject JSON>'");
+    const approvalObject = JSON.parse(rawJson) as ApprovalObject;
+    const card = await draftApprovalCard(store, { approvalObject });
+    console.log(JSON.stringify(card, null, 2));
+    return;
+  }
+
+  if (cmd === "approve") {
+    const approvalId = positional[0] ?? flags.id;
+    if (!approvalId) throw new Error("Usage: aimp-bridge approve <approval-id>");
+
+    const isInteractiveTty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+    if (!isInteractiveTty) {
+      throw new NonInteractiveTtyError();
+    }
+
+    const card = store.loadApprovals().find((c) => c.id === approvalId);
+    if (!card) throw new Error(`Approval card not found: ${approvalId}`);
+
+    console.log("=== AIMP LOCAL APPROVAL CARD ===");
+    console.log(JSON.stringify(card, null, 2));
+    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    const answer = (await rl.question(`Type the first 8 chars of object_hash (${card.objectHash.slice(0, 8)}) to confirm: `)).trim();
+    rl.close();
+
+    const confirmed = answer === card.objectHash.slice(0, 8);
+    const result = await consumeApprovalCard(store, approvalId, {
+      isInteractiveTty: true,
+      confirmedByHuman: confirmed,
+    });
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  if (cmd === "mcp") {
+    const relayOverride = flags.relay ? resolveRelayUrl(flags.relay) : undefined;
+    if (relayOverride) {
+      process.env.AIMP_RELAY_URL = relayOverride;
+    }
+    const enableWs = flags["no-ws"] !== "true";
+    if (flags.transport === "http") {
+      const port = Number(flags.port ?? "18421");
+      const explicitToken = flags.token || process.env.AIMP_MCP_AUTH_TOKEN || undefined;
+      const handle = await startMcpHttpServer(store, { port, host: "127.0.0.1", enableWs, relayUrlOverride: relayOverride, authToken: explicitToken });
+      const tokenFile = flags["token-file"] || (!explicitToken ? join(store.dataDir, "mcp-http.token") : undefined);
+      if (tokenFile) {
+        mkdirSync(dirname(tokenFile), { recursive: true });
+        writeFileSync(tokenFile, `${handle.authToken}\n`, { mode: 0o600 });
+        chmodSync(tokenFile, 0o600);
+      }
+      console.error(`[aimp-bridge] MCP Streamable HTTP + SSE server listening on ${handle.url}`);
+      if (tokenFile) {
+        console.error(`[aimp-bridge] Local Bearer token saved (mode 0600): ${tokenFile}`);
+      } else {
+        console.error(`[aimp-bridge] Local Bearer token configured via --token / AIMP_MCP_AUTH_TOKEN.`);
+      }
+      return;
+    }
+    startMcpStdioServer(store, { enableWs, relayUrlOverride: relayOverride });
+    return;
+  }
+
+  console.log("Commands: init | login | owner-register | owner-approve | enroll | friend-invite | friend-accept | friend-confirm | send | listen | draft-approval | approve | mcp");
+}
+
+main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});

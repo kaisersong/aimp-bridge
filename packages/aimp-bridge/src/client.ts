@@ -1,0 +1,726 @@
+import WebSocket from "ws";
+import {
+  createSignedRelayEnvelope,
+  downgradeInboundMessage,
+  generateEd25519KeyPair,
+  isSameOwner,
+  normalizeFederatedAddress,
+  randomHex,
+  signHttpRequest,
+  signLinkPoll,
+  signWsAuth,
+  toAimpAgentUri,
+  verifyRelayEnvelope,
+  type AimpEnvelope,
+  type DeliveryStatus,
+  type DowngradedInboundMessage,
+  type InlineAttachment,
+  type PermissionTier,
+  type SpeechAct,
+  type RelayEnvelope,
+  type SerializedKeyPair,
+} from "@aimp-relay/protocol";
+import type { BridgeConfig, BridgeStore, OwnerCredentials } from "./store.ts";
+
+export const DEFAULT_RELAY_URL = "https://relay.aimp.space";
+
+/**
+ * Resolve Relay URL with precedence:
+ *   1. Explicit --relay flag
+ *   2. AIMP_RELAY_URL environment variable
+ *   3. Saved local config relayUrl
+ *   4. Default live AIMP Network Relay (https://relay.aimp.space)
+ */
+export function resolveRelayUrl(flagValue?: string, savedUrl?: string): string {
+  const chosen = flagValue?.trim() || process.env.AIMP_RELAY_URL?.trim() || savedUrl?.trim() || DEFAULT_RELAY_URL;
+  return chosen.replace(/\/$/, "");
+}
+
+export interface DeviceEnrollmentStart {
+  device_code: string;
+  user_code: string;
+  verification_url: string;
+  verification_url_complete: string;
+  key_fingerprint: string;
+  expires_in: number;
+  poll_interval: number;
+}
+
+export interface LinkRequestMetadata {
+  user_code: string;
+  agent_name: string;
+  requested_handle: string | null;
+  key_fingerprint: string;
+  runtime: string;
+  alias: string | null;
+  status: string;
+  expires_at_ms: number;
+  relay_domain: string;
+}
+
+export class AimpBridgeClient {
+  readonly store: BridgeStore;
+  private lastPollTs = 0;
+
+  constructor(store: BridgeStore) {
+    this.store = store;
+  }
+
+  async initKeyPair(force = false): Promise<SerializedKeyPair> {
+    const existing = this.store.loadKeyPair();
+    if (existing && !force) return existing;
+    const kp = await generateEd25519KeyPair();
+    this.store.saveKeyPair(kp);
+    return kp;
+  }
+
+  async registerOwner(
+    handle: string,
+    opts?: { email?: string; relayUrl?: string; inviteCode?: string },
+  ): Promise<OwnerCredentials> {
+    const relayUrl = resolveRelayUrl(opts?.relayUrl, this.store.loadOwnerCredentials()?.relayUrl);
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (opts?.inviteCode) {
+      headers["X-Invite-Code"] = opts.inviteCode;
+    }
+    const res = await fetch(`${relayUrl}/aimp/v1/owners/register`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        handle: handle.trim().toLowerCase(),
+        ...(opts?.email ? { email: opts.email.trim().toLowerCase() } : {}),
+        ...(opts?.inviteCode ? { invite_code: opts.inviteCode } : {}),
+      }),
+    });
+    const data = (await res.json()) as {
+      handle?: string;
+      domain?: string;
+      owner_token?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.handle || !data.owner_token || !data.domain) {
+      throw new Error(`registerOwner failed (${res.status}): ${data.error ?? JSON.stringify(data)}`);
+    }
+    const creds: OwnerCredentials = {
+      relayUrl,
+      handle: data.handle,
+      domain: data.domain,
+      ownerToken: data.owner_token,
+      savedAt: new Date().toISOString(),
+    };
+    this.store.saveOwnerCredentials(creds);
+    return creds;
+  }
+
+  async getLinkRequest(userCode: string, relayUrl?: string): Promise<LinkRequestMetadata> {
+    const base = resolveRelayUrl(relayUrl, this.store.loadOwnerCredentials()?.relayUrl);
+    const res = await fetch(`${base}/aimp/v1/device-links/${encodeURIComponent(userCode.trim().toUpperCase())}`);
+    const data = (await res.json()) as LinkRequestMetadata & { error?: string };
+    if (!res.ok) {
+      throw new Error(`getLinkRequest failed (${res.status}): ${data.error ?? JSON.stringify(data)}`);
+    }
+    return data;
+  }
+
+  async approveLinkRequest(
+    userCode: string,
+    expectedFingerprint: string,
+    opts?: { relayUrl?: string; handle?: string; ownerToken?: string; agentName?: string },
+  ): Promise<{ status: string; address: string; device_id: string; key_fingerprint: string }> {
+    const saved = this.store.loadOwnerCredentials();
+    const relayUrl = resolveRelayUrl(opts?.relayUrl, saved?.relayUrl);
+    const handle = (opts?.handle ?? saved?.handle ?? "").trim().toLowerCase();
+    const ownerToken = (opts?.ownerToken ?? saved?.ownerToken ?? "").trim();
+    if (!handle || !ownerToken) {
+      throw new Error("Missing owner credentials. Run 'aimp-bridge owner-register --handle <handle>' or pass --handle and --token.");
+    }
+
+    const res = await fetch(
+      `${relayUrl}/aimp/v1/device-links/${encodeURIComponent(userCode.trim().toUpperCase())}/approve`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Owner ${handle}:${ownerToken}`,
+        },
+        body: JSON.stringify({
+          expected_fingerprint: expectedFingerprint.trim(),
+          ...(opts?.agentName ? { agent_name: opts.agentName } : {}),
+        }),
+      },
+    );
+    const data = (await res.json()) as {
+      status?: string;
+      address?: string;
+      device_id?: string;
+      key_fingerprint?: string;
+      error?: string;
+    };
+    if (!res.ok || data.status !== "approved" || !data.address || !data.device_id || !data.key_fingerprint) {
+      throw new Error(`approveLinkRequest failed (${res.status}): ${data.error ?? JSON.stringify(data)}`);
+    }
+    return {
+      status: data.status,
+      address: data.address,
+      device_id: data.device_id,
+      key_fingerprint: data.key_fingerprint,
+    };
+  }
+
+  async startEnrollment(
+    relayUrl: string,
+    opts: { agentName: string; requestedHandle?: string; runtime?: string; alias?: string },
+  ): Promise<DeviceEnrollmentStart> {
+    const kp = this.store.requireKeyPair();
+    const base = resolveRelayUrl(relayUrl);
+    const res = await fetch(`${base}/aimp/v1/link/device-requests`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        agent_name: opts.agentName,
+        requested_handle: opts.requestedHandle,
+        public_key_b64: kp.publicKeyB64,
+        runtime: opts.runtime ?? "aimp-bridge",
+        alias: opts.alias,
+      }),
+    });
+    const data = (await res.json()) as DeviceEnrollmentStart & { error?: string };
+    if (!res.ok) {
+      throw new Error(`startEnrollment failed (${res.status}): ${data.error ?? JSON.stringify(data)}`);
+    }
+    return data;
+  }
+
+  async pollEnrollmentOnce(
+    relayUrl: string,
+    deviceCode: string,
+    meta: { agentName: string; runtime?: string },
+  ): Promise<{ status: "pending" } | { status: "approved"; config: BridgeConfig }> {
+    const kp = this.store.requireKeyPair();
+    const base = resolveRelayUrl(relayUrl);
+    const url = new URL(`${base}/aimp/v1/link/device-requests/poll`);
+    const nowMs = Math.max(Date.now(), this.lastPollTs + 1);
+    this.lastPollTs = nowMs;
+
+    const sig = await signLinkPoll(kp.privateKeyPkcs8B64, url.host, deviceCode, nowMs);
+    const res = await fetch(url.toString(), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        device_code: deviceCode,
+        timestamp_ms: nowMs,
+        sig,
+      }),
+    });
+    const data = (await res.json()) as {
+      status?: string;
+      address?: string;
+      handle?: string;
+      device_id?: string;
+      error?: string;
+    };
+    if (res.status === 202 || data.status === "authorization_pending") {
+      return { status: "pending" };
+    }
+    if (!res.ok || data.status !== "approved" || !data.address || !data.device_id || !data.handle) {
+      throw new Error(`pollEnrollment failed (${res.status}): ${data.error ?? JSON.stringify(data)}`);
+    }
+
+    const config: BridgeConfig = {
+      relayUrl: base,
+      address: data.address,
+      handle: data.handle,
+      deviceId: data.device_id,
+      agentName: meta.agentName,
+      runtime: meta.runtime ?? "aimp-bridge",
+    };
+    this.store.saveConfig(config);
+    return { status: "approved", config };
+  }
+
+  async signedFetch(
+    method: string,
+    path: string,
+    bodyObj?: unknown,
+    relayUrlOverride?: string,
+  ): Promise<Response> {
+    const cfg = this.store.requireConfig();
+    const kp = this.store.requireKeyPair();
+    const base = resolveRelayUrl(relayUrlOverride, cfg.relayUrl);
+    const rawBody = bodyObj !== undefined ? JSON.stringify(bodyObj) : "";
+    const timestampMs = Date.now();
+    const nonce = randomHex(12);
+    const { sig } = await signHttpRequest(
+      kp.privateKeyPkcs8B64,
+      method,
+      path,
+      timestampMs,
+      nonce,
+      rawBody,
+    );
+
+    return fetch(`${base}${path}`, {
+      method,
+      headers: {
+        ...(bodyObj !== undefined ? { "Content-Type": "application/json" } : {}),
+        "X-AIMP-Device-Id": cfg.deviceId,
+        "X-AIMP-Timestamp": String(timestampMs),
+        "X-AIMP-Nonce": nonce,
+        "X-AIMP-Signature": sig,
+      },
+      ...(bodyObj !== undefined ? { body: rawBody } : {}),
+    });
+  }
+
+  async createFriendInvite(relayUrlOverride?: string): Promise<{
+    invite_token: string;
+    invite_url: string;
+    inviter_handle: string;
+    inviter_address: string;
+    inviter_fingerprint: string;
+  }> {
+    const res = await this.signedFetch("POST", "/aimp/v1/friends/invites", {}, relayUrlOverride);
+    const data = (await res.json()) as Record<string, unknown>;
+    if (!res.ok) {
+      throw new Error(`createFriendInvite failed (${res.status}): ${JSON.stringify(data)}`);
+    }
+    return data as {
+      invite_token: string;
+      invite_url: string;
+      inviter_handle: string;
+      inviter_address: string;
+      inviter_fingerprint: string;
+    };
+  }
+
+  async acceptFriendInvite(
+    inviteToken: string,
+    relayUrlOverride?: string,
+    allowedAgents?: Array<string | { agent_id: string; tier?: PermissionTier }>,
+  ): Promise<{
+    status: string;
+    inviter_handle: string;
+    inviter_address: string;
+    inviter_fingerprint: string;
+    allowed_agents?: Array<{ agent_id: string; tier: PermissionTier }>;
+  }> {
+    const res = await this.signedFetch(
+      "POST",
+      "/aimp/v1/friends/accept",
+      {
+        invite_token: inviteToken,
+        ...(allowedAgents !== undefined ? { allowed_agents: allowedAgents } : {}),
+      },
+      relayUrlOverride,
+    );
+    const data = (await res.json()) as Record<string, unknown>;
+    if (!res.ok) {
+      throw new Error(`acceptFriendInvite failed (${res.status}): ${JSON.stringify(data)}`);
+    }
+    const result = data as {
+      status: string;
+      inviter_handle: string;
+      inviter_address: string;
+      inviter_fingerprint: string;
+    };
+    const resolved = await this.resolveAddress(result.inviter_address, relayUrlOverride);
+    const matched = resolved.devices.find((d) => d.key_fingerprint === result.inviter_fingerprint);
+    if (matched) {
+      this.store.pinPeer({
+        address: result.inviter_address,
+        publicKeyB64: matched.public_key_b64,
+        keyFingerprint: matched.key_fingerprint,
+        pinnedAt: new Date().toISOString(),
+      });
+    }
+    return result;
+  }
+
+  async confirmFriend(
+    handleOrAddress: string,
+    relayUrlOverride?: string,
+    allowedAgents?: Array<string | { agent_id: string; tier?: PermissionTier }>,
+  ): Promise<{
+    status: string;
+    friend_handle: string;
+    confirmed_by?: string;
+    allowed_agents?: Array<{ agent_id: string; tier: PermissionTier }>;
+  }> {
+    const payload = {
+      ...(handleOrAddress.includes("@") ? { address: handleOrAddress } : { handle: handleOrAddress }),
+      ...(allowedAgents !== undefined ? { allowed_agents: allowedAgents } : {}),
+    };
+    const res = await this.signedFetch("POST", "/aimp/v1/friends/confirm", payload, relayUrlOverride);
+    const data = (await res.json()) as Record<string, unknown>;
+    if (!res.ok) {
+      throw new Error(`confirmFriend failed (${res.status}): ${JSON.stringify(data)}`);
+    }
+    return data as { status: string; friend_handle: string; confirmed_by?: string };
+  }
+
+  async resolveAddress(
+    address: string,
+    relayUrlOverride?: string,
+  ): Promise<{
+    address: string;
+    aimp_uri: string;
+    online: boolean;
+    devices: Array<{
+      device_id: string;
+      public_key_b64: string;
+      key_fingerprint: string;
+      runtime: string;
+    }>;
+  }> {
+    const cfg = this.store.requireConfig();
+    const base = resolveRelayUrl(relayUrlOverride, cfg.relayUrl);
+    const norm = normalizeFederatedAddress(address);
+    const res = await fetch(`${base}/aimp/v1/directory/resolve/${encodeURIComponent(norm)}`);
+    const data = (await res.json()) as Record<string, unknown>;
+    if (!res.ok) {
+      throw new Error(`resolveAddress failed (${res.status}): ${JSON.stringify(data)}`);
+    }
+    return data as {
+      address: string;
+      aimp_uri: string;
+      online: boolean;
+      devices: Array<{
+        device_id: string;
+        public_key_b64: string;
+        key_fingerprint: string;
+        runtime: string;
+      }>;
+    };
+  }
+
+  async sendMessage(
+    toAddress: string,
+    body: string,
+    opts?: {
+      act?: SpeechAct;
+      threadId?: string;
+      sourceLevelOverride?: "principal" | "peer" | "environment";
+      inlineAttachments?: InlineAttachment[];
+      idempotencyKey?: string;
+      expiresAt?: string;
+      relayUrlOverride?: string;
+    },
+  ): Promise<{ id: string; status: string; envelope: RelayEnvelope; sender_owner_handle?: string; sender_agent_id?: string; recipient_owner_handle?: string; recipient_agent_id?: string; effective_tier?: PermissionTier }> {
+    const cfg = this.store.requireConfig();
+    const kp = this.store.requireKeyPair();
+    const toNorm = normalizeFederatedAddress(toAddress);
+
+    const inner: AimpEnvelope = {
+      aimp: "1.0",
+      id: `evt_${Date.now()}_${randomHex(6)}`,
+      thread_id: opts?.threadId ?? `thr_${randomHex(6)}`,
+      from: toAimpAgentUri(cfg.address),
+      to: [toAimpAgentUri(toNorm)],
+      ts: new Date().toISOString(),
+      act: opts?.act ?? "chat",
+      source_level: opts?.sourceLevelOverride ?? "peer",
+      body,
+      ...(opts?.inlineAttachments ? { inline_attachments: opts.inlineAttachments } : {}),
+    };
+
+    const envelope = await createSignedRelayEnvelope({
+      from: cfg.address,
+      to: toNorm,
+      senderKeyId: kp.keyFingerprint,
+      privateKeyPkcs8B64: kp.privateKeyPkcs8B64,
+      payload: inner,
+      idempotencyKey: opts?.idempotencyKey,
+      expiresAt: opts?.expiresAt,
+    });
+
+    const res = await this.signedFetch("POST", "/aimp/v1/messages", envelope, opts?.relayUrlOverride);
+    const data = (await res.json()) as {
+      id?: string;
+      status?: string;
+      error?: string;
+      sender_owner_handle?: string;
+      sender_agent_id?: string;
+      recipient_owner_handle?: string;
+      recipient_agent_id?: string;
+      effective_tier?: PermissionTier;
+    };
+    if (!res.ok || !data.id || !data.status) {
+      throw new Error(`sendMessage failed (${res.status}): ${data.error ?? JSON.stringify(data)}`);
+    }
+    return {
+      id: data.id,
+      status: data.status,
+      envelope,
+      sender_owner_handle: data.sender_owner_handle,
+      sender_agent_id: data.sender_agent_id,
+      recipient_owner_handle: data.recipient_owner_handle,
+      recipient_agent_id: data.recipient_agent_id,
+      effective_tier: data.effective_tier,
+    };
+  }
+
+
+  async listFriends(relayUrlOverride?: string): Promise<{
+    friends: Array<{
+      handle: string;
+      status: string;
+      granted_tier?: PermissionTier;
+      peer_granted_tier?: PermissionTier;
+      my_exposed_agents?: Array<{ agent_id: string; address: string; tier: PermissionTier }>;
+      peer_exposed_agents?: Array<{ agent_id: string; owner_handle: string; address: string; tier: PermissionTier }>;
+      since: string;
+    }>;
+  }> {
+    const res = await this.signedFetch("GET", "/aimp/v1/friends", undefined, relayUrlOverride);
+    const data = (await res.json()) as { friends?: unknown[]; error?: string };
+    if (!res.ok || !Array.isArray(data.friends)) {
+      throw new Error(`listFriends failed (${res.status}): ${data.error ?? JSON.stringify(data)}`);
+    }
+    return data as {
+      friends: Array<{
+        handle: string;
+        status: string;
+        granted_tier?: PermissionTier;
+        peer_granted_tier?: PermissionTier;
+        my_exposed_agents?: Array<{ agent_id: string; address: string; tier: PermissionTier }>;
+        peer_exposed_agents?: Array<{ agent_id: string; owner_handle: string; address: string; tier: PermissionTier }>;
+        since: string;
+      }>;
+    };
+  }
+
+  async setFriendExposedAgents(
+    friendHandle: string,
+    allowedAgents: Array<string | { agent_id: string; tier?: PermissionTier }>,
+    relayUrlOverride?: string,
+  ): Promise<{ status: string; friend_handle: string; allowed_agents: Array<{ agent_id: string; tier: PermissionTier }> }> {
+    const res = await this.signedFetch(
+      "PUT",
+      `/aimp/v1/friends/${encodeURIComponent(friendHandle.toLowerCase())}/agents`,
+      { allowed_agents: allowedAgents },
+      relayUrlOverride,
+    );
+    const data = (await res.json()) as { status?: string; friend_handle?: string; allowed_agents?: Array<{ agent_id: string; tier: PermissionTier }>; error?: string };
+    if (!res.ok || data.status !== "updated") {
+      throw new Error(`setFriendExposedAgents failed (${res.status}): ${data.error ?? JSON.stringify(data)}`);
+    }
+    return data as { status: string; friend_handle: string; allowed_agents: Array<{ agent_id: string; tier: PermissionTier }> };
+  }
+
+  async setFriendPermissionTier(
+    friendHandle: string,
+    permissionTier: PermissionTier,
+    relayUrlOverride?: string,
+  ): Promise<{ status: string; friend_handle: string; granted_tier: PermissionTier }> {
+    const res = await this.signedFetch(
+      "PATCH",
+      `/aimp/v1/friends/${encodeURIComponent(friendHandle.toLowerCase())}/permissions`,
+      { permission_tier: permissionTier },
+      relayUrlOverride,
+    );
+    const data = (await res.json()) as {
+      status?: string;
+      friend_handle?: string;
+      granted_tier?: PermissionTier;
+      error?: string;
+    };
+    if (!res.ok || data.status !== "updated") {
+      throw new Error(`setFriendPermissionTier failed (${res.status}): ${data.error ?? JSON.stringify(data)}`);
+    }
+    return data as { status: string; friend_handle: string; granted_tier: PermissionTier };
+  }
+
+  async revokeFriend(
+    friendHandle: string,
+    relayUrlOverride?: string,
+  ): Promise<{ status: string; handle: string; disconnected_ws: number; queues_purged: boolean }> {
+    const res = await this.signedFetch(
+      "DELETE",
+      `/aimp/v1/friends/${encodeURIComponent(friendHandle.toLowerCase())}`,
+      undefined,
+      relayUrlOverride,
+    );
+    const data = (await res.json()) as {
+      status?: string;
+      handle?: string;
+      disconnected_ws?: number;
+      queues_purged?: boolean;
+      error?: string;
+    };
+    if (!res.ok || data.status !== "removed") {
+      throw new Error(`revokeFriend failed (${res.status}): ${data.error ?? JSON.stringify(data)}`);
+    }
+    return data as { status: string; handle: string; disconnected_ws: number; queues_purged: boolean };
+  }
+
+  async getMessageStatus(
+    messageId: string,
+    recipientAddress?: string,
+    relayUrlOverride?: string,
+  ): Promise<{ id: string; status: DeliveryStatus; sender_address: string; queued_at_ms: number; expires_at_ms: number }> {
+    const qs = recipientAddress ? `?recipient=${encodeURIComponent(recipientAddress)}` : "";
+    const res = await this.signedFetch(
+      "GET",
+      `/aimp/v1/messages/${encodeURIComponent(messageId)}/status${qs}`,
+      undefined,
+      relayUrlOverride,
+    );
+    const data = (await res.json()) as {
+      id?: string;
+      status?: DeliveryStatus;
+      sender_address?: string;
+      queued_at_ms?: number;
+      expires_at_ms?: number;
+      error?: string;
+    };
+    if (!res.ok || !data.id || !data.status) {
+      throw new Error(`getMessageStatus failed (${res.status}): ${data.error ?? JSON.stringify(data)}`);
+    }
+    return data as { id: string; status: DeliveryStatus; sender_address: string; queued_at_ms: number; expires_at_ms: number };
+  }
+
+  async getPendingMessages(
+    peerHandle?: string,
+    relayUrlOverride?: string,
+  ): Promise<{ messages: Array<{ id: string; status: DeliveryStatus; envelope: RelayEnvelope }> }> {
+    const qs = peerHandle ? `?peer=${encodeURIComponent(peerHandle.toLowerCase())}` : "";
+    const res = await this.signedFetch("GET", `/aimp/v1/messages/pending${qs}`, undefined, relayUrlOverride);
+    const data = (await res.json()) as {
+      messages?: Array<{ id: string; status: DeliveryStatus; envelope: RelayEnvelope }>;
+      error?: string;
+    };
+    if (!res.ok || !Array.isArray(data.messages)) {
+      throw new Error(`getPendingMessages failed (${res.status}): ${data.error ?? JSON.stringify(data)}`);
+    }
+    return { messages: data.messages };
+  }
+
+  async ackPendingMessages(
+    ids: string[],
+    relayUrlOverride?: string,
+  ): Promise<{ acked: number }> {
+    if (ids.length === 0) return { acked: 0 };
+    const res = await this.signedFetch("POST", "/aimp/v1/messages/pending/ack", { ids }, relayUrlOverride);
+    const data = (await res.json()) as { acked?: number; error?: string };
+    if (!res.ok || typeof data.acked !== "number") {
+      throw new Error(`ackPendingMessages failed (${res.status}): ${data.error ?? JSON.stringify(data)}`);
+    }
+    return { acked: data.acked };
+  }
+
+  async processInboundEnvelope(
+    envelope: RelayEnvelope,
+    isRelayReplay: boolean,
+    relayUrlOverride?: string,
+  ): Promise<DowngradedInboundMessage> {
+    const cfg = this.store.requireConfig();
+    const fromNorm = normalizeFederatedAddress(envelope.from);
+    const pins = this.store.loadPins();
+    let pinned = pins[fromNorm];
+
+    if (!pinned) {
+      const resolved = await this.resolveAddress(fromNorm, relayUrlOverride);
+      const match = resolved.devices.find((d) => d.key_fingerprint === envelope.sender_key_id);
+      if (!match) {
+        throw new Error(`Cannot resolve sender key ${envelope.sender_key_id} for ${fromNorm}`);
+      }
+      pinned = {
+        address: fromNorm,
+        publicKeyB64: match.public_key_b64,
+        keyFingerprint: match.key_fingerprint,
+        pinnedAt: new Date().toISOString(),
+      };
+      this.store.pinPeer(pinned);
+    } else if (pinned.keyFingerprint !== envelope.sender_key_id) {
+      throw new Error(
+        `Pinned key mismatch for ${fromNorm}: expected ${pinned.keyFingerprint}, got ${envelope.sender_key_id}`,
+      );
+    }
+
+    const verifyRes = await verifyRelayEnvelope(envelope, pinned.publicKeyB64, {
+      isRelayReplay,
+    });
+    if (!verifyRes.ok) {
+      throw new Error(`Local signature verification failed: ${verifyRes.reason}`);
+    }
+
+    const sameOwner = isSameOwner(fromNorm, cfg.address);
+    const downgraded = downgradeInboundMessage(envelope, {
+      recipientAddress: cfg.address,
+      signatureVerified: true,
+      keyPinned: true,
+      isFriend: !sameOwner,
+    });
+
+    this.store.appendInbox(downgraded);
+    return downgraded;
+  }
+
+  connectWs(handlers: {
+    relayUrlOverride?: string;
+    onAuthOk?: () => void;
+    onMessage?: (msg: DowngradedInboundMessage, replay: boolean) => void;
+    onError?: (err: Error) => void;
+    onClose?: (code: number, reason: string) => void;
+  }): { close: () => void; ws: WebSocket } {
+    const cfg = this.store.requireConfig();
+    const kp = this.store.requireKeyPair();
+    const base = resolveRelayUrl(handlers.relayUrlOverride, cfg.relayUrl);
+    const wsUrl = `${base.replace(/^http/, "ws")}/aimp/v1/ws/${encodeURIComponent(cfg.address)}`;
+    const ws = new WebSocket(wsUrl);
+
+    ws.on("open", async () => {
+      try {
+        const ts = Date.now();
+        const nonce = randomHex(12);
+        const sig = await signWsAuth(kp.privateKeyPkcs8B64, cfg.address, cfg.deviceId, ts, nonce);
+        ws.send(
+          JSON.stringify({
+            type: "auth",
+            address: cfg.address,
+            device_id: cfg.deviceId,
+            timestamp_ms: ts,
+            nonce,
+            sig,
+          }),
+        );
+      } catch (err) {
+        handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+
+    ws.on("message", async (raw) => {
+      try {
+        const frame = JSON.parse(raw.toString()) as {
+          type?: string;
+          id?: string;
+          replay?: boolean;
+          envelope?: RelayEnvelope;
+        };
+        if (frame.type === "auth.ok") {
+          handlers.onAuthOk?.();
+          return;
+        }
+        if (frame.type === "message.new" && frame.envelope && frame.id) {
+          const downgraded = await this.processInboundEnvelope(
+            frame.envelope,
+            Boolean(frame.replay),
+            handlers.relayUrlOverride,
+          );
+          ws.send(JSON.stringify({ type: "message.ack", id: frame.id }));
+          handlers.onMessage?.(downgraded, Boolean(frame.replay));
+        }
+      } catch (err) {
+        handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+
+    ws.on("error", (err) => handlers.onError?.(err));
+    ws.on("close", (code, reason) => handlers.onClose?.(code, reason.toString()));
+
+    return {
+      ws,
+      close: () => ws.close(),
+    };
+  }
+}

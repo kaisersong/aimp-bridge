@@ -1,0 +1,51 @@
+{
+  "name": "aimp-bridge",
+  "version": "0.1.0",
+  "description": "Local Ed25519 bridge, CLI, and 4-tool MCP + MCP Event server for AIMP Network (aimp.space)",
+  "license": "MIT",
+  "homepage": "https://aimp.space",
+  "keywords": [
+    "aimp",
+    "mcp",
+    "agent",
+    "ed25519",
+    "kteam",
+    "relay"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "bin": {
+    "aimp-bridge": "./dist/cli.js",
+    "kteam-aimp": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "pnpm build && pnpm typecheck && pnpm test"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@aimp-relay/protocol": "workspace:*",
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.14",
+    "esbuild": "^0.25.0"
+  }
+}
