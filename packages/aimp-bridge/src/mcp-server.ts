@@ -142,6 +142,7 @@ export interface JsonRpcNotification {
 export interface AimpMcpEventPayload {
   event_id: string;
   envelope_id: string;
+  thread_id?: string;
   from: string;
   to: string;
   sender_key_id: string;
@@ -160,6 +161,7 @@ export interface AimpMcpEventPayload {
 export function formatInboxEntry(msg: DowngradedInboundMessage): Omit<AimpMcpEventPayload, "event_id" | "replay"> {
   return {
     envelope_id: msg.envelopeId,
+    ...(/^[A-Za-z0-9_-]{1,128}$/.test(msg.inner.thread_id) ? {thread_id:msg.inner.thread_id} : {}),
     from: msg.fromAddress,
     to: msg.toAddress,
     sender_key_id: msg.senderKeyId,
@@ -554,9 +556,10 @@ export async function handleMcpRequest(
         if (sync && store.loadConfig()) {
           const client = new AimpBridgeClient(store);
           // M2: Pass undefined for peerHandle (arg 1) and trustedRelayUrl for arg 2, then ACK processed IDs
-          const pending = await client.getPendingMessages(undefined, trustedRelayUrl);
+          const pending = await client.getPendingMessages(undefined, trustedRelayUrl, {reconcileStored: true});
           const ackIds: string[] = [];
           for (const item of pending.messages) {
+            if (item.status !== "waiting" && item.status !== "delivered") continue;
             const processed = await client.processInboundEnvelope(item.envelope, true, trustedRelayUrl);
             runtimeState?.eventBus.publishInbound(processed, true);
             ackIds.push(item.id);

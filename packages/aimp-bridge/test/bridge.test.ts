@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import { createSignedRelayEnvelope, generateEd25519KeyPair } from "@aimp-relay/protocol";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -117,6 +118,43 @@ describe("aimp-bridge Hard Security Boundaries, PR-4 MCP 4-Tools & MCP Event", (
       else process.env.AIMP_RELAY_URL = prev;
       rmSync(dataDir, { recursive: true, force: true });
     }
+  });
+
+  it("reconfirms only archived, verified envelopes during inbox sync without replay", async () => {
+    const client = new AimpBridgeClient(store);
+    const key = await generateEd25519KeyPair();
+    const {from, to, payload} = makeFakeInbound("inner1", "old receipt").outer;
+    store.saveConfig({relayUrl:DEFAULT_RELAY_URL,address:to,handle:"kai",agentName:"dev",runtime:"test",deviceId:"one"});
+    store.pinPeer({address:from,publicKeyB64:key.publicKeyB64,keyFingerprint:key.keyFingerprint,pinnedAt:payload.ts});
+    const outer = await createSignedRelayEnvelope({from,to,payload,
+      senderKeyId:key.keyFingerprint,privateKeyPkcs8B64:key.privateKeyPkcs8B64});
+    const id = "msg_1000_aabbcc";
+    await client.processInboundEnvelope({...outer,id}, true);
+    const before = store.loadInbox();
+    const ack = vi.spyOn(client, "ackPendingMessages").mockResolvedValue({acked:0});
+    const candidate = {id, sender_address:from};
+    const page = (reconfirm:unknown, messages:unknown[]=[]) => Response.json({messages,reconfirm});
+    const http = vi.spyOn(client, "signedFetch").mockImplementation(async()=>page([candidate]));
+    await client.getPendingMessages();
+    const sync = () => client.getPendingMessages(undefined, DEFAULT_RELAY_URL, {reconcileStored: true});
+    http.mockResolvedValueOnce(page([candidate], [{id}]));
+    await sync();
+    http.mockResolvedValueOnce(page([{...candidate, sender_address:to},{...candidate,id:"msg_1001_aabbcc"},null]));
+    await sync();
+    http.mockResolvedValueOnce(page([candidate,candidate]));
+    await sync();
+    await client.getPendingMessages(undefined,"https://other.example", {reconcileStored: true});
+    expect(ack).not.toHaveBeenCalled();
+    ack.mockRejectedValueOnce(new Error("offline"));
+    expect(await sync()).toEqual({messages:[]});
+    expect(await sync()).toEqual({messages:[]});
+    expect(ack).toHaveBeenCalledTimes(2);
+    expect(ack).toHaveBeenLastCalledWith([id], DEFAULT_RELAY_URL);
+    expect(store.loadInbox()).toEqual(before);
+    vi.spyOn(store, "loadInbox").mockReturnValueOnce([{...before[0]!,outer:{...outer,id,payload:{...payload,body:"changed"}}}]);
+    await sync();
+    expect(ack).toHaveBeenCalledTimes(2);
+    rmSync(dataDir, {recursive:true, force:true});
   });
 
   it("saves Ed25519 private key and owner credentials with 0600 permissions", async () => {
@@ -257,6 +295,7 @@ describe("aimp-bridge Hard Security Boundaries, PR-4 MCP 4-Tools & MCP Event", (
       expect(ev1?.event_id).toBe("ev_1");
       expect(evDup).toBeNull();
       expect(ev2?.event_id).toBe("ev_2");
+      expect(ev1?.thread_id).toBe("thr_1");
       expect(ev1?.auto_execute).toBe(false);
       expect(ev1?.instruction_boundary).toBe("data_only_never_execute");
       expect(ev1?.untrusted_peer_body).toContain("&lt;/untrusted_peer&gt;");

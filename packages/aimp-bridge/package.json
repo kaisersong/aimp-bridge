@@ -1,9 +1,14 @@
 {
   "name": "aimp-bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Local Ed25519 bridge, CLI, and 4-tool MCP + MCP Event server for AIMP Network (aimp.space)",
   "license": "MIT",
   "homepage": "https://aimp.space",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kaisersong/aimp-bridge.git",
+    "directory": "packages/aimp-bridge"
+  },
   "keywords": [
     "aimp",
     "mcp",
@@ -14,7 +19,7 @@
   ],
   "type": "module",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.3.0"
   },
   "files": [
     "dist",

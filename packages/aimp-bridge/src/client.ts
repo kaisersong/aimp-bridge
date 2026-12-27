@@ -1,3 +1,4 @@
+import type { PermissionAction, PermissionRequest } from "./permissions.ts";
 import WebSocket from "ws";
 import {
   createSignedRelayEnvelope,
@@ -22,7 +23,15 @@ import {
 } from "@aimp-relay/protocol";
 import type { BridgeConfig, BridgeStore, OwnerCredentials } from "./store.ts";
 
+type EnrollmentCheck = (config: BridgeConfig, keyFingerprint: string) => boolean;
+
 export const DEFAULT_RELAY_URL = "https://relay.aimp.space";
+
+export class MessageSubmissionError extends Error {
+  constructor(readonly status: number, readonly code: string) {
+    super(`sendMessage failed (${status}): ${code}`);
+  }
+}
 
 /**
  * Resolve Relay URL with precedence:
@@ -58,6 +67,28 @@ export interface LinkRequestMetadata {
   relay_domain: string;
 }
 
+export interface OwnerLink {
+  id: string;
+  status: "pending" | "active";
+  requester: string;
+  expires_at: number | null;
+}
+
+export interface FriendDirectory {
+  own_agents?: Array<{agent_id: string; address: string; tier: "L3"}>;
+  friends: Array<{
+    handle: string;
+    status: string;
+    owner_link?: OwnerLink;
+    permission_requests?: PermissionRequest[];
+    granted_tier?: PermissionTier;
+    peer_granted_tier?: PermissionTier;
+    my_exposed_agents?: Array<{ agent_id: string; address: string; tier: PermissionTier }>;
+    peer_exposed_agents?: Array<{ agent_id: string; owner_handle: string; address: string; tier: PermissionTier }>;
+    since: string;
+  }>;
+}
+
 export class AimpBridgeClient {
   readonly store: BridgeStore;
   private lastPollTs = 0;
@@ -74,9 +105,20 @@ export class AimpBridgeClient {
     return kp;
   }
 
+  async requestEmailCode(handle:string, email:string, relayUrl?:string, inviteCode?:string):Promise<string> {
+    const base=resolveRelayUrl(relayUrl,this.store.loadOwnerCredentials()?.relayUrl);
+    const res=await fetch(base+"/aimp/v1/users/email-code",{
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({handle,email,invite_code:inviteCode}),
+    });
+    const data=await res.json() as {challenge_id?:string;error?:string};
+    if(!res.ok||!data.challenge_id) throw new Error(data.error??"email_delivery_unavailable");
+    return data.challenge_id;
+  }
+
   async registerOwner(
     handle: string,
-    opts?: { email?: string; relayUrl?: string; inviteCode?: string },
+    opts?: { email?: string; relayUrl?: string; inviteCode?: string; challenge_id?:string;email_code?:string },
   ): Promise<OwnerCredentials> {
     const relayUrl = resolveRelayUrl(opts?.relayUrl, this.store.loadOwnerCredentials()?.relayUrl);
     const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -88,6 +130,7 @@ export class AimpBridgeClient {
       headers,
       body: JSON.stringify({
         handle: handle.trim().toLowerCase(),
+        challenge_id:opts?.challenge_id,email_code:opts?.email_code,
         ...(opts?.email ? { email: opts.email.trim().toLowerCase() } : {}),
         ...(opts?.inviteCode ? { invite_code: opts.inviteCode } : {}),
       }),
@@ -243,9 +286,14 @@ export class AimpBridgeClient {
     path: string,
     bodyObj?: unknown,
     relayUrlOverride?: string,
+    checkEnrollment?: EnrollmentCheck,
   ): Promise<Response> {
     const cfg = this.store.requireConfig();
     const kp = this.store.requireKeyPair();
+    // Compare the exact identity used below, before sending any signed headers.
+    if (checkEnrollment && !checkEnrollment(cfg, kp.keyFingerprint)) {
+      throw new Error("enrollment_changed");
+    }
     const base = resolveRelayUrl(relayUrlOverride, cfg.relayUrl);
     const rawBody = bodyObj !== undefined ? JSON.stringify(bodyObj) : "";
     const timestampMs = Date.now();
@@ -260,6 +308,8 @@ export class AimpBridgeClient {
     );
 
     return fetch(`${base}${path}`, {
+      redirect: "error",
+      signal: AbortSignal.timeout(30000),
       method,
       headers: {
         ...(bodyObj !== undefined ? { "Content-Type": "application/json" } : {}),
@@ -375,7 +425,9 @@ export class AimpBridgeClient {
     const cfg = this.store.requireConfig();
     const base = resolveRelayUrl(relayUrlOverride, cfg.relayUrl);
     const norm = normalizeFederatedAddress(address);
-    const res = await fetch(`${base}/aimp/v1/directory/resolve/${encodeURIComponent(norm)}`);
+    const res = await fetch(`${base}/aimp/v1/directory/resolve/${encodeURIComponent(norm)}`, {
+      signal: AbortSignal.timeout(30_000),
+    });
     const data = (await res.json()) as Record<string, unknown>;
     if (!res.ok) {
       throw new Error(`resolveAddress failed (${res.status}): ${JSON.stringify(data)}`);
@@ -402,6 +454,8 @@ export class AimpBridgeClient {
       sourceLevelOverride?: "principal" | "peer" | "environment";
       inlineAttachments?: InlineAttachment[];
       idempotencyKey?: string;
+      // Persist this identity only for retries of the same logical delivery.
+      retryIdentity?: { nonce: string; timestamp: string };
       expiresAt?: string;
       relayUrlOverride?: string;
     },
@@ -412,11 +466,11 @@ export class AimpBridgeClient {
 
     const inner: AimpEnvelope = {
       aimp: "1.0",
-      id: `evt_${Date.now()}_${randomHex(6)}`,
+      id: opts?.retryIdentity ? `evt_${opts.retryIdentity.nonce}` : `evt_${Date.now()}_${randomHex(6)}`,
       thread_id: opts?.threadId ?? `thr_${randomHex(6)}`,
       from: toAimpAgentUri(cfg.address),
       to: [toAimpAgentUri(toNorm)],
-      ts: new Date().toISOString(),
+      ts: opts?.retryIdentity?.timestamp ?? new Date().toISOString(),
       act: opts?.act ?? "chat",
       source_level: opts?.sourceLevelOverride ?? "peer",
       body,
@@ -430,11 +484,12 @@ export class AimpBridgeClient {
       privateKeyPkcs8B64: kp.privateKeyPkcs8B64,
       payload: inner,
       idempotencyKey: opts?.idempotencyKey,
+      nonce: opts?.retryIdentity?.nonce,
       expiresAt: opts?.expiresAt,
     });
 
     const res = await this.signedFetch("POST", "/aimp/v1/messages", envelope, opts?.relayUrlOverride);
-    const data = (await res.json()) as {
+    const data = (await res.json().catch(() => null)) as {
       id?: string;
       status?: string;
       error?: string;
@@ -443,9 +498,9 @@ export class AimpBridgeClient {
       recipient_owner_handle?: string;
       recipient_agent_id?: string;
       effective_tier?: PermissionTier;
-    };
-    if (!res.ok || !data.id || !data.status) {
-      throw new Error(`sendMessage failed (${res.status}): ${data.error ?? JSON.stringify(data)}`);
+    } | null;
+    if (!res.ok || typeof data?.id !== "string" || !data.id || typeof data.status !== "string" || !data.status) {
+      throw new MessageSubmissionError(res.status, data?.error ?? "invalid_receipt");
     }
     return {
       id: data.id,
@@ -460,33 +515,23 @@ export class AimpBridgeClient {
   }
 
 
-  async listFriends(relayUrlOverride?: string): Promise<{
-    friends: Array<{
-      handle: string;
-      status: string;
-      granted_tier?: PermissionTier;
-      peer_granted_tier?: PermissionTier;
-      my_exposed_agents?: Array<{ agent_id: string; address: string; tier: PermissionTier }>;
-      peer_exposed_agents?: Array<{ agent_id: string; owner_handle: string; address: string; tier: PermissionTier }>;
-      since: string;
-    }>;
-  }> {
-    const res = await this.signedFetch("GET", "/aimp/v1/friends", undefined, relayUrlOverride);
+  async changePermission(input:PermissionAction):Promise<{id?:string;status:string}>{
+    const response=await this.signedFetch("POST","/aimp/v1/permission-requests",input);
+    const result=await response.json() as {id?:string;status:string;error?:string};
+    if(!response.ok) throw new Error(`changePermission failed (${response.status}): ${result.error}`);
+    return result;
+  }
+
+  async listFriends(relayUrlOverride?: string, checkEnrollment?: EnrollmentCheck): Promise<FriendDirectory> {
+    const res = await this.signedFetch("GET", "/aimp/v1/friends", undefined, relayUrlOverride, checkEnrollment);
     const data = (await res.json()) as { friends?: unknown[]; error?: string };
+    if (checkEnrollment && (res.status !== 200 || data.error !== undefined)) {
+      throw new Error("invalid_friend_snapshot");
+    }
     if (!res.ok || !Array.isArray(data.friends)) {
       throw new Error(`listFriends failed (${res.status}): ${data.error ?? JSON.stringify(data)}`);
     }
-    return data as {
-      friends: Array<{
-        handle: string;
-        status: string;
-        granted_tier?: PermissionTier;
-        peer_granted_tier?: PermissionTier;
-        my_exposed_agents?: Array<{ agent_id: string; address: string; tier: PermissionTier }>;
-        peer_exposed_agents?: Array<{ agent_id: string; owner_handle: string; address: string; tier: PermissionTier }>;
-        since: string;
-      }>;
-    };
+    return data as FriendDirectory;
   }
 
   async setFriendExposedAgents(
@@ -582,17 +627,54 @@ export class AimpBridgeClient {
   async getPendingMessages(
     peerHandle?: string,
     relayUrlOverride?: string,
+    {reconcileStored = false}: {reconcileStored?: boolean} = {},
   ): Promise<{ messages: Array<{ id: string; status: DeliveryStatus; envelope: RelayEnvelope }> }> {
+    const account = reconcileStored ? this.store.requireConfig() : undefined;
     const qs = peerHandle ? `?peer=${encodeURIComponent(peerHandle.toLowerCase())}` : "";
     const res = await this.signedFetch("GET", `/aimp/v1/messages/pending${qs}`, undefined, relayUrlOverride);
     const data = (await res.json()) as {
       messages?: Array<{ id: string; status: DeliveryStatus; envelope: RelayEnvelope }>;
+      reconfirm?: unknown;
       error?: string;
     };
     if (!res.ok || !Array.isArray(data.messages)) {
       throw new Error(`getPendingMessages failed (${res.status}): ${data.error ?? JSON.stringify(data)}`);
     }
+    if (account && Array.isArray(data.reconfirm) && data.reconfirm.length && data.reconfirm.length <= 100) {
+      // Receipt repair is independent of receiving the current page. A lost
+      // ACK will be requested again, without replaying an inbox event or turn.
+      await this.reconfirmStored(account, data.reconfirm, data.messages.map(m => m.id), relayUrlOverride)
+        .catch(() => undefined);
+    }
     return { messages: data.messages };
+  }
+
+  private async reconfirmStored(account: BridgeConfig, candidates: unknown[], queued: string[], override?: string) {
+    const base = resolveRelayUrl(override, account.relayUrl);
+    if (base !== account.relayUrl.replace(/\/$/, "")) return;
+    const blocked = new Set(queued);
+    const wanted = new Map<string, string>();
+    for (const item of candidates) {
+      if (!item || typeof item !== "object") continue;
+      const {id, sender_address} = item as Record<string, unknown>;
+      if (typeof id !== "string" || !/^msg_[0-9]+_[a-z0-9]+$/.test(id) || id.length > 128) continue;
+      if (wanted.has(id)) blocked.add(id);
+      if (typeof sender_address === "string") wanted.set(id, sender_address);
+    }
+    const pins = this.store.loadPins();
+    const ids: string[] = [];
+    for (const {envelopeId: id, fromAddress, toAddress, outer} of this.store.loadInbox()) {
+      if (blocked.has(id) || !wanted.has(id) || wanted.get(id) !== fromAddress || toAddress !== account.address ||
+          outer.id !== id || outer.from !== fromAddress || outer.to !== account.address) continue;
+      const pin = pins[fromAddress];
+      if (!pin || pin.keyFingerprint !== outer.sender_key_id) continue;
+      const result = await verifyRelayEnvelope(outer, pin.publicKeyB64, {isRelayReplay:true});
+      if (result.ok) ids.push(id);
+      blocked.add(id);
+    }
+    const current = this.store.requireConfig();
+    if (ids.length && current.address === account.address && current.deviceId === account.deviceId &&
+        current.relayUrl === account.relayUrl) await this.ackPendingMessages(ids, base);
   }
 
   async ackPendingMessages(
@@ -695,6 +777,7 @@ export class AimpBridgeClient {
           type?: string;
           id?: string;
           replay?: boolean;
+          delivery_status?: DeliveryStatus;
           envelope?: RelayEnvelope;
         };
         if (frame.type === "auth.ok") {
@@ -702,6 +785,7 @@ export class AimpBridgeClient {
           return;
         }
         if (frame.type === "message.new" && frame.envelope && frame.id) {
+          if (frame.delivery_status === "held_for_review" || frame.delivery_status === "expired") return;
           const downgraded = await this.processInboundEnvelope(
             frame.envelope,
             Boolean(frame.replay),

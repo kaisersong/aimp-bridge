@@ -52,10 +52,10 @@ export class BridgeStore {
   readonly dataDir: string;
   readonly keysDir: string;
 
-  constructor(dataDir?: string) {
+  constructor(dataDir?: string, { create = true } = {}) {
     this.dataDir = dataDir ?? process.env.AIMP_BRIDGE_DATA_DIR ?? join(homedir(), ".aimp-bridge");
     this.keysDir = join(this.dataDir, "keys");
-    mkdirSync(this.keysDir, { recursive: true });
+    if (create) mkdirSync(this.keysDir, { recursive: true });
   }
 
   private readJson<T>(filePath: string, fallback: T): T {

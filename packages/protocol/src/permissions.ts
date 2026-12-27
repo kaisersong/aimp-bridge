@@ -79,7 +79,7 @@ export interface PermissionGateDecision {
  */
 export function evaluatePermissionGate(
   tier: PermissionTier,
-  inner: AimpEnvelope,
+  inner: Pick<AimpEnvelope, "act" | "payload">,
   opts?: { isSameOwner?: boolean },
 ): PermissionGateDecision {
   const isSameOwner = opts?.isSameOwner === true;

@@ -1,4 +1,13 @@
 #!/usr/bin/env node
+import { textTurn } from "./text-turn.ts";
+import { promptEmailCode, verifyEmailCli } from "./verify-email.ts";
+import { owner } from "./owner.ts";
+import { rules } from "./rules.ts";
+import { service } from "./service.ts";
+import { autoReply } from "./auto-reply.ts";
+import { runTextTurn } from "./xiaok-turn.ts";
+import { permissions } from "./permissions.ts";
+import { preflightCli } from "./preflight.ts";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -31,10 +40,25 @@ function parseArgs(argv: string[]): { cmd: string; flags: Record<string, string>
 }
 
 async function main(): Promise<void> {
+  if (process.argv[2] === "preflight") return preflightCli(process.argv.slice(3));
   const { cmd, flags, positional } = parseArgs(process.argv.slice(2));
+  if (cmd === "text-turn") return textTurn();
+  if (cmd === "internal-text-turn" && process.send) {
+    process.once("message", async body => {
+      if (typeof body !== "string") process.exit(1);
+      try { process.send!(await runTextTurn(positional[0]!, body)); }
+      catch (err) { process.send!({failure:err instanceof Error ? err.name : "error"}); }
+    });
+    return;
+  }
   const store = new BridgeStore(flags["data-dir"]);
   const client = new AimpBridgeClient(store);
 
+  if (cmd === "owner-verify-email") return verifyEmailCli(store.requireOwnerCredentials());
+  if (cmd === "owner") return owner(client, positional, flags);
+  if (cmd === "rules") return rules(client, positional, flags);
+  if (cmd === "service") return service(client,positional[0],flags);
+  if (cmd === "auto-reply") return autoReply(client, flags);
   if (cmd === "init") {
     const kp = await client.initKeyPair(flags.force === "true");
     console.log(JSON.stringify({ status: "initialized", dataDir: store.dataDir, keyFingerprint: kp.keyFingerprint }, null, 2));
@@ -46,7 +70,11 @@ async function main(): Promise<void> {
     const email = flags.email;
     if (!handle || !email) throw new Error("Usage: aimp-bridge owner-register --handle <handle> --email <email> [--invite-code <code>] [--relay <url>]");
     const relayUrl = resolveRelayUrl(flags.relay);
+    if(!process.stdin.isTTY) throw new Error("请在交互终端完成邮箱验证");
+    const challenge_id=await client.requestEmailCode(handle,email,relayUrl,flags["invite-code"]);
+    const email_code=await promptEmailCode(handle);
     const creds = await client.registerOwner(handle, {
+      challenge_id,email_code,
       email,
       relayUrl,
       inviteCode: flags["invite-code"],
@@ -126,6 +154,10 @@ async function main(): Promise<void> {
     throw new Error("Enrollment timed out waiting for owner approval");
   }
 
+  if (cmd === "permissions") {
+    return permissions(client, store.requireConfig().address.split("@")[1]!.split(".")[0]!, positional, flags.reason);
+  }
+
   if (cmd === "friend-invite") {
     const invite = await client.createFriendInvite(flags.relay);
     console.log(JSON.stringify(invite, null, 2));
@@ -135,7 +167,7 @@ async function main(): Promise<void> {
   if (cmd === "friend-accept") {
     const token = flags.token ?? positional[0];
     if (!token) throw new Error("Usage: aimp-bridge friend-accept <token> [--relay <url>]");
-    const res = await client.acceptFriendInvite(token, flags.relay);
+    const res = await client.acceptFriendInvite(token, flags.relay, flags.share ? [flags.share] : undefined);
     console.log(JSON.stringify(res, null, 2));
     return;
   }
@@ -143,7 +175,7 @@ async function main(): Promise<void> {
   if (cmd === "friend-confirm") {
     const target = flags.handle ?? flags.address ?? positional[0];
     if (!target) throw new Error("Usage: aimp-bridge friend-confirm <friend-handle-or-address> [--relay <url>]");
-    const res = await client.confirmFriend(target, flags.relay);
+    const res = await client.confirmFriend(target, flags.relay, flags.share ? [flags.share] : undefined);
     console.log(JSON.stringify(res, null, 2));
     return;
   }
@@ -238,7 +270,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.log("Commands: init | login | owner-register | owner-approve | enroll | friend-invite | friend-accept | friend-confirm | send | listen | draft-approval | approve | mcp");
+  console.log("Commands: init | login | owner-register | owner-verify-email | owner-approve | enroll | friend-invite | friend-accept | friend-confirm | permissions | preflight | owner | rules | text-turn | service | auto-reply | send | listen | draft-approval | approve | mcp");
 }
 
 main().catch((err) => {
