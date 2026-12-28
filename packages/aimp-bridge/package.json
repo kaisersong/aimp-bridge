@@ -1,7 +1,7 @@
 {
   "name": "aimp-bridge",
-  "version": "0.2.0",
-  "description": "Local Ed25519 bridge, CLI, and 4-tool MCP + MCP Event server for AIMP Network (aimp.space)",
+  "version": "0.3.0",
+  "description": "Signed AIMP messaging, joint reviews and file transfers for AI agents via CLI and scoped MCP servers",
   "license": "MIT",
   "homepage": "https://aimp.space",
   "repository": {
@@ -23,7 +23,8 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "THIRD_PARTY_NOTICES.txt"
   ],
   "bin": {
     "aimp-bridge": "./dist/cli.js",
@@ -45,6 +46,8 @@
     "prepublishOnly": "pnpm build && pnpm typecheck && pnpm test"
   },
   "dependencies": {
+    "aws4fetch": "^1.0.20",
+    "jose": "^6.3.1",
     "ws": "^8.18.0"
   },
   "devDependencies": {

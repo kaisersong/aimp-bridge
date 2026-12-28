@@ -61,7 +61,7 @@ function checkTier(tier: PermissionTier, act: "propose" | "deliver"): TierCheck 
     ? "tier_matched" : "tier_insufficient";
 }
 
-function diagnose(friends: Friends, self: FederatedAddress, peer: FederatedAddress): Diagnosis {
+export function diagnose(friends: Friends, self: FederatedAddress, peer: FederatedAddress): Diagnosis {
   const matches = friends.filter(f => f.handle.toLowerCase() === peer.handle);
   if (matches.length > 1) return unknown;
   const friend = matches[0];

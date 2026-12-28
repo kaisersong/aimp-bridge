@@ -13,6 +13,7 @@ import {
   toAimpAgentUri,
   verifyRelayEnvelope,
   type AimpEnvelope,
+  type ArtifactRef,
   type DeliveryStatus,
   type DowngradedInboundMessage,
   type InlineAttachment,
@@ -453,7 +454,9 @@ export class AimpBridgeClient {
       threadId?: string;
       sourceLevelOverride?: "principal" | "peer" | "environment";
       inlineAttachments?: InlineAttachment[];
+      fileNotice?: { artifact: ArtifactRef; token: string };
       idempotencyKey?: string;
+      checkEnrollment?: EnrollmentCheck;
       // Persist this identity only for retries of the same logical delivery.
       retryIdentity?: { nonce: string; timestamp: string };
       expiresAt?: string;
@@ -463,6 +466,8 @@ export class AimpBridgeClient {
     const cfg = this.store.requireConfig();
     const kp = this.store.requireKeyPair();
     const toNorm = normalizeFederatedAddress(toAddress);
+    const notice = opts?.fileNotice;
+    if (notice && (opts.act !== "deliver" || opts.inlineAttachments)) throw Error("invalid_file_notice");
 
     const inner: AimpEnvelope = {
       aimp: "1.0",
@@ -475,6 +480,7 @@ export class AimpBridgeClient {
       source_level: opts?.sourceLevelOverride ?? "peer",
       body,
       ...(opts?.inlineAttachments ? { inline_attachments: opts.inlineAttachments } : {}),
+      ...(notice ? { artifacts: [notice.artifact], payload: { aimp_file_v1: notice.token } } : {}),
     };
 
     const envelope = await createSignedRelayEnvelope({
@@ -488,7 +494,7 @@ export class AimpBridgeClient {
       expiresAt: opts?.expiresAt,
     });
 
-    const res = await this.signedFetch("POST", "/aimp/v1/messages", envelope, opts?.relayUrlOverride);
+    const res = await this.signedFetch("POST", "/aimp/v1/messages", envelope, opts?.relayUrlOverride, opts?.checkEnrollment);
     const data = (await res.json().catch(() => null)) as {
       id?: string;
       status?: string;

@@ -1,11 +1,15 @@
 #!/usr/bin/env node
+import { fileCli } from "./file-cli.ts";
+import { friendShares } from "./friend-shares.ts";
+import { jointCli, JointSession } from "./joint.ts";
+import { collab } from "./collab-policy.ts";
 import { textTurn } from "./text-turn.ts";
 import { promptEmailCode, verifyEmailCli } from "./verify-email.ts";
 import { owner } from "./owner.ts";
 import { rules } from "./rules.ts";
 import { service } from "./service.ts";
 import { autoReply } from "./auto-reply.ts";
-import { runTextTurn } from "./xiaok-turn.ts";
+import { runTextTurn, runCollaborationTurn } from "./xiaok-turn.ts";
 import { permissions } from "./permissions.ts";
 import { preflightCli } from "./preflight.ts";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
@@ -25,6 +29,7 @@ function parseArgs(argv: string[]): { cmd: string; flags: Record<string, string>
     const arg = argv[i]!;
     if (arg.startsWith("--")) {
       const key = arg.slice(2);
+      if (["collab","joint","mcp"].includes(cmd) && (key in flags || !key)) throw Error("参数不可重复");
       const next = argv[i + 1];
       if (next && !next.startsWith("--")) {
         flags[key] = next;
@@ -40,14 +45,18 @@ function parseArgs(argv: string[]): { cmd: string; flags: Record<string, string>
 }
 
 async function main(): Promise<void> {
+  if (process.argv[2] === "files") return fileCli(process.argv.slice(3));
   if (process.argv[2] === "preflight") return preflightCli(process.argv.slice(3));
   const { cmd, flags, positional } = parseArgs(process.argv.slice(2));
   if (cmd === "text-turn") return textTurn();
   if (cmd === "internal-text-turn" && process.send) {
-    process.once("message", async body => {
-      if (typeof body !== "string") process.exit(1);
-      try { process.send!(await runTextTurn(positional[0]!, body)); }
-      catch (err) { process.send!({failure:err instanceof Error ? err.name : "error"}); }
+    process.once("message", async input => {
+      try {
+        if (typeof input === "string") process.send!(await runTextTurn(positional[0]!, input));
+        else if (input && typeof input==="object" && "kind" in input && "body" in input && input.kind === "collaboration" && typeof input.body === "string") {
+          process.send!(await runCollaborationTurn(positional[0]!,input.body,update=>process.send!(update)));
+        } else process.exit(1);
+      } catch { process.send!({failure:true}); }
     });
     return;
   }
@@ -55,6 +64,8 @@ async function main(): Promise<void> {
   const client = new AimpBridgeClient(store);
 
   if (cmd === "owner-verify-email") return verifyEmailCli(store.requireOwnerCredentials());
+  if (cmd === "joint") return jointCli(client,positional,flags);
+  if (cmd === "collab") return collab(client, positional, flags);
   if (cmd === "owner") return owner(client, positional, flags);
   if (cmd === "rules") return rules(client, positional, flags);
   if (cmd === "service") return service(client,positional[0],flags);
@@ -166,16 +177,16 @@ async function main(): Promise<void> {
 
   if (cmd === "friend-accept") {
     const token = flags.token ?? positional[0];
-    if (!token) throw new Error("Usage: aimp-bridge friend-accept <token> [--relay <url>]");
-    const res = await client.acceptFriendInvite(token, flags.relay, flags.share ? [flags.share] : undefined);
+    if (!token) throw new Error("Usage: aimp-bridge friend-accept <token> [--share <agent>]... [--relay <url>]");
+    const res = await client.acceptFriendInvite(token, flags.relay, friendShares(process.argv.slice(3)));
     console.log(JSON.stringify(res, null, 2));
     return;
   }
 
   if (cmd === "friend-confirm") {
     const target = flags.handle ?? flags.address ?? positional[0];
-    if (!target) throw new Error("Usage: aimp-bridge friend-confirm <friend-handle-or-address> [--relay <url>]");
-    const res = await client.confirmFriend(target, flags.relay, flags.share ? [flags.share] : undefined);
+    if (!target) throw new Error("Usage: aimp-bridge friend-confirm <friend-handle-or-address> [--share <agent>]... [--relay <url>]");
+    const res = await client.confirmFriend(target, flags.relay, friendShares(process.argv.slice(3)));
     console.log(JSON.stringify(res, null, 2));
     return;
   }
@@ -243,6 +254,19 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "mcp") {
+    if (Object.keys(flags).some(k => k.startsWith("file"))) {
+      if (flags.files !== "true" || positional.length || Object.keys(flags).some(k => !["files","data-dir","no-ws"].includes(k)))
+        throw Error("mcp --files [--data-dir DIR] requires local stdio and the enrolled Relay");
+      startMcpStdioServer(store, {files:true, enableWs:false});
+      return;
+    }
+    if (flags.joint!==undefined) {
+      if (positional.length || Object.keys(flags).some(k=>!["joint","data-dir","no-ws"].includes(k)))
+        throw Error("mcp --joint ID [--data-dir DIR] requires local stdio and the enrolled Relay");
+      startMcpStdioServer(store,{enableWs:false,joint:new JointSession(client,flags.joint)});
+      return;
+    }
+    if (Object.keys(flags).some(k=>k.startsWith("joint"))) throw Error("Use --joint ID");
     const relayOverride = flags.relay ? resolveRelayUrl(flags.relay) : undefined;
     if (relayOverride) {
       process.env.AIMP_RELAY_URL = relayOverride;
@@ -270,7 +294,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.log("Commands: init | login | owner-register | owner-verify-email | owner-approve | enroll | friend-invite | friend-accept | friend-confirm | permissions | preflight | owner | rules | text-turn | service | auto-reply | send | listen | draft-approval | approve | mcp");
+  console.log("Commands: init | login | owner-register | owner-verify-email | owner-approve | enroll | friend-invite | friend-accept | friend-confirm | permissions | preflight | files | owner | rules | collab | joint | text-turn | service | auto-reply | send | listen | draft-approval | approve | mcp");
 }
 
 main().catch((err) => {

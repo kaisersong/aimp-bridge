@@ -7,10 +7,11 @@ import { MessageSubmissionError, resolveRelayUrl, type AimpBridgeClient } from "
 import { redactOutboundSecrets } from "./security.ts";
 import { authorization, defaultRule, type Rule } from "./rules.ts";
 import { dispatchAimpTask } from "./dispatch.ts";
+import { Collaboration, isCollaboration, type CollaborationTurn } from "./collaboration.ts";
 import { xiaokTurn } from "./xiaok-turn.ts";
 
 type Policy = { from: string; since: number; until: number };
-type Turn = (body: string) => Promise<string>;
+type Turn = CollaborationTurn;
 type Delivery = {
   answer: string;
   ruleId?: string;
@@ -35,11 +36,15 @@ export class AutoReply {
   readonly dir: string;
   private failures = 0;
   private readonly enrollment: string;
+  private readonly collaboration: Collaboration;
   constructor(readonly client: AimpBridgeClient, readonly policy: Policy, readonly turn: Turn,
     private readonly enabled: () => boolean = () => true,
     private readonly rules?: () => Rule[]) {
     this.self = client.store.requireConfig().address;
     this.enrollment = this.currentEnrollment();
+    // A standalone auto-reply invocation never inherits the installed service's group.
+    this.collaboration = new Collaboration(client,turn,()=>Boolean(this.rules) && this.enabled() &&
+      this.currentEnrollment()===this.enrollment && Date.now()<this.policy.until);
     this.dir = join(client.store.dataDir, "auto-reply");
     mkdirSync(this.dir, {recursive:true, mode:0o700});
     const rulesOnly = !policy.from && !!rules;
@@ -94,6 +99,7 @@ export class AutoReply {
   }
 
   async process(e: RelayEnvelope) {
+    if (isCollaboration(e)) return false;
     const p = e.payload;
     if (e.to !== this.self || p?.act !== "propose" || p.aimp!=="1.0" || p.source_level!=="peer" ||
         Object.keys(p).sort().join(",")!==textKeys || typeof p.ts!=="string" ||
@@ -254,7 +260,17 @@ export class AutoReply {
       if (status !== "waiting" && status !== "delivered") continue;
       seen.add(envelope.sig);
       try {
-        if (envelope.payload?.act === "deliver") {
+        if (isCollaboration(envelope)) {
+          if (envelope.id===id && await this.collaboration.receive(envelope)) stored.push(id);
+          else if (messages.length>=100 && envelope.id===id && envelope.to===this.self) {
+            // A full page of unsupported versions must not block ordinary mail.
+            // This only archives verified data. Every turn rechecks group access.
+            await this.client.processInboundEnvelope(envelope,true);
+            if (this.client.store.loadInbox().some(({outer:m})=>m.id===id && m.sig===envelope.sig &&
+                m.payload_hash===envelope.payload_hash && m.from===envelope.from && m.to===this.self))
+              stored.push(id);
+          }
+        } else if (envelope.payload?.act === "deliver") {
           if (await this.receiveDelivery(id, envelope, messages.length >= 100)) stored.push(id);
         } else if (await this.process(envelope)) {
           // A lost ACK never puts an already submitted reply back in the outbox.
@@ -269,6 +285,8 @@ export class AutoReply {
       } catch { log("review_required",{id}); }
     }
     if (stored.length) await this.client.ackPendingMessages(stored);
+    // Also progresses peer drafts and reviews saved by a different inbox consumer.
+    await this.collaboration.advance();
     // Another local MCP consumer may already have persisted and acknowledged this proposal.
     for (const {outer} of this.client.store.loadInbox()) {
       if (seen.has(outer.sig) || outer.payload?.act!=="propose") continue;
@@ -287,9 +305,9 @@ export async function autoReply(client:AimpBridgeClient, flags:Record<string,str
   const dist = flags["xiaok-dist"]??"";
   if ((policy.from || !rules || dist) && (!isAbsolute(dist) || !existsSync(join(dist,"ai/agent.js"))))
     throw new Error("provide --xiaok-dist ABSOLUTE_PATH");
-  const service = new AutoReply(client,policy,body=>{
+  const service = new AutoReply(client,policy,(body,context)=>{
     if (!dist) throw Error("missing xiaok installation");
-    return xiaokTurn(dist,body);
+    return xiaokTurn(dist,body,undefined,context);
   },enabled,rules);
   log("listening",{...policy, address:service.self,pid:process.pid});
   while (Date.now() < policy.until && enabled()) {
