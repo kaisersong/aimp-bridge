@@ -1,3 +1,4 @@
+import metadata from "../package.json" with { type: "json" };
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { createSignedRelayEnvelope, generateEd25519KeyPair } from "@aimp-relay/protocol";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
@@ -172,6 +173,11 @@ describe("aimp-bridge Hard Security Boundaries, PR-4 MCP 4-Tools & MCP Event", (
     });
     expect(statSync(store.ownerPath()).mode & 0o777).toBe(0o600);
     rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it("reports the installed package version during MCP initialization", async () => {
+    const init = await handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "initialize" }, store);
+    expect(init.result).toMatchObject({ serverInfo: { name: "aimp-bridge-mcp", version: metadata.version } });
   });
 
   it("RL-04: MCP tools/list exposes EXACT 4 tools [aimp_list_contacts, aimp_send, aimp_inbox, aimp_status]", async () => {

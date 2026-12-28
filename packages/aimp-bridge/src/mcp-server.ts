@@ -1,7 +1,8 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createInterface } from "node:readline";
-import type { DowngradedInboundMessage } from "@aimp-relay/protocol";
+import metadata from "../package.json" with { type: "json" };
+import { hasDuplicateJsonKeys, type DowngradedInboundMessage } from "@aimp-relay/protocol";
 import { AimpBridgeClient, resolveRelayUrl } from "./client.ts";
 import {
   ALLOWED_MCP_SEND_ACTS,
@@ -12,6 +13,8 @@ import {
   wrapDowngradedInbound,
 } from "./security.ts";
 import type { BridgeStore } from "./store.ts";
+import { callFileTool, fileError, fileTools } from "./file-mcp.ts";
+import { jointTools, type JointSession } from "./joint.ts";
 
 /**
  * MCP Server Tool Registry (RL-04 + H2 + H3).
@@ -290,6 +293,8 @@ export class AimpEventBus {
 }
 
 export interface McpRuntimeState {
+  files?: boolean;
+  joint?: JointSession;
   wsConnected: boolean;
   lastWsError?: string;
   eventBus: AimpEventBus;
@@ -304,6 +309,17 @@ export async function handleMcpRequest(
 ): Promise<JsonRpcResponse> {
   const id = req.id ?? null;
 
+  const joint=runtimeState?.joint;
+  const files = runtimeState?.files;
+  const isolated = files ? "files" : joint ? "joint" : undefined;
+  if (isolated && req.method==="initialize") {
+    return {jsonrpc:"2.0",id,result:{protocolVersion:"2024-11-05",capabilities:{tools:{}},
+      serverInfo: { name: "aimp-bridge-" + isolated, version: metadata.version }}};
+  }
+  if (isolated && req.method.startsWith("resources/")) {
+    return req.method==="resources/list"?{jsonrpc:"2.0",id,result:{resources:[]}}:
+      {jsonrpc:"2.0",id,error:{code:-32601,message:isolated + "_session_has_no_shared_resources"}};
+  }
   if (req.method === "initialize") {
     return {
       jsonrpc: "2.0",
@@ -320,7 +336,7 @@ export async function handleMcpRequest(
             },
           },
         },
-        serverInfo: { name: "aimp-bridge-mcp", version: "0.1.0-phase1" },
+        serverInfo: { name: "aimp-bridge-mcp", version: metadata.version },
       },
     };
   }
@@ -333,7 +349,7 @@ export async function handleMcpRequest(
     return {
       jsonrpc: "2.0",
       id,
-      result: { tools: MCP_TOOLS },
+      result: { tools: files ? fileTools : joint ? jointTools : MCP_TOOLS },
     };
   }
 
@@ -423,6 +439,34 @@ export async function handleMcpRequest(
 
     const trustedRelayUrl = runtimeState?.relayUrlOverride;
 
+    if (files) {
+      if (req.jsonrpc !== "2.0" || (typeof id !== "number" && typeof id !== "string")) {
+        return {jsonrpc:"2.0", id, error:{code:-32600, message:"file_call_requires_request_id"}};
+      }
+      if (!fileTools.some(t => t.name === toolName)) {
+        return {jsonrpc:"2.0", id, error:{code:-32602, message:"unknown_file_tool"}};
+      }
+      try {
+        const result = await callFileTool(store, toolName, args);
+        return {jsonrpc:"2.0", id, result:{content:[{type:"text", text:JSON.stringify(result)}]}};
+      } catch (error) {
+        if (error instanceof Error && error.message === "invalid_file_arguments") {
+          return {jsonrpc:"2.0", id, error:{code:-32602, message:"expected_only_local_file_ticket"}};
+        }
+        return {jsonrpc:"2.0", id, result:{isError:true, content:[{type:"text", text:JSON.stringify(fileError(error))}]}};
+      }
+    }
+
+    if (joint) {
+      try {
+        const result=await joint.call(toolName,args);
+        return {jsonrpc:"2.0",id,result:{content:[{type:"text",text:JSON.stringify(result)}]}};
+      } catch (error) {
+        const reason=error instanceof Error && /^[a-z_]{3,72}$/.test(error.message)?error.message:"joint_check_failed";
+        return {jsonrpc:"2.0",id,error:{code:-32602,message:reason}};
+      }
+    }
+
     if (toolName === "aimp_list_contacts") {
       try {
         const cfg = store.loadConfig();
@@ -474,6 +518,10 @@ export async function handleMcpRequest(
 
         const to = typeof args.to === "string" ? args.to.trim() : "";
         const rawBody = typeof args.body === "string" ? args.body : "";
+        if (rawBody.trimStart().startsWith("AIMP-COLLAB/") ||
+            (typeof args.thread_id==="string" && /^collab_[a-f0-9]{32}_/.test(args.thread_id))) {
+          return {jsonrpc:"2.0",id,error:{code:-32602,message:"reserved_joint_frame_use_a_confirmed_session"}};
+        }
         if (!to || !rawBody) {
           return {
             jsonrpc: "2.0",
@@ -741,9 +789,12 @@ export class AimpMcpRuntime {
 
 export function startMcpStdioServer(
   store: BridgeStore,
-  opts?: { enableWs?: boolean; relayUrlOverride?: string },
+  opts?: { enableWs?: boolean; relayUrlOverride?: string; joint?: JointSession; files?: boolean },
 ): AimpMcpRuntime {
   const runtime = new AimpMcpRuntime(store, { relayUrlOverride: opts?.relayUrlOverride });
+  if (opts?.files && (opts.joint || opts.relayUrlOverride)) throw Error("invalid_file_session");
+  runtime.state.files = opts?.files;
+  runtime.state.joint=opts?.joint;
   const unsub = runtime.state.eventBus.subscribe((notification) => {
     process.stdout.write(JSON.stringify(notification) + "\n");
     if (runtime.state.subscribedResources.has("aimp://inbox")) {
@@ -756,7 +807,7 @@ export function startMcpStdioServer(
     }
   });
 
-  if (opts?.enableWs !== false) {
+  if (!opts?.files && !opts?.joint && opts?.enableWs !== false) {
     runtime.startWs();
   }
 
@@ -765,6 +816,9 @@ export function startMcpStdioServer(
     const trimmed = line.trim();
     if (!trimmed) return;
     try {
+      if (opts?.files && (Buffer.byteLength(trimmed) > 65536 || hasDuplicateJsonKeys(trimmed))) {
+        throw Error("invalid_file_request");
+      }
       const req = JSON.parse(trimmed) as JsonRpcRequest;
       const resp = await handleMcpRequest(req, store, runtime.state);
       if (req.id !== undefined) {
@@ -774,7 +828,7 @@ export function startMcpStdioServer(
       const resp: JsonRpcResponse = {
         jsonrpc: "2.0",
         id: null,
-        error: { code: -32700, message: err instanceof Error ? err.message : "Parse error" },
+        error: { code: -32700, message: !opts?.files && err instanceof Error ? err.message : "Parse error" },
       };
       process.stdout.write(JSON.stringify(resp) + "\n");
     }
