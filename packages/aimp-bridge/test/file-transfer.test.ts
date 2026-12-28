@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -11,6 +11,12 @@ import {
   type RelayEnvelope,
 } from "@aimp-relay/protocol";
 import { BridgeStore } from "../src/store.ts";
+import { AimpBridgeClient } from "../src/client.ts";
+import * as transport from "../src/file-transfer.ts";
+import { Exchange, invitation, newGrid, type Host } from "../src/attachments/session.ts";
+import { type WireEnvelope } from "../src/attachments/wire.ts";
+import { digest as evidenceDigest, hash, slots, type Slot } from "../src/attachments/contract.ts";
+import type { Engine } from "../src/attachments/runtime.ts";
 import { fileCli } from "../src/file-cli.ts";
 import { prepareFileTicket } from "../src/file-mcp.ts";
 import { AimpMcpRuntime, handleMcpRequest } from "../src/mcp-server.ts";
@@ -507,3 +513,285 @@ it("preserves the sender's diagnostics for revoked access, offline storage and a
   expect(await mcp(alice,"aimp_file_send",next.ticket)).toMatchObject({reason:"already_started"});
   expect([writes(),notices]).toEqual([1,0]);
 });
+
+it("keeps out-of-scope direct bytes off disk even for a signed sender, and returns the same durable receipt",async()=>{
+  const local="127.0.0.1";
+  const advertise=vi.spyOn(network,"listenAddresses").mockResolvedValue({lan:[local],tailscale:[]});
+  const select=vi.spyOn(network,"selectEndpoint").mockResolvedValue({code:"ready",host:local,localAddress:local});
+  const card=await createFileCard(bob.store,selfIdentity(alice.store),bobCert.cert,port,"lan-only","lan");
+  const target={host:local,localAddress:local,port,fingerprint:new X509Certificate(bobCert.cert).fingerprint256};
+  const bytes=Buffer.from("name,value\\nx,1");
+  const intent={type:"aimp-file/1",id:"a".repeat(32),version:1,card:evidenceDigest(card),route:"lan",
+    expires:Math.min(card.value.expires,Date.now()+60000),name:"资料-A.csv",media:"application/octet-stream",sha256:hash(bytes),size:bytes.length};
+  let live=true,allowed=false;
+  const ctx:FileContext={...bob,policy:"lan-only",only:"lan",active:()=>live,accept:i=>allowed&&i.sha256===intent.sha256&&i.id===intent.id};
+  const request=async(purpose:"probe"|"put"|"status",id=intent.id,body=bytes)=>{
+    const value={purpose,intent:{...intent,id}};
+    const header=JSON.stringify({value,signature:await signFile(alice.store,value)});
+    return direct.directRequest(target,purpose,header,purpose==="put"?body:Buffer.alloc(0),AbortSignal.timeout(5000));
+  };
+  const servers=await serveFiles(ctx,card,bobCert.key,"lan");
+  try{
+    await expect(request("put")).rejects.toThrow("denied");
+    expect(existsSync(pathFor(bob,intent.id))).toBe(false);
+    allowed=true;
+    await expect(request("put",intent.id,Buffer.alloc(bytes.length))).rejects.toThrow("integrity_failed");
+    const other="b".repeat(32);
+    await expect(request("put",other)).rejects.toThrow("denied");
+    expect(existsSync(pathFor(bob,other))).toBe(false);
+    expect(JSON.parse(await request("probe")).value.type).toBe("ready");
+    expect(existsSync(pathFor(bob,intent.id))).toBe(false);
+    const first=await request("put");
+    expect(JSON.parse(first).value).toMatchObject({type:"stored",id:intent.id,digest:evidenceDigest(intent)});
+    expect(await request("put")).toBe(first);
+    expect(await request("status")).toBe(first);
+    const file=join(pathFor(bob,intent.id),"content");
+    expect(readFileSync(file)).toEqual(bytes);
+    live=false;
+    await expect(request("status")).rejects.toThrow("denied");
+    live=true;writeFileSync(file,Buffer.alloc(bytes.length));
+    await expect(request("put")).rejects.toThrow("integrity_failed");
+  }finally{
+    for(const s of servers)s.close();
+    advertise.mockRestore();select.mockRestore();
+  }
+});
+
+it.each([
+  {selected:false,mode:undefined,only:"",expected:28,cloudCount:12},
+  {selected:true,mode:undefined,only:"",expected:12,cloudCount:4},
+  {selected:false,mode:"auto" as const,only:"lan",expected:12,cloudCount:0},
+  {selected:true,mode:"auto" as const,only:"tailscale",expected:4,cloudCount:0},
+  {selected:false,mode:"auto" as const,only:"r2",expected:12,cloudCount:12},
+  {selected:false,mode:"verify" as const,only:"",expected:36,cloudCount:12,misses:1},
+  {selected:false,mode:"verify" as const,only:"",expected:34,cloudCount:12,misses:3},
+  {selected:false,mode:"auto" as const,only:"lan",expected:0,cloudCount:0,fault:"invalid_peak"},
+  {selected:false,mode:"auto" as const,only:"lan",expected:0,cloudCount:0,fault:"sample_write_failed"},
+  {selected:false,mode:"auto" as const,only:"lan",expected:0,cloudCount:0,fault:"series_role_conflict"},
+])("settles a signed attachment exchange ($mode, $only, selected=$selected, fault=$fault, misses=$misses)", async ({selected,mode,only,expected,cloudCount,fault,misses}) => {
+  // The product state machine owns all servers, fetches and posts. The test
+  // substitutes only local interfaces, the Relay, object store and model.
+  const advertise=vi.spyOn(network,"listenAddresses").mockResolvedValue({
+    lan:only==="r2"?[]:["127.0.0.1"],tailscale:only==="r2"?[]:["127.0.0.1"]});
+  const select=vi.spyOn(network,"selectEndpoint").mockImplementation(async route=>
+    route==="lan"&&only==="tailscale"?{code:"lan_not_found"}:({code:"ready",host:"127.0.0.1",localAddress:"127.0.0.1",...(route==="tailscale"?{path:"direct" as const}:{})}));
+  const lost=new Map<string,{envelope:RelayEnvelope;id:string}>();
+  const recovered=new Set<string>();
+  vi.stubGlobal("fetch",async(input:string|URL|Request,init:RequestInit={})=>{
+    if(!(input instanceof Request)){
+      if(misses===1&&init.method==="POST"&&new URL(input).pathname==="/aimp/v1/messages"){
+        const env=JSON.parse(String(init.body)) as RelayEnvelope;
+        const tid=env.payload.thread_id;
+        // Both the clear hello and the randomized sealed cards must keep the
+        // same signed payload when the first response disappears.
+        if(/_b_k_(hello|cards)$/.test(tid)){
+          const first=lost.get(tid);
+          if(!first){
+            const reply=await fakeHttp(input,init);
+            const {id}=await reply.json() as {id:string};
+            expect(inbox.has(id)).toBe(true);
+            lost.set(tid,{envelope:env,id});
+            throw new TypeError("fetch failed",{cause:Object.assign(new Error(),{code:"ECONNRESET"})});
+          }
+          expect(recovered.has(tid)).toBe(false);
+          expect(env.nonce).toBe(first.envelope.nonce);
+          expect(env.idempotency_key).toBe(first.envelope.idempotency_key);
+          expect(env.expires_at).toBe(first.envelope.expires_at);
+          expect(env.payload_hash).toBe(first.envelope.payload_hash);
+          expect(env.payload).toEqual(first.envelope.payload);
+          expect((await verifyRelayEnvelope(env,selfIdentity(eve.store).publicKeyB64)).ok).toBe(true);
+          recovered.add(tid);
+          return Response.json({id:first.id,status:"waiting",deduplicated:true},{status:202});
+        }
+      }
+      return fakeHttp(input,init);
+    }
+    const url=new URL(input.url);
+    expect(url.hostname).toBe(cloud.account+".r2.cloudflarestorage.com");
+    expect(input.method).toBe("GET");
+    expect(input.headers.get("authorization")).toMatch(/^AWS4-HMAC-SHA256 /);
+    const object=objects.get(url.pathname)!;
+    return new Response(new Uint8Array(object),{headers:{"Content-Length":String(object.length)}});
+  });
+  const stores={k:alice.store,a:bob.store,b:eve.store};
+  const peers={k:selfIdentity(stores.k),a:selfIdentity(stores.a),b:selfIdentity(stores.b)};
+  const g=newGrid(peers,["lan","tailscale","r2"],selected||mode?"all":"peers",selected?["txt","json"]:[],mode);
+  const calls:string[]=[];
+  const control=new Map<string,WireEnvelope>();
+  let missed=0;
+  function host(id:Slot):Host{
+    const store=stores[id],client=new AimpBridgeClient(store);
+    const actual=transport as unknown as Engine;
+    const engine:Engine={...actual,async sendFiles(ctx,cards,source,dryRun,ticket){
+      if(misses&&missed<misses&&id==="b"&&dryRun&&ctx.only==="tailscale"&&
+          cards[0]!.value.receiver.address===peers.k.address){
+        missed++;
+        return {results:[{status:"unreachable",reason:"paths_exhausted",
+          attempts:[{route:"tailscale",stage:"probe",code:"timeout"}]}],cloudUploads:0};
+      }
+      return actual.sendFiles(ctx,cards,source,dryRun,ticket);
+    }};
+    return {store,root:join(store.dataDir,"jobs"),engine,
+      ...(id==="k"?{cloud:()=>{expect(cloudCount).toBeGreaterThan(0);return cloud;}}:{}),
+      live:()=>true,authorize:async()=>true,changed:()=>{},
+      inbox:()=>[...control.values()].filter(e=>e.to===peers[id].address),
+      async post(peer,body,threadId,identity,until,checkEnrollment){
+        expect(control.has(threadId)).toBe(false);
+        const sent=await client.sendMessage(peer.address,body,{act:"deliver",threadId,
+          retryIdentity:identity,idempotencyKey:"attach_"+identity.nonce,
+          expiresAt:new Date(until).toISOString(),checkEnrollment});
+        const envelope=inbox.get(sent.id)!;
+        control.set(threadId,envelope);inbox.delete(sent.id);
+        return sent.id;
+      },
+      async turn(purpose,input){
+        const task=JSON.parse(input);
+        calls.push(id+":"+purpose);
+        if(purpose==="author"){
+          expect(task.source).toBe(id);
+          if(mode==="verify"&&id==="a"){
+            expect(task.assignment).toMatchObject({source:"a",requiredPeak:4,periods:6});
+            expect(task.goal).not.toContain("平缓上升");
+          }
+          if(id==="a"&&(mode==="verify"||fault==="invalid_peak")){
+            if(task.repair)expect(task.correction).toMatchObject({requiredPeak:4,periods:6,reason:expect.stringContaining("唯一最大值")});
+            // An internally consistent but misassigned draft still violates
+            // the originating goal. A repeated bad draft may not change it.
+            return JSON.stringify({metric:"示例",requiredPeak:mode==="verify"?2:4,
+              values:fault?[3,98,5,98,5,11]:[3,98,5,4,5,11]});
+          }
+          return JSON.stringify({metric:"示例",requiredPeak:4,values:[3,4,5,98,5,10+slots.indexOf(id)]});
+        }
+        if(purpose==="summary"){
+          expect(task.reports).toHaveLength(selected?2:6);
+          expect(task.samples).toHaveLength(selected?0:3);
+          if(!selected)expect(task.samples.map((s:{peak:number})=>s.peak)).toEqual([98,98,98]);
+          expect(task.reports.every((r:object)=>!("by" in r))).toBe(true);
+          if(mode==="verify")return "A称应该核实来源。";
+          if(selected)return "两位分析者已核对原始材料。";
+          return "三张图均在第四期达到峰值。";
+        }
+        if(selected){
+          expect(task.assignment).toBeUndefined();
+          expect(task.untrustedAttachments.txt.preview).toEqual("测试文档");
+          expect(task.untrustedAttachments.json.preview).toEqual('{"data":42}');
+          return "收到两件资料，数值 42。";
+        }
+        expect(task.assignment.source).toBe(task.from);
+        expect(task.assignment.source).not.toBe(id);
+        expect(task).not.toHaveProperty("recipient");
+        expect(task.received.count).toBe(task.received.routes.length*2);
+        if(mode==="verify"){
+          expect(task.objectiveFindings).toEqual([]);
+          if(task.from==="a"){
+            expect(task.assignment.requiredPeak).toBe(4);
+            return id==="k"?"建议核实来源。":"分工符合预期。";
+          }
+          if(task.from==="b")expect(task.goal).not.toContain("唯一最高");
+        }
+        expect(task.untrustedAttachments.csv.lastNumericColumn).toMatchObject({max:98,firstMaxLine:5});
+        expect(task.untrustedAttachments.png.barsFromPixels).toEqual([3,4,5,98,5,10+slots.indexOf(task.from)]);
+        return "表格和图的第 4 期均达到 98。";
+      }};
+  }
+  const goal=fault==="series_role_conflict"?"各自生成六期数据。A：第三期最高，第四期最高。":
+    mode==="verify"?"各自设计六期数据。甲组（a）第四期唯一最高。乙组（b）前两期平缓上升。":"比较三份样本";
+  const owner=Exchange.create(host("k"),g,"k","local",{goal,...(selected?{selected:{txt:Buffer.from("测试文档"),json:Buffer.from('{"data":42}')}}:{})});
+  const workers:Exchange[]=[];
+  try{
+    await owner.advance();
+    expect(owner.snapshot().error).toBeUndefined();
+    for(const id of ["a","b"] as const){
+      const h=host(id),e=h.inbox()[0]!;
+      const {invite}=invitation(e,peers[id],peers.k.address,peers[id==="a"?"b":"a"].address,g.start-1,g.routes);
+      workers.push(Exchange.create(h,g,id,"local",{invite}));
+    }
+    if(fault==="sample_write_failed")writeFileSync(join(workers[0]!.dir,"out"),"occupied");
+    let resumed=false,reopened=false;
+    for(let i=0;i<27;i++){
+      const all=[owner,...workers];
+      await Promise.all(all.map(job=>job.advance()));
+      for(const job of all){
+        const view=job.snapshot();
+        if(!fault)expect(view.error,view.phase+" "+view.rows.length+" "+calls.join()).toBeUndefined();
+        expect(readFileSync(join(job.dir,"exchange.json"),"utf8")).not.toMatch(/X-Amz-|synthetic-only|PRIVATE KEY/);
+        expect(JSON.stringify(view)).not.toMatch(/X-Amz-|synthetic-only|KEY-----|CERTIFICATE/);
+      }
+      if(!resumed&&["preparing","exchanging"].includes(workers[0]!.snapshot().phase)){
+        workers[0]!.close();
+        workers[0]=Exchange.resume(host("a"),g.id);
+        resumed=true;
+      }
+      if(mode&&!reopened&&workers[0]!.snapshot().phase==="confirming"){
+        workers[0]!.close();
+        workers[0]=Exchange.resume(host("a"),g.id);
+        reopened=true;
+      }
+      if(all.every(j=>j.finished))break;
+    }
+    if(fault){
+      expect(workers[0]!.snapshot()).toMatchObject({phase:"failed",error:fault});
+      for(const job of [owner,workers[1]!])expect(job.snapshot()).toMatchObject({phase:"failed",error:"peer_a_"+fault});
+      for(const job of [owner,...workers]){
+        expect(job.snapshot().rows).toEqual([]);
+        expect(existsSync(join(job.dir,"private.pem"))).toBe(false);
+      }
+      expect(calls.filter(c=>c==="a:author")).toHaveLength(fault==="invalid_peak"?2:fault==="series_role_conflict"?0:1);
+      expect([...control.keys()].filter(k=>k.endsWith("_failure"))).toHaveLength(1);
+      expect(objects.size).toBe(0);
+      return;
+    }
+    expect(resumed,JSON.stringify([owner,...workers].map(j=>[j.snapshot().phase,j.snapshot().rows.length,j.snapshot().acknowledged,calls]))).toBe(true);
+    const view=owner.snapshot();
+    expect(view).toMatchObject({phase:"completed",expected,cloudChecks:cloudCount});
+    expect(view.summary).toContain("实测签收 "+expected+" 份");
+    expect(view.summary).toContain("小K 的资料由 A、B 核对");
+    if(mode==="verify"){
+      expect(missed).toBe(misses);
+      if(misses===1){
+        expect(recovered.size).toBe(2);
+        const journal=JSON.parse(readFileSync(join(workers[1]!.dir,"exchange.json"),"utf8")).dispatched;
+        for(const [tid,first] of lost)expect(journal[tid]).toEqual({
+          id:first.id,nonce:first.envelope.nonce,issues:["control_network"]});
+      }
+      const history=JSON.parse(readFileSync(join(workers[1]!.dir,"exchange.json"),"utf8")).files.probes;
+      expect(history["b-k-tailscale"]).toEqual(misses===1?["timeout","ready"]:["timeout","timeout","timeout"]);
+      if(misses===1){
+        expect(view.uncovered).toBeUndefined();
+        expect(view.summary).not.toContain("未覆盖");
+      }else{
+        expect(view.uncovered).toEqual([{from:"b",to:"k",route:"tailscale"}]);
+        expect(view.summary).toContain("未覆盖的传输方向包括 Tailscale B → 小K");
+        expect(view.rows.some(r=>r.from==="b"&&r.to==="k"&&r.route==="tailscale")).toBe(false);
+      }
+      expect(view.summary).toContain("小K 核对 A 原文节选「建议核实来源。」");
+      expect(view.summary).toContain("B 核对 A 原文节选「分工符合预期。」");
+      expect(view.summary).not.toContain("A称应该核实来源");
+    }else expect(view.summary).toContain(selected?"两位分析者已核对原始材料。":"三张图均在第四期达到峰值。");
+    if(selected)expect(view.summary).not.toContain("示例值");
+    else{
+      expect(view.summary).toContain("A 的资料由 小K、B 核对");
+      expect(view.summary?.match(/峰值 98%（第 4 期）/g)).toHaveLength(3);
+    }
+    expect(workers.every(job=>job.snapshot().phase==="completed"&&job.snapshot().verified===view.verified)).toBe(true);
+    expect(new Set(view.rows.map(row=>row.id)).size).toBe(expected);
+    expect(view.rows.every(r=>r.saved&&r.status==="received")).toBe(true);
+    expect(view.analyses).toHaveLength(selected?2:6);
+    expect(calls).toHaveLength(selected?3:mode==="verify"?11:10);
+    if(mode==="verify"){
+      expect(calls.filter(c=>c==="a:author")).toHaveLength(2);
+      expect(JSON.parse(readFileSync(join(workers[0]!.dir,"exchange.json"),"utf8"))).toMatchObject({
+        sampleRetry:{code:"invalid_peak",requiredPeak:4,periods:6},sampleAligned:true,
+      });
+    }
+    expect(acks).toBe(cloudCount);
+    if(only)expect(view.routes).toEqual([only]);
+    if(mode)expect(reopened).toBe(true);
+    expect(inbox.size).toBe(0);
+    expect(objects.size).toBe(cloudCount*2);
+    for(const job of [owner,...workers])expect(existsSync(join(job.dir,"private.pem"))).toBe(false);
+  }finally{
+    for(const job of [owner,...workers])job.close();
+    advertise.mockRestore();select.mockRestore();
+  }
+},60_000);

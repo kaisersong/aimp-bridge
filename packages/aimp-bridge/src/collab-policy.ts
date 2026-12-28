@@ -300,3 +300,14 @@ async function editGroup(client:Client, action:string, flags:Record<string,strin
   } catch (error) { if (existsSync(lock)) unlinkSync(lock); throw error; }
   console.log(JSON.stringify({action,coordinator,peer,keyword,enabled:action==="add"}));
 }
+
+// File processing additionally requires a separate opt-in. Reuse the original
+// group checks without treating an ordinary collaboration grant as file consent.
+export async function attachmentMembers(client:Client, coordinator:string, peer:string) {
+  const data=readGrant(client,coordinator,peer);
+  if(!data||data.policy.keyword||data.policy.coordinator!==coordinator||data.policy.peer!==peer)return;
+  const live=await participants(client,data.state);
+  if(!live||live.binding!==data.grant.participants||
+      readGrant(client,coordinator,peer)?.grant.id!==data.grant.id)return;
+  return {policy:data.policy,devices:live.devices};
+}

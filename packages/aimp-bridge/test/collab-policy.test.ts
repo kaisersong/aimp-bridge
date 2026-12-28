@@ -11,6 +11,7 @@ import {
 } from "@aimp-relay/protocol";
 import { AimpBridgeClient, type FriendDirectory } from "../src/client.ts";
 import { BridgeStore } from "../src/store.ts";
+import { attachmentCommand } from "../src/attachment-service.ts";
 import { RuleBook } from "../src/rules.ts";
 import { authorizeCollab, collab, readCollabPolicy } from "../src/collab-policy.ts";
 
@@ -203,3 +204,47 @@ it("CLI requires local confirmation and uses only the enrolled Relay",async({onT
   expect(JSON.parse((await cli("",["status"])).stdout)).toMatchObject({enabled:true,state:"active"});
   expect(JSON.parse((await cli("disable\n",["disable","--confirm-stdin","true"])).stdout)).toMatchObject({enabled:false});
 },20000);
+
+it("file processing requires its own approval and becomes stale after a peer link or policy changes",async({onTestFinished})=>{
+  const {client,enable,dir,directory,send}=await setup(onTestFinished);
+  const approve=vi.fn(confirm);
+  const opts={coordinator,peer,routes:"lan,tailscale,r2"};
+  const auth=join(dir,"attachment-inbox","authorization.json");
+  const state=async()=>{
+    await attachmentCommand(client,["status"],{},approve);
+    return JSON.parse(String(vi.mocked(console.log).mock.calls.at(-1)?.[0])).state;
+  };
+  await expect(attachmentCommand(client,["enable"],opts,approve)).rejects.toThrow();
+  await enable();
+  expect(await state()).toBe("disabled");
+  for(const routes of ["","*","lan,lan","R2","local"]){
+    await expect(attachmentCommand(client,["enable"],{...opts,routes},approve)).rejects.toThrow();
+  }
+  expect(approve).not.toHaveBeenCalled();
+  await attachmentCommand(client,["enable"],opts,approve);
+  expect(approve).toHaveBeenCalledTimes(1);
+  expect(await state()).toBe("active");
+  expect(JSON.parse(readFileSync(auth,"utf8")).routes).toEqual(["lan","tailscale","r2"]);
+  const first=readCollabPolicy(client);
+  const edge=directory.friends[0]!.my_exposed_agents![0]!;
+  edge.tier="L1";
+  expect(await state()).toBe("stale");
+  edge.tier="L3";
+  await enable();
+  expect(readCollabPolicy(client)?.id).not.toBe(first!.id);
+  expect(await state()).toBe("stale");
+  const policy=readCollabPolicy(client);
+  await attachmentCommand(client,["disable"],{},approve);
+  expect(readCollabPolicy(client)).toEqual(policy);
+  expect(await state()).toBe("disabled");
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("does not transfer file permission across a revocation during approval",async({onTestFinished})=>{
+  const {client,directory,enable}=await setup(onTestFinished);
+  await enable();
+  const change=async()=>{delete directory.friends[0]!.owner_link;return "";};
+  await expect(attachmentCommand(client,["enable"],{coordinator,peer,routes:"lan"},change)).rejects.toThrow();
+  await attachmentCommand(client,["status"],{},confirm);
+  expect(JSON.parse(String(vi.mocked(console.log).mock.calls.at(-1)?.[0])).state).toBe("disabled");
+});

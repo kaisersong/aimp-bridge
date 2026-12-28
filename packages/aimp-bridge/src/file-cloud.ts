@@ -158,6 +158,23 @@ export async function grantPut(url: string, bytes: Buffer, signal: AbortSignal):
   await exchange(url, "PUT", signal, maxBytes, bytes);
 }
 
+// A delegated uploader gets exactly two write-once object paths. The
+// coordinator never hands out a bucket key. A missing receipt remains pending.
+export function validateUploadLease(lease: {put:string;get:string;ackGet:string;ackPut:string}) {
+  checkGrant(lease.put,"PUT");
+  checkGrant(lease.get,"GET");
+  checkGrant(lease.ackPut,"PUT");
+  checkGrant(lease.ackGet,"GET");
+  const resource = (s:string)=>new URL(s).origin+new URL(s).pathname;
+  const base = (s:string)=>resource(s).slice(0,-64);
+  if(resource(lease.put)!==resource(lease.get)||resource(lease.ackPut)!==resource(lease.ackGet)||
+    resource(lease.put)===resource(lease.ackPut)||base(lease.put)!==base(lease.ackPut)) throw new StorageFailure("denied");
+}
+export async function delegatedReceipt(url:string,signal:AbortSignal) {
+  checkGrant(url,"GET");
+  return exchange(url,"GET",signal,16384);
+}
+
 export async function grantGet(url: string, limit: number, signal: AbortSignal): Promise<Buffer> {
   checkGrant(url, "GET");
   const result = await exchange(url, "GET", signal, limit);

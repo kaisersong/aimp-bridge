@@ -1,6 +1,6 @@
 {
   "name": "aimp-bridge",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Signed AIMP messaging, joint reviews and file transfers for AI agents via CLI and scoped MCP servers",
   "license": "MIT",
   "homepage": "https://aimp.space",

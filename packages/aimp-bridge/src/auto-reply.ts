@@ -8,6 +8,8 @@ import { redactOutboundSecrets } from "./security.ts";
 import { authorization, defaultRule, type Rule } from "./rules.ts";
 import { dispatchAimpTask } from "./dispatch.ts";
 import { Collaboration, isCollaboration, type CollaborationTurn } from "./collaboration.ts";
+import { AttachmentInbox } from "./attachment-service.ts";
+import { isControl } from "./attachments/wire.ts";
 import { xiaokTurn } from "./xiaok-turn.ts";
 
 type Policy = { from: string; since: number; until: number };
@@ -35,6 +37,7 @@ export class AutoReply {
   readonly self: string;
   readonly dir: string;
   private failures = 0;
+  private readonly attachments?: AttachmentInbox;
   private readonly enrollment: string;
   private readonly collaboration: Collaboration;
   constructor(readonly client: AimpBridgeClient, readonly policy: Policy, readonly turn: Turn,
@@ -45,6 +48,9 @@ export class AutoReply {
     // A standalone auto-reply invocation never inherits the installed service's group.
     this.collaboration = new Collaboration(client,turn,()=>Boolean(this.rules) && this.enabled() &&
       this.currentEnrollment()===this.enrollment && Date.now()<this.policy.until);
+    if(this.rules)this.attachments=new AttachmentInbox(client,
+      ()=>this.enabled()&&this.currentEnrollment()===this.enrollment&&Date.now()<this.policy.until,
+      (purpose,body,until)=>this.turn(body,{id:randomHex(16),step:purpose==="author"?"draft":purpose==="summary"?"result":"review",attempt:1,until}));
     this.dir = join(client.store.dataDir, "auto-reply");
     mkdirSync(this.dir, {recursive:true, mode:0o700});
     const rulesOnly = !policy.from && !!rules;
@@ -99,7 +105,7 @@ export class AutoReply {
   }
 
   async process(e: RelayEnvelope) {
-    if (isCollaboration(e)) return false;
+    if (isCollaboration(e)||isControl(e)) return false;
     const p = e.payload;
     if (e.to !== this.self || p?.act !== "propose" || p.aimp!=="1.0" || p.source_level!=="peer" ||
         Object.keys(p).sort().join(",")!==textKeys || typeof p.ts!=="string" ||
@@ -218,6 +224,8 @@ export class AutoReply {
     return true;
   }
 
+  shutdown(){this.attachments?.close()}
+
   async poll() {
     try {
       await this.scan();
@@ -285,6 +293,7 @@ export class AutoReply {
       } catch { log("review_required",{id}); }
     }
     if (stored.length) await this.client.ackPendingMessages(stored);
+    this.attachments?.tick();
     // Also progresses peer drafts and reviews saved by a different inbox consumer.
     await this.collaboration.advance();
     // Another local MCP consumer may already have persisted and acknowledged this proposal.
@@ -315,5 +324,6 @@ export async function autoReply(client:AimpBridgeClient, flags:Record<string,str
     if (!enabled()) break;
     await sleep(Math.max(0,Math.min(interval, policy.until - Date.now())));
   }
+  service.shutdown();
   log(enabled() ? "expired" : "stopped");
 }

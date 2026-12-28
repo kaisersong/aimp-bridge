@@ -57,6 +57,17 @@ it("exchanges one pinned request per connection, preserving UTF-8 and raw bytes"
   expect(handle).toHaveBeenCalledTimes(3);
 });
 
+it("honors an attachment receiver's narrower size limit before passing any bytes to the handler", async () => {
+  const handle = vi.fn(async () => "ok");
+  const server = await listenDirect({ host, key, cert, port: 0, maxFileBytes: 16, handle });
+  servers.push(server);
+  await expect(directRequest(target(server), "put", "header", randomBytes(17), signal())).rejects.toThrow("integrity_failed");
+  expect(handle).not.toHaveBeenCalled();
+  expect(await directRequest(target(server), "put", "header", randomBytes(16), signal())).toBe("ok");
+  expect(handle).toHaveBeenCalledOnce();
+  await expect(listenDirect({ host, key, cert, port: 0, maxFileBytes: Infinity, handle })).rejects.toThrow("unconfigured");
+});
+
 it("does not issue any HTTP request on a pin mismatch", async () => {
   const handle = vi.fn(async () => "bad");
   const dest = await start(handle);

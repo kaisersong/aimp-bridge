@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { attachmentCommand } from "./attachment-service.ts";
 import { fileCli } from "./file-cli.ts";
 import { friendShares } from "./friend-shares.ts";
 import { jointCli, JointSession } from "./joint.ts";
@@ -29,7 +30,7 @@ function parseArgs(argv: string[]): { cmd: string; flags: Record<string, string>
     const arg = argv[i]!;
     if (arg.startsWith("--")) {
       const key = arg.slice(2);
-      if (["collab","joint","mcp"].includes(cmd) && (key in flags || !key)) throw Error("参数不可重复");
+      if (["collab","joint","mcp","attachments"].includes(cmd) && (key in flags || !key)) throw Error("参数不可重复");
       const next = argv[i + 1];
       if (next && !next.startsWith("--")) {
         flags[key] = next;
@@ -63,6 +64,7 @@ async function main(): Promise<void> {
   const store = new BridgeStore(flags["data-dir"]);
   const client = new AimpBridgeClient(store);
 
+  if (cmd === "attachments") return attachmentCommand(client,positional,flags);
   if (cmd === "owner-verify-email") return verifyEmailCli(store.requireOwnerCredentials());
   if (cmd === "joint") return jointCli(client,positional,flags);
   if (cmd === "collab") return collab(client, positional, flags);
@@ -294,7 +296,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.log("Commands: init | login | owner-register | owner-verify-email | owner-approve | enroll | friend-invite | friend-accept | friend-confirm | permissions | preflight | files | owner | rules | collab | joint | text-turn | service | auto-reply | send | listen | draft-approval | approve | mcp");
+  console.log("Commands: init | login | owner-register | owner-verify-email | owner-approve | enroll | friend-invite | friend-accept | friend-confirm | permissions | preflight | files | attachments | owner | rules | collab | joint | text-turn | service | auto-reply | send | listen | draft-approval | approve | mcp");
 }
 
 main().catch((err) => {

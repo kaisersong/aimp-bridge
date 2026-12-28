@@ -7,7 +7,7 @@ import { once } from "node:events";
 export type DirectTarget = { host: string; localAddress: string; port: number; fingerprint: string };
 type Action = "probe" | "put" | "status";
 type Listener = {
-  host: string; port: number; cert: string; key: string;
+  host: string; port: number; cert: string; key: string; maxFileBytes?: number;
   handle: (action: Action, header: string, data: Buffer, remoteAddress: string) => Promise<string>;
 };
 
@@ -57,8 +57,8 @@ function write(response: ServerResponse, status: number, text: string) {
   response.end(text);
 }
 
-export async function listenDirect({ host, port, key, cert, handle }: Listener): Promise<Server> {
-  if (!allowed(host)) throw Error("unconfigured");
+export async function listenDirect({ host, port, key, cert, handle, maxFileBytes = MAX_FILE }: Listener): Promise<Server> {
+  if (!allowed(host) || !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1 || maxFileBytes > MAX_FILE) throw Error("unconfigured");
   let active = 0;
   const server = createServer({
     key, cert, minVersion: "TLSv1.3", handshakeTimeout: 5000, maxHeaderSize: 4096,
@@ -73,7 +73,7 @@ export async function listenDirect({ host, port, key, cert, handle }: Listener):
       const action = req.url.slice(PREFIX.length);
       if (action !== "probe" && action !== "put" && action !== "status") throw Error("unsupported");
       const headerSize = length(req.headers["x-aimp-header-bytes"], MAX_META);
-      const size = length(req.headers["content-length"], headerSize + MAX_FILE);
+      const size = length(req.headers["content-length"], headerSize + maxFileBytes);
       if (size < headerSize || (action !== "put" && size !== headerSize)) throw Error("integrity_failed");
       const body = await read(req, size);
       const header = utf8.decode(body.subarray(0, headerSize));

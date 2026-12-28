@@ -16,9 +16,14 @@ type NodeInfo = {
 type Status = { BackendState?: string; TUN?: boolean; Self?: NodeInfo; Peer?: Record<string, NodeInfo> };
 
 // Never invoke a command selected by a peer or perform hostname resolution.
+const macTailscale = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+
 function run(file: string, args: string[], signal: AbortSignal): Promise<string> {
+  // The macOS app binary defaults to GUI mode in a LaunchAgent or Electron host.
+  // Scope the override to this one signed-in client probe, never the parent.
+  const env = file === macTailscale ? { ...process.env, TAILSCALE_BE_CLI: "1" } : undefined;
   return new Promise((resolve, reject) => {
-    execFile(file, args, { signal, timeout: 4000, maxBuffer: 4 * 1024 * 1024, windowsHide: true,
+    execFile(file, args, { signal, env, timeout: 4000, maxBuffer: 4 * 1024 * 1024, windowsHide: true,
       encoding: "utf8" }, (error, stdout) => error ? reject(error) : resolve(stdout));
   });
 }
@@ -43,7 +48,7 @@ async function status(signal: AbortSignal): Promise<Status> {
   const paths = platform() === "win32"
     ? [win32.join(process.env.ProgramFiles ?? "C:\\Program Files", "Tailscale", "tailscale.exe")]
     : platform() === "darwin"
-      ? ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
+      ? [macTailscale, "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
       : ["/usr/bin/tailscale", "/usr/local/bin/tailscale"];
   const cli = paths.find(path => existsSync(path));
   if (!cli) throw Error("tailscale_unavailable");

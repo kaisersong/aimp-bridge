@@ -7,9 +7,10 @@ import { canonicalize, hasDuplicateJsonKeys } from "@aimp-relay/protocol";
 import type { BridgeStore } from "./store.ts";
 import { authorizeFile, type FilePeer, signFile, verifyFile, selfIdentity } from "./file-identity.ts";
 import { directRequest, listenDirect, type DirectTarget } from "./file-direct.ts";
+import { listenAttachment } from "./attachments/receiver.ts";
 import { selectEndpoint, listenAddresses } from "./file-network.ts";
 import { isPolicy, plan, type Policy, type Route } from "./file-route.ts";
-import { type CloudConfig, cloudCheck, cloudGrant, cloudPut, cloudGet, grantGet, grantPut } from "./file-cloud.ts";
+import { type CloudConfig, cloudCheck, cloudGrant, cloudPut, cloudGet, grantGet, grantPut, validateUploadLease, delegatedReceipt } from "./file-cloud.ts";
 import { openOffer, sealOffer, encryptObject, decryptObject } from "./file-seal.ts";
 import { findFileNotice, notifyFile } from "./file-notice.ts";
 
@@ -60,17 +61,23 @@ type Journal = {
   card: FileCard; intent: Intent; phase: "pending" | "stored" | "received";
   receiptKey?: string; objectKey?: string; receipt?: Receipt; messageId?: string;
 };
-export type FileContext = { store: BridgeStore; dir: string; policy: Policy; cloud?: CloudConfig };
+export type FileContext = { store: BridgeStore; dir: string; policy: Policy; cloud?: CloudConfig;
+  /** Only available to the local attachment service, never CLI/MCP arguments. */
+  lease?: import("./attachments/contract.ts").Lease;
+  only?: "lan"|"tailscale"|"r2";
+  active?: () => boolean;
+  accept?: (intent:Intent,action?:"probe"|"status"|"put")=>boolean;
+};
 
 export function readFileCard(path: string): FileCard { return read(path); }
-export async function createFileCard(store: BridgeStore, sender: FilePeer, cert: string, port: number, policy: Policy) {
+export async function createFileCard(store: BridgeStore, sender: FilePeer, cert: string, port: number, policy: Policy, only?: "lan"|"tailscale"|"r2") {
   config(sender && Object.keys(sender).sort().join(",") === "address,deviceId,publicKeyB64" &&
     [sender.address, sender.deviceId, sender.publicKeyB64].every(v => typeof v === "string" && v.length <= 320));
   const {lan,tailscale} = await listenAddresses();
   const card: Card = {
     type: "aimp-file-card/1", receiver: selfIdentity(store), sender, cert, port, policy,
     expires: Math.min(Date.now() + 86400_000, Date.parse(new X509Certificate(cert).validTo)),
-    lan: policy === "cloud-only" || policy === "disabled" ? [] : lan,
+    lan: only==="tailscale" || policy === "cloud-only" || policy === "disabled" ? [] : lan,
     tailscale: ["auto","private-only"].includes(policy) ? tailscale : [],
   };
   const record = await signed(store, card);
@@ -98,11 +105,13 @@ function permits(policy: Policy, route: Route) {
     (policy === "lan-only" && (route === "local" || route === "lan"));
 }
 async function recheck(ctx: FileContext, card: FileCard, role: "sender"|"receiver", route: Route) {
+  if (ctx.active && !ctx.active()) throw Error("denied");
   const c = await validateCard(ctx.store, card, role);
-  if (!permits(c.policy, route) || !permits(ctx.policy, route)) throw Error("denied");
+  if ((ctx.only&&ctx.only!==route)||!permits(c.policy, route) || !permits(ctx.policy, route)) throw Error("denied");
   const peer = role === "sender" ? c.receiver : c.sender;
   const code = await authorizeFile(ctx.store, peer, AbortSignal.timeout(12000));
   if (code !== "allowed") throw Error(code);
+  if (ctx.active && !ctx.active()) throw Error("denied");
   check(hash(c[role]) === hash(selfIdentity(ctx.store)));
 }
 function verifyIntent(i: Intent, card: FileCard, route: Route) {
@@ -156,6 +165,14 @@ type Direct = Exclude<Route,"r2">;
 export async function serveFiles(ctx: FileContext, card: FileCard, key: string, only?: Direct) {
   const c = await validateCard(ctx.store,card,"receiver");
   config(new X509Certificate(c.cert).checkPrivateKey(createPrivateKey(key)));
+  if (ctx.accept) {
+    check(ctx.active && only && only!=="local" && ctx.only===only && c.policy===ctx.policy);
+    return listenAttachment({
+      dir:ctx.dir, active:ctx.active, accept:ctx.accept,
+      authorize:()=>recheck(ctx,card,"receiver",only),
+      sign:value=>signFile(ctx.store,value),
+    },card as import("./attachments/contract.ts").Card,key,only);
+  }
   const current = await listenAddresses();
   const servers = [];
   try {
@@ -282,6 +299,10 @@ export async function sendFiles(ctx: FileContext, cards: FileCard[], path: strin
   const {name, bytes, sha256} = readPayload(path);
   if (ticket && ticket.sha256 !== sha256) throw Error("file_changed");
   await validateRecipients(ctx.store, cards);
+  if (ctx.lease) {
+    config(cards.length===1 && !ctx.cloud && ctx.policy==="cloud-only");
+    validateUploadLease(ctx.lease);
+  }
   const ids = cards.map(() => hex(16));
   if (!dryRun) await ticket?.claim?.(ids);
   const results = [];
@@ -303,6 +324,8 @@ export async function sendFiles(ctx: FileContext, cards: FileCard[], path: strin
         return authorizeFile(ctx.store,c.receiver,signal);
       },
       probe: async (route,signal) => {
+        if (ctx.only && ctx.only!==route) return {code:route==="local"?"not_local":route==="lan"?"lan_not_found":"denied"};
+        if (route === "r2" && ctx.lease) return {code:"ready"};
         if (route === "r2") return ctx.cloud ? cloudCheck(ctx.cloud,signal) : {code:"unconfigured"};
         const intent = { ...common, route };
         try {
@@ -341,7 +364,7 @@ export async function sendFiles(ctx: FileContext, cards: FileCard[], path: strin
         dispatched = true;
         if (!shared) {
           const {key,ciphertext} = encryptObject(bytes);
-          shared = {objectKey,key,upload:cloudPut(cloud,objectKey,ciphertext,timeout())};
+          shared = {objectKey,key,upload:ctx.lease ? grantPut(ctx.lease.put,ciphertext,timeout()) : cloudPut(cloud,objectKey,ciphertext,timeout())};
         }
         await shared.upload;
         record.phase = "stored";
@@ -350,8 +373,8 @@ export async function sendFiles(ctx: FileContext, cards: FileCard[], path: strin
         const seconds = Math.floor((expires - Date.now()) / 1000);
         const offer:Offer = {
           intent, contentKey:shared.key.toString("base64"),
-          get:await cloudGrant(cloud,objectKey,"GET",seconds),
-          put:await cloudGrant(cloud,receiptKey,"PUT",seconds),
+          get:ctx.lease?.get ?? await cloudGrant(cloud,objectKey,"GET",seconds),
+          put:ctx.lease?.ackPut ?? await cloudGrant(cloud,receiptKey,"PUT",seconds),
         };
         const token = await sealOffer(c.cert,await signed(ctx.store,offer));
         record.messageId = await notifyFile(ctx.store,c.receiver,id,token,sha256,intent.media,expires);
@@ -396,6 +419,7 @@ export async function fetchFile(ctx:FileContext,card:FileCard,key:string,id:stri
   const i: Intent = offer ? offer.intent : read(join(dir,"file.json"));
   verifyIntent(i,card,"r2");
   check(i.id === id && (!notice || (notice.sha256 === i.sha256 && notice.media === i.media)));
+  if (ctx.accept && !ctx.accept(i)) throw Error("denied");
   let receipt = await existing(ctx,card,i);
   if (!receipt) {
     check(offer);
@@ -439,8 +463,10 @@ export async function fileStatus(ctx: FileContext,id: string) {
   await recheck(ctx,card,"sender",i.route);
   let receipt: Receipt | undefined;
   if (i.route === "r2") {
-    if (!ctx.cloud || !record.receiptKey) throw Error("unconfigured");
-    const raw = await cloudGet(ctx.cloud,record.receiptKey,16384,timeout());
+    if ((!ctx.cloud && !ctx.lease) || !record.receiptKey) throw Error("unconfigured");
+    if (ctx.lease) validateUploadLease(ctx.lease);
+    const raw = ctx.lease ? await delegatedReceipt(ctx.lease.ackGet,timeout()) :
+      await cloudGet(ctx.cloud!,record.receiptKey,16384,timeout());
     if (raw) receipt = json(raw.toString("utf8"));
   } else {
     const {record:response} = await inspectDirect(ctx,card.value,i.route,"status",i,timeout(),60000);

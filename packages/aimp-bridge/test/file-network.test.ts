@@ -3,13 +3,13 @@ import { listenAddresses, selectEndpoint } from "../src/file-network.ts";
 
 const os = vi.hoisted(() => ({
   platform: vi.fn(), networkInterfaces: vi.fn(), existsSync: vi.fn(),
-  exec: vi.fn<(path: string, args: string[]) => string>(),
+  exec: vi.fn<(path: string, args: string[], forceCli?: string) => string>(),
 }));
 vi.mock("node:os", () => ({ platform: os.platform, networkInterfaces: os.networkInterfaces }));
 vi.mock("node:fs", () => ({ existsSync: os.existsSync }));
 vi.mock("node:child_process", () => ({
-  execFile(path: string, args: string[], _opts: object, cb: (err: Error | null, out?: string) => void) {
-    try { cb(null, os.exec(path, args)); } catch { cb(Error("unavailable")); }
+  execFile(path: string, args: string[], opts: { env?: NodeJS.ProcessEnv }, cb: (err: Error | null, out?: string) => void) {
+    try { cb(null, os.exec(path, args, opts.env?.TAILSCALE_BE_CLI)); } catch { cb(Error("unavailable")); }
   },
 }));
 
@@ -113,6 +113,19 @@ describe("physical LAN", () => {
 });
 
 describe("tailnet selection", () => {
+  it("forces CLI mode for both macOS app probes without changing other commands or the parent", async () => {
+    const cli = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+    const initial = process.env.TAILSCALE_BE_CLI;
+    expect((await listenAddresses()).tailscale).toEqual(self.TailscaleIPs);
+    expect(await probe("tailscale", "100.80.0.2")).toMatchObject({ code: "ready" });
+    const calls = os.exec.mock.calls;
+    expect(calls.filter(([path]) => path === cli).map(([,args,flag]) => [args,flag])).toEqual([
+      [["status", "--json"], "1"], [["status", "--json"], "1"],
+    ]);
+    expect(calls.filter(([path]) => path !== cli).every(([, ,flag]) => flag === undefined)).toBe(true);
+    expect(process.env.TAILSCALE_BE_CLI).toBe(initial);
+  });
+
   it("selects only bound nodes and normalizes numeric IPv6 addresses", async () => {
     expect(await probe("tailscale", "FD7A:115C:A1E0:0:0:0:0:2")).toEqual({
       code: "ready", host: "fd7a:115c:a1e0::2", localAddress: "fd7a:115c:a1e0::1", path: "unknown",

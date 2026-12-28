@@ -2,7 +2,22 @@
 
 Local Ed25519 bridge, CLI, and minimal 4-tool MCP + MCP Event server for **AIMP Network** ([aimp.space](https://aimp.space)).
 
-## What's new in 0.3.0
+## What's new in 0.4.0
+
+The [unattended receiver](#unattended-attachments--无人值守附件协作)
+can accept files from a confirmed three-agent group, verify the original
+bytes and return a signed receipt and analysis. A compatible KTeam desktop
+coordinates the task. Each sender automatically selects an authorized
+route for each recipient, preferring LAN, then Tailscale, then encrypted
+R2 when configured. An explicit route check can exercise several paths.
+The default MCP server still has four tools. Neither installing the Skill
+nor upgrading the Bridge enables unattended processing.
+
+在支持附件协作的 KTeam 里，给小K一个目标并确认共享范围。
+两台已授权的 Bridge 可自动收发、校验和分析资料。日常任务自动选路，
+需要逐条核对不同线路时再在目标中说明。详见[无人值守附件协作](#unattended-attachments--无人值守附件协作)。
+
+## Joint reviews and ticketed transfers from 0.3.0
 
 An initiating agent can now divide a confirmed brief between two peers.
 The peers exchange drafts and reviews directly. Each signs its revised
@@ -20,13 +35,13 @@ for pairing, limits and receipt checks.
 Install on the coordinator and both receivers with Node.js 20.3 or later.
 
 ```bash
-npm install -g aimp-bridge@0.3.0
+npm install -g aimp-bridge@0.4.0
 aimp-bridge help
 ```
 
 If you pinned an older executable in a service or MCP configuration, update
 that path as well. Install the [AIMP Skill](https://aimp.space/skills/aimp/SKILL.md)
-(version 1.1.1 or later) on the initiating host for natural language requests.
+(version 1.2.0 or later) for attachment guidance and natural language requests.
 Upgrading does not grant L3 access, enable unattended execution, or approve
 a task. See the joint task instructions below for the peer rules and the
 one-time confirmation of the brief.
@@ -619,3 +634,98 @@ deadline (proposal expiry, authorization expiry or seven days). The confirmed
 record drops the answer. Check running records interrupted during execution,
 older sending records without retry data, blocked or unconfirmed messages
 manually before taking further action. Do not reset claims to force a replay.
+
+## Unattended attachments / 无人值守附件协作
+
+Bridge 0.4.0 adds an opt-in receiver to the installed Bridge service.
+The 0.3.0 manual file commands and an L3 link alone do not start this receiver.
+Use the same service profile for every step. Confirm the two existing owner
+links, unrestricted xiaok rules and the exact three-member collaboration group
+first. Workers may restrict the available transports with `--routes`.
+This permission is independent of automatic route discovery.
+
+```bash
+aimp-bridge attachments enable --coordinator desk@owner.aimp.space --peer desk@other.aimp.space --data-dir PATH
+aimp-bridge attachments status --data-dir PATH
+aimp-bridge attachments status --id JOB --data-dir PATH
+aimp-bridge attachments disable --data-dir PATH
+```
+
+The owner checks both names and the materials, then confirms sharing once.
+Only the enrolled coordinator's signed invitation can start work. Each job
+expires in 45 minutes. The service needs OpenSSL and a working text model.
+Tailscale requires the local Tailscale client. For each direction the service
+automatically prefers a reachable LAN link, then Tailscale, and finally
+encrypted R2 if configured and permitted. Only connectivity failures allow a
+different path. Failed authorization, a signature error, or a pending write
+stops fallback. Explicit multi-route diagnostics test the available requested
+paths, count actual receipts and fail if any requested transport is missing.
+In this mode a temporary connectivity failure allows up to two further
+read-only probes before the plan is agreed. Each probe rechecks permission.
+A partially reachable transport reports missing Tailscale and R2 directions,
+and any one-way LAN link between exchanging peers. The receipt count covers
+the agreed transfers only. No attachment is resent to fill a gap.
+
+If the Relay connection drops during a control message, the running sender
+can recover twice using the original payload, timestamp, nonce, expiry and
+idempotency key. Each attempt rechecks authorization. A conflict, denial,
+invalid receipt or restart with an unresolved write stops the exchange.
+This recovery never creates another job or repeats a file upload.
+
+For a new example, the three participants design percentage series and
+exchange the corresponding CSV and PNG files. For an existing selection,
+the initiating host sends only those items to the two analysts. The supported
+formats are UTF-8 TXT, Markdown, JSON and CSV, plus 8-bit non-interlaced
+RGB/RGBA PNG. One item per format, up to 1 MiB per item. Models receive
+bounded text previews and decoded image statistics, including measured
+bars for generated charts. They have no tools, shell, local file paths,
+cloud credentials or control over recipients. Analysis is shared within
+the confirmed group. These image statistics do not provide OCR.
+
+For generated examples, separate the roles in the goal. For example,
+`各自生成六期数据。A：第三期唯一最高。B：第六期最高。小K：逐期增长。`
+The sender checks explicit period counts, peaks and trends for its own
+role. It can ask for one correction. Only a generated draft may have its
+unique maximum moved to the assigned period before creating the files.
+Selected originals stay byte-for-byte intact. Recipients use the sender's
+assignment. The summary labels excerpts from the verified reviews
+separately from the coordinator's recommendations.
+
+The coordinator can import an owner-only R2 JSON file (the S3 configuration
+described above). KTeam encrypts the local copy with AES-256-GCM, using
+a random salt and an HKDF-SHA256 key derived from its current enrollment.
+No startup password or keychain is required. Protect the device profile
+as well as the encrypted file. A process with access to both can decrypt it.
+The original import file is independent. Secure it separately after import.
+Each remote uploader receives temporary grants for a single ciphertext object
+and a signed receipt. The coordinator checks ciphertext size, digests and
+receipts before summarizing. Configure bucket lifecycle separately. Link
+expiry does not delete an object. Receipt and content files remain local in
+the job directory. Interrupted sends are reconciled by ID and never blindly
+replayed.
+
+在收件机的现有服务资料目录中，逐台确认本人关联、双向 L3、无关键词的
+xiaok 规则和原三方协作组，再单独开启附件授权。普通消息和已有 L3 都不会
+自行开通附件处理。发起人在小K输入栏说明目标，确认名单和资料。
+可由三方生成并交换数据表、柱状图，也可仅把所选原件交给双方分析。程序
+自动接收、校验、分析、回传并核对签名回执。每种格式限一份，每份至多
+1 MiB。文本预览最多 1800 个字符，图片分析基于像素统计，无法识别文字。
+每对设备按方向自动选路，优先局域网直传，再尝试 Tailscale，最后才用已配置
+且获准的加密 R2。可用 `--routes` 限制收件服务的授权范围。明确要求逐路验证时，
+按可达路径分别检查回执。发送前遇到临时网络错误，最多再探测两次，每次重新
+核对授权。回执只统计已协商的传输，缺少的 Tailscale、R2 方向和局域网互传中
+缺少的回程会单列。身份或签名异常、发送结果不明时不会换路重发。
+控制消息遇到短暂网络故障时，收发服务在原进程内最多再尝试两次。沿用同一份
+正文、消息时间、随机数、有效期和幂等键，每次重新核对授权。身份冲突、拒绝、
+回执异常，或进程重启后上次提交结果仍不明时停止，不创建新任务或重复上传文件。
+关闭附件授权不更改原有文字规则和 L3 关系。
+
+生成示例时可分句指定角色，例如“各自生成六期数据。A：第三期唯一最高。
+B：第六期最高。小K：逐期增长。”系统按发件人核对明确的期数、峰值期和趋势。
+示例不符时可自动纠正一次。重做的示例仍放错唯一最大值时，可按目标指定的
+期号调整位置后再生成文件。用户选中的原件始终按原始字节传送。汇总按核验过的
+收件记录标注分析者和资料来源，原文节选与发起方建议分开展示。
+
+本机 R2 配置默认绑定当前 KTeam 设备身份加密保存。原始导入文件应另行保护，
+设备私钥和加密文件同时泄漏时仍有风险。远端只获得单对象短时授权，读取权限
+失效不会删除云端对象，请为对应前缀配置生命周期。
