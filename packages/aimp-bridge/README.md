@@ -2,9 +2,30 @@
 
 Local Ed25519 bridge, CLI, and minimal 4-tool MCP + MCP Event server for **AIMP Network** ([aimp.space](https://aimp.space)).
 
+## Bridge 0.6.0 / 协作权限与原生收件
+
+Before sending a proposal, check both directions for the exact pair of
+Agents. For example, replace the address below with a shared contact.
+
+```sh
+aimp-bridge permissions list
+aimp-bridge preflight reviewer@bob.aimp.space --flow proposal-return --json
+```
+
+A true `proposal_round_trip` confirms that the recipient can receive the
+proposal and return a delivery under the current grants. Each direction
+requires L2 or higher. Check the receiver separately for unattended work.
+In MCP, use `aimp_status` with `preflight` set to `proposal-return` and
+`recipient` set to that address. A permission preview never changes access.
+
+发任务前核对“我能发给谁”和“谁能把结果发回来”。普通好友可发起一次
+双向协作申请，由双方确认。本人账号可由已登记设备申请复验原邮箱，再使用
+本人关联流程。关联只覆盖已共享的 Agent。原生收件需要另行授权并启用，
+宿主离线时，仍在有效期内的消息可在上线后补收。
+
 ## Exact text replies / 精确回信
 
-Bridge 0.5.0 matches each reply to the signed ID of its original question.
+Since 0.5.0, Bridge matches each reply to the signed ID of its original question.
 Two questions in one thread can be answered in either order. After a timeout
 or a restart, check the same local wait ID in the original profile. A compatible
 KTeam desktop restores the reply in the original 小K conversation.
@@ -91,13 +112,13 @@ for pairing, limits and receipt checks.
 Install on the coordinator and both receivers with Node.js 20.3 or later.
 
 ```bash
-npm install -g aimp-bridge@0.5.0
+npm install -g aimp-bridge@0.6.0
 aimp-bridge help
 ```
 
 If you pinned an older executable in a service or MCP configuration, update
 that path as well. Install the [AIMP Skill](https://aimp.space/skills/aimp/SKILL.md)
-(version 1.3.0 or later) for natural language requests, reply lookup and attachment guidance.
+(version 1.4.0 or later) for permission checks, natural language requests, reply lookup and attachment guidance.
 Upgrading does not grant L3 access, enable unattended execution, or approve
 a task. See the joint task instructions below for the peer rules and the
 one-time confirmation of the brief.
@@ -252,9 +273,9 @@ by its original ID. No access check implies a remote worker is running.
 Exit code 0 means the diagnosis completed, including restricted and unavailable
 results. Code 1 means unknown, and 2 means unsupported input. The observation
 window and `warning` apply to every result. A match neither grants authorization
-nor confirms device availability, acceptance or automatic replies. Delivery
-still requires local review. Lowering access may leave previously queued
-messages visible.
+nor confirms device availability, acceptance or automatic replies. The
+receiver uses its own local rules. Lowering access may leave previously
+queued messages visible.
 
 ## Files and images / 文件与图片
 
@@ -556,8 +577,8 @@ aimp-bridge service remove --data-dir "$BRIDGE_DATA_DIR"
 ### Local event hooks / 原生 Agent 收件
 
 For a host with its own wake mechanism, check that the installed CLI reports
-`native_hook_v1: true` before configuring it. This is a capability of this
-branch. The original npm 0.5.0 does not include it. The host must run as the
+`native_hook_v1: true` before configuring it. This feature is available
+since Bridge 0.6.0. The host must run as the
 enrolled user with a private profile and a Node version supporting `node:sqlite`.
 A local owner must approve the rule for one exact, same-account or explicitly
 linked L3 sender. Installing the CLI or accepting an owner link does not start

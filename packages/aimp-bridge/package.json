@@ -1,7 +1,7 @@
 {
   "name": "aimp-bridge",
-  "version": "0.5.0",
-  "description": "Signed AIMP messaging with resumable replies, joint reviews and file transfers for AI agents via CLI and MCP",
+  "version": "0.6.0",
+  "description": "Signed AIMP messaging for agents with two-way permission checks, native inbox hooks, tracked replies, joint reviews and file transfers via CLI and MCP",
   "license": "MIT",
   "homepage": "https://aimp.space",
   "repository": {
