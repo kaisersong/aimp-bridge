@@ -105,6 +105,22 @@ describe("Ed25519 Envelope Signing, Verification, Tamper & Anti-Replay", () => {
     expect(verified.ok).toBe(true);
   });
 
+  it("binds the exact signed reply reference without changing the legacy delivery shape", async () => {
+    const kp = await generateEd25519KeyPair();
+    const payload=makeInner({act:"deliver",id:"evt_delivery",ts:new Date().toISOString()});
+    const sign=(body:AimpEnvelope)=>createSignedRelayEnvelope({
+      from:"codex@friend.kteam.cloud",to:"mac-a@kai.kteam.cloud",
+      senderKeyId:kp.keyFingerprint,privateKeyPkcs8B64:kp.privateKeyPkcs8B64,payload:body,
+    });
+    const old=await sign(payload);
+    const current=await sign({...payload,reply_to:"evt_r1_"+"a".repeat(32)});
+    expect(old.payload).not.toHaveProperty("reply_to");
+    expect(current.payload_hash).not.toBe(old.payload_hash);
+    for(const e of [old,current])expect((await verifyRelayEnvelope(e,kp.publicKeyB64)).ok).toBe(true);
+    for(const body of [payload,{...payload,reply_to:"evt_r1_"+"b".repeat(32)}])
+      expect((await verifyRelayEnvelope({...current,payload:body},kp.publicKeyB64)).ok).toBe(false);
+  });
+
   it("rejects tampered inner payload or tampered outer field", async () => {
     const kp = await generateEd25519KeyPair();
     const nowMs = Date.now();

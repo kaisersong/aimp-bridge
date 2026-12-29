@@ -1,3 +1,4 @@
+import { candidates } from "./reply-access.ts";
 import { parseFederatedAddress } from "@aimp-relay/protocol";
 import type { AimpBridgeClient } from "./client.ts";
 import { confirmLocal } from "./confirm-local.ts";
@@ -16,7 +17,7 @@ export async function owner(client: AimpBridgeClient, args: string[], flags: Rec
   const {friends,own_agents} = await client.listFriends(cfg.relayUrl);
   const contacts = friends.filter(f=>f.status==="active" && f.handle!==self);
   if (action === "list" && !target) {
-    console.log(JSON.stringify({self,own_agents,contacts:contacts.map(f=>({
+    console.log(JSON.stringify({self,address:cfg.address,own_agents,...candidates({own_agents,friends},cfg.address),contacts:contacts.map(f=>({
       handle:f.handle, owner_link:f.owner_link, incoming:f.my_exposed_agents, outgoing:f.peer_exposed_agents,
     }))}));
     return;

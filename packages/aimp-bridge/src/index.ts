@@ -12,3 +12,6 @@ export { AttachmentInbox } from "./attachment-service.ts";
 export { Exchange as AttachmentExchange, newGrid as attachmentPlan, readView as attachmentStatus,
   type Host as AttachmentHost, type Snapshot as AttachmentSnapshot } from "./attachments/session.ts";
 export { type Route as AttachmentRoute, type Grid as AttachmentPlan } from "./attachments/contract.ts";
+export { submitText, type SendInput } from "./reply-send.ts";
+export { readReply, type WaitOptions } from "./reply-reader.ts";
+export { trackingAvailable } from "./reply-store.ts";

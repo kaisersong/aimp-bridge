@@ -280,3 +280,30 @@ it("never acknowledges a mismatched, held, unverified, revoked or unstored resul
   expect(mock.ackPendingMessages).not.toHaveBeenCalled();
   expect(turn).not.toHaveBeenCalled();
 });
+
+it("isolates two tracked questions on one thread, but preserves the legacy delivery queue",async({onTestFinished})=>{
+  const {service,e,turn,mock}=setup(onTestFinished);
+  const make=(n:string)=>({...e,id:"msg_"+n,sig:"sig_"+n,payload_hash:"hash_"+n,
+    payload:{...e.payload,id:"evt_r1_"+n.repeat(32),body:n}});
+  const first=make("a"),second=make("b");
+  mock.getPendingMessages.mockResolvedValue({messages:[first,second].map(envelope=>({id:envelope.id,status:"waiting",envelope}))});
+  let finish!:()=>void;
+  const gate=new Promise<void>(resolve=>{finish=resolve;});
+  turn.mockImplementation(async(...args:unknown[])=>{
+    if(args[0]==="a")await gate;
+    return "answer "+String(args[0]);
+  });
+  const worker=service();
+  const scan=worker.scan();
+  try {
+    await vi.waitFor(()=>expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    expect(mock.sendMessage).toHaveBeenCalledWith(from,"answer b",expect.objectContaining({replyTo:second.payload.id,threadId:"thr"}));
+  } finally {
+    finish();
+    await scan;
+  }
+  await worker.scan();
+  expect(mock.sendMessage).toHaveBeenLastCalledWith(from,"answer a",expect.objectContaining({replyTo:first.payload.id,threadId:"thr"}));
+  expect(mock.sendMessage).toHaveBeenCalledTimes(2);
+  expect(turn).toHaveBeenCalledTimes(2);
+});

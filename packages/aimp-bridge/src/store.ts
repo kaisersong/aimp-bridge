@@ -1,4 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, openSync, fsyncSync, closeSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { locked, digest, trackingAvailable } from "./reply-store.ts";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -55,7 +58,7 @@ export class BridgeStore {
   constructor(dataDir?: string, { create = true } = {}) {
     this.dataDir = dataDir ?? process.env.AIMP_BRIDGE_DATA_DIR ?? join(homedir(), ".aimp-bridge");
     this.keysDir = join(this.dataDir, "keys");
-    if (create) mkdirSync(this.keysDir, { recursive: true });
+    if (create) mkdirSync(this.keysDir, { recursive: true, mode: 0o700 });
   }
 
   private readJson<T>(filePath: string, fallback: T): T {
@@ -63,11 +66,22 @@ export class BridgeStore {
     return JSON.parse(readFileSync(filePath, "utf8")) as T;
   }
 
-  private writeJson(filePath: string, data: unknown, mode?: number): void {
-    writeFileSync(filePath, JSON.stringify(data, null, 2) + "\n", "utf8");
-    if (mode !== undefined) {
-      chmodSync(filePath, mode);
+  private writeJson(filePath: string, data: unknown, mode = 0o600): void {
+    const temp = filePath + "." + randomUUID() + ".tmp";
+    try {
+      const fd = openSync(temp, "wx", mode);
+      try {
+        writeFileSync(fd, JSON.stringify(data, null, 2) + "\n");
+        fsyncSync(fd);
+      } finally { closeSync(fd); }
+      renameSync(temp, filePath);
+    } finally {
+      rmSync(temp, {force:true});
     }
+  }
+
+  private serialize<T>(work: () => T) {
+    return trackingAvailable ? locked(this.dataDir, work) : work();
   }
 
   keyPath(): string {
@@ -125,6 +139,10 @@ export class BridgeStore {
   }
 
   pinPeer(peer: PinnedPeer): void {
+    this.serialize(() => this.savePin(peer));
+  }
+
+  private savePin(peer: PinnedPeer): void {
     const pins = this.loadPins();
     const key = peer.address.toLowerCase();
     const existing = pins[key];
@@ -142,11 +160,25 @@ export class BridgeStore {
   }
 
   appendInbox(msg: DowngradedInboundMessage): boolean {
+    if(!trackingAvailable)return this.appendVerified(msg);
+    return locked(this.dataDir,db=>{
+      const created=this.appendVerified(msg);
+      this.allocateEvent(db,msg);
+      return created;
+    });
+  }
+
+  private appendVerified(msg: DowngradedInboundMessage): boolean {
     const inbox = this.loadInbox();
-    const dup = inbox.some(
-      (m) => m.outer.nonce === msg.outer.nonce || m.inner.id === msg.inner.id,
+    const dup = inbox.find(
+      (m) => m.fromAddress === msg.fromAddress && m.toAddress === msg.toAddress &&
+        (m.outer.nonce === msg.outer.nonce || m.inner.id === msg.inner.id),
     );
-    if (dup) return false;
+    if (dup) {
+      if (dup.outer.sig !== msg.outer.sig || dup.outer.payload_hash !== msg.outer.payload_hash ||
+          dup.envelopeId !== msg.envelopeId || dup.inner.id !== msg.inner.id) throw Error("inbox_identity_conflict");
+      return false;
+    }
     inbox.push(msg);
     this.writeJson(join(this.dataDir, "inbox.json"), inbox);
     return true;
@@ -167,5 +199,26 @@ export class BridgeStore {
 
   saveEventSeq(seq: number): void {
     this.writeJson(join(this.dataDir, "event-cursor.json"), { seq });
+  }
+
+  eventSequence(msg: DowngradedInboundMessage) {
+    if (!trackingAvailable) {
+      const seq = this.loadEventSeq() + 1;
+      this.saveEventSeq(seq);
+      return seq;
+    }
+    return locked(this.dataDir, db => this.allocateEvent(db,msg));
+  }
+
+  private allocateEvent(db:DatabaseSync,msg:DowngradedInboundMessage){
+      const cfg=this.loadConfig();
+      const key = digest([cfg?.relayUrl,cfg?.deviceId,msg.fromAddress,msg.toAddress,msg.envelopeId]);
+      const old = db.prepare("SELECT seq FROM events WHERE identity=?").get(key);
+      if (old) return Number(old.seq);
+      const max = db.prepare("SELECT MAX(seq) AS n FROM events").get();
+      const seq = Math.max(Number(max?.n ?? 0), this.loadEventSeq()) + 1;
+      db.prepare("INSERT INTO events VALUES(?,?)").run(key, seq);
+      this.saveEventSeq(seq);
+      return seq;
   }
 }
