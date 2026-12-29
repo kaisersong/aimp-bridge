@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import metadata from "../package.json" with { type: "json" };
 import { randomHex } from "@aimp-relay/protocol";
 import { formatInboxEntry } from "./inbox-format.ts";
 import { submitText, waitMillis } from "./reply-send.ts";
@@ -53,6 +54,10 @@ function parseArgs(argv: string[]): { cmd: string; flags: Record<string, string>
 }
 
 async function main(): Promise<void> {
+  if (process.argv[2] === "--version" || process.argv[2] === "-v") {
+    console.log(metadata.version);
+    return;
+  }
   if (process.argv[2] === "files") return fileCli(process.argv.slice(3));
   if (process.argv[2] === "preflight") return preflightCli(process.argv.slice(3));
   const { cmd, flags, positional } = parseArgs(process.argv.slice(2));
@@ -340,7 +345,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.log("Commands: init | login | owner-register | owner-verify-email | owner-approve | enroll | friend-invite | friend-accept | friend-confirm | permissions | preflight | files | attachments | owner | rules | collab | joint | text-turn | service | auto-reply | capabilities --json | send | wait | listen | draft-approval | approve | mcp");
+  console.log("Commands: init | login | owner-register | owner-verify-email | owner-approve | enroll | friend-invite | friend-accept | friend-confirm | permissions | preflight | files | attachments | owner | rules | collab | joint | text-turn | service | auto-reply | --version | capabilities --json | send | wait | listen | draft-approval | approve | mcp");
 }
 
 main().catch((err) => {
