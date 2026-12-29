@@ -8,6 +8,7 @@ import { redactOutboundSecrets } from "./security.ts";
 import { canReference, plainLetter, textThread } from "./reply-wire.ts";
 import { authorization, defaultRule, type Rule } from "./rules.ts";
 import { dispatchAimpTask } from "./dispatch.ts";
+import { closeHook, enqueueHook, hookProgress } from "./native-hook.ts";
 import { Collaboration, isCollaboration, type CollaborationTurn } from "./collaboration.ts";
 import { AttachmentInbox } from "./attachment-service.ts";
 import { isControl } from "./attachments/wire.ts";
@@ -94,6 +95,7 @@ export class AutoReply {
   }
 
   private async dispatch(rule: Rule,e:RelayEnvelope,meta:{id:string;thread:string}) {
+    if (rule.target==="hook") throw Error("hook_requires_inbox");
     if (rule.target==="xiaok") return this.turn(e.payload.body);
     const abort = new AbortController();
     const monitor = setInterval(() => {
@@ -134,7 +136,8 @@ export class AutoReply {
     const record = (state: string, extra = {}, delivery?: Delivery) => {
       // Only the private, replace-on-write claim may contain the redacted answer.
       const data = JSON.stringify({state, ...meta, signature:e.sig, hash:e.payload_hash, ...extra, delivery});
-      if (state === "running") writeFileSync(file,data,{flag:"wx",mode:0o600});
+      if (state === "running" || (state==="pending" && rule.target==="hook" && delivery?.attempt===0))
+        writeFileSync(file,data,{flag:"wx",mode:0o600});
       else {
         const temp = file + "." + randomHex(8) + ".tmp";
         writeFileSync(temp,data,{flag:"wx",mode:0o600});
@@ -165,13 +168,31 @@ export class AutoReply {
       await this.client.processInboundEnvelope(e,true);
     } else {
       if (Date.now() >= Math.min(this.policy.until, Date.parse(e.expires_at))) return false;
+      const hook=rule.target==="hook"?hookProgress(this.client,e,rule):undefined;
+      if (hook?.state==="blocked") return false;
+      // The signed proposal and the durable claim were stored before ACK.
+      // Let unrelated replies and other jobs progress while the host works.
+      if (hook?.state==="waiting") {
+        // A revoked link cannot remain a source of new wake signals.
+        if (!await this.allowed(e,rule)) {
+          closeHook(this.client.store.dataDir,meta.id);
+          log("hook_cancelled",meta);
+        }
+        return true;
+      }
       await this.client.processInboundEnvelope(e,true);
       if (!await this.allowed(e,rule) || !this.current(e,rule)) return false;
-      // Exclusive claim survives a crash, including during the model invocation.
-      record("running");
+      if (hook?.state==="new") {
+        const queued=enqueueHook(this.client,e,rule,this.policy.until);
+        if (queued) log("hook_queued",meta);
+        return queued;
+      }
+      // The native handler already claimed its turn atomically in SQLite.
+      if (!hook) record("running");
       let answer: string;
       try {
-        answer = redactOutboundSecrets(await this.dispatch(rule,e,meta)).text.trim();
+        const result=hook?.state==="ready"?hook.answer:await this.dispatch(rule,e,meta);
+        answer = redactOutboundSecrets(result).text.trim();
         if (!answer || answer.length > 4000 || !textThread(e.payload.thread_id,answer)) throw new Error("invalid_result");
       } catch {
         log("agent_failed",meta);
@@ -186,6 +207,7 @@ export class AutoReply {
       };
       // Even the permission recheck may fail when connectivity drops during a turn.
       record("pending", {}, delivery);
+      if (hook) closeHook(this.client.store.dataDir,meta.id);
     }
     const attempt = ++delivery.attempt;
     const defer = (stage: "permissions" | "submission") => {

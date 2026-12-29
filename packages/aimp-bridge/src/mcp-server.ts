@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createInterface } from "node:readline";
+import { proposalReport, requireTaskReturn } from "./preflight.ts";
 import { candidates, checkWait } from "./reply-access.ts";
 import { readReply } from "./reply-reader.ts";
 import { submitText, waitMillis } from "./reply-send.ts";
@@ -8,7 +9,7 @@ import { trackingAvailable } from "./reply-store.ts";
 import { formatInboxEntry, type AimpMcpEventPayload } from "./inbox-format.ts";
 import metadata from "../package.json" with { type: "json" };
 import { hasDuplicateJsonKeys, type DowngradedInboundMessage } from "@aimp-relay/protocol";
-import { AimpBridgeClient, resolveRelayUrl } from "./client.ts";
+import { AimpBridgeClient, resolveRelayUrl, type FriendDirectory } from "./client.ts";
 import {
   ALLOWED_MCP_SEND_ACTS,
   assertMcpSendAllowed,
@@ -18,6 +19,18 @@ import {
 import type { BridgeStore } from "./store.ts";
 import { callFileTool, fileError, fileTools } from "./file-mcp.ts";
 import { jointTools, type JointSession } from "./joint.ts";
+
+// Permission rationales are untrusted, free-form owner UI content. The Agent
+// needs the endpoints, decisions and scopes, never an instruction from a reason.
+function contactView(data:FriendDirectory,address:string) {
+  const summary=({reason: _reason,...fields}:{reason:string})=>fields;
+  const friends=data.friends.map(row=>({
+    ...row,
+    permission_requests:row.permission_requests?.map(summary),
+    bilateral_requests:row.bilateral_requests?.map(summary),
+  }));
+  return {...data,friends,address,...candidates(data,address)};
+}
 
 /**
  * MCP Server Tool Registry (RL-04 + H2 + H3).
@@ -33,7 +46,7 @@ export const MCP_TOOLS = [
   {
     name: "aimp_list_contacts",
     description:
-      "List own_candidates (same account), linked_candidates (explicit links), friends and directional Agent permissions (L1/L2/L3). Visibility alone grants no automation.",
+      "List own_candidates (same account), linked_candidates (explicit links), friends and directional Agent permissions (L1/L2/L3). Read routes.outbound, inbound and proposal_round_trip together. A local owner must confirm consent.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -103,14 +116,16 @@ export const MCP_TOOLS = [
   {
     name: "aimp_status",
     description:
-      "Inspect local AIMP identity, Relay connection state, inbox count, or query a specific outbound message's delivery status.",
+      "Inspect local AIMP status, delivery or an exact reply. For a read-only two-way task check use preflight='proposal-return' and recipient. request_tier previews owner consent only.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
         ...(trackingAvailable ? {wait_id:waitField,wait_timeout_sec:{type:"integer",minimum:0,maximum:25}}:{}),
+        preflight: {type:"string",enum:["proposal-return"],description:"Check propose and deliver permissions without sending."},
+        request_tier: {type:"string",enum:["L2","L3"],description:"Preview a minimum tier for both directions. Never changes permission."},
         message_id: { type: "string", description: "Optional message ID to check delivery lifecycle status on the Relay" },
-        recipient: { type: "string", description: "Optional recipient address when checking message_id status" },
+        recipient: { type: "string", description: "Agent address required for preflight, or optional with message_id" },
       },
     },
   },
@@ -409,7 +424,7 @@ export async function handleMcpRequest(
         jsonrpc: "2.0",
         id,
         result: {
-          contents: [{ uri, mimeType: "application/json", text: JSON.stringify({ ...data,address:cfg.address,...candidates(data,cfg.address) }, null, 2) }],
+          contents: [{ uri, mimeType: "application/json", text: JSON.stringify(contactView(data,cfg.address), null, 2) }],
         },
       };
     }
@@ -495,7 +510,7 @@ export async function handleMcpRequest(
           jsonrpc: "2.0",
           id,
           result: {
-            content: [{ type: "text", text: JSON.stringify({ enrolled: true, address: cfg.address, ...data, ...candidates(data,cfg.address) }, null, 2) }],
+            content: [{ type: "text", text: JSON.stringify({ enrolled: true, ...contactView(data,cfg.address) }, null, 2) }],
           },
         };
       } catch (err) {
@@ -561,11 +576,13 @@ export async function handleMcpRequest(
         }
 
         const client = new AimpBridgeClient(store);
+        const gate=act==="propose" ? await requireTaskReturn(client,to,trustedRelayUrl) : undefined;
         const res = await client.sendMessage(to, bodyRedacted.text, {
           act,
           threadId: safeThreadId,
           inlineAttachments: safeAttachments,
           relayUrlOverride: trustedRelayUrl,
+          ...gate,
         });
 
         return {
@@ -649,6 +666,16 @@ export async function handleMcpRequest(
 
     if (toolName === "aimp_status") {
       try {
+        if (args.preflight!==undefined || args.request_tier!==undefined) {
+          const {recipient,preflight,request_tier}=args;
+          if (preflight!=="proposal-return" || typeof recipient!=="string" || !recipient.trim() ||
+            (request_tier!==undefined && request_tier!=="L2" && request_tier!=="L3") ||
+            Object.keys(args).some(k=>!["recipient","preflight","request_tier"].includes(k)))
+            return {jsonrpc:"2.0",id,error:{code:-32602,message:"invalid_preflight_parameters"}};
+          const report=await proposalReport(new AimpBridgeClient(store),recipient.trim(),trustedRelayUrl,request_tier)
+            .catch(()=>({flow:"proposal-return",outbound:"unknown",proposal_round_trip:false,next:"check_enrollment"}));
+          return {jsonrpc:"2.0",id,result:{content:[{type:"text",text:JSON.stringify(report)}]}};
+        }
         if (args.wait_id!==undefined || args.wait_timeout_sec!==undefined) {
           if (Object.keys(args).some(k=>k!=="wait_id" && k!=="wait_timeout_sec"))
             return {jsonrpc:"2.0",id,error:{code:-32602,message:"invalid_wait_parameters"}};

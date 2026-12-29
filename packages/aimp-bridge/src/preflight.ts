@@ -3,18 +3,20 @@ import {
   evaluatePermissionGate, parseFederatedAddress,
   type FederatedAddress, type PermissionTier,
 } from "@aimp-relay/protocol";
-import { AimpBridgeClient, resolveRelayUrl } from "./client.ts";
+import { AimpBridgeClient, resolveRelayUrl, type FriendDirectory } from "./client.ts";
 import { BridgeStore, type BridgeConfig } from "./store.ts";
 
 const usage = "aimp-bridge preflight <address> --flow proposal-return [--json] [--data-dir <dir>]";
 const warning = "检查仅反映刚才读到的授权。它不验证收件设备，也不能确认对方启用了自动回复。降低权限可以阻止新的不合规发送，已排队或已送达的消息可能仍可见。";
 const advice = {
-  check_usage: "仅支持同一 Relay 下不同账号之间的纯文本提案和原路交付。用法 " + usage,
+  check_usage: "仅支持同一 Relay 下两个不同 Agent 的纯文本提案和原路交付。用法 " + usage,
   check_enrollment: "无法核实权限。请检查当前设备的登录状态、Relay 配置和网络。",
   check_contact: "请核对收件地址和联系人共享设置。",
   request_access_to_peer_agent: "如需发提案，由你申请访问对方这个 Agent 的 L2 权限，由对方确认。",
   review_my_sharing: "如需原路交付，请先决定是否向对方账号开放当前发起 Agent，再由对方申请 L2。",
   peer_requests_access_to_my_agent: "如需原路交付，由对方申请访问你当前发起 Agent 的 L2 权限，由你确认。",
+  request_bilateral: "可在本机发起双向协作申请。双方核对去程和回程后生效，保留已有更高等级。",
+  await_decision: "已有涉及该 Agent 的权限申请，请先处理或等待对方确认。",
   local_review: "检查时两个方向的档位均符合，仍需本地评审。这不代表对方已接单。",
 };
 
@@ -23,6 +25,9 @@ type Diagnosis = {
   outbound: TierCheck | "unsupported" | "unknown" | "unavailable";
   return?: TierCheck | "return_not_shared";
   next: keyof typeof advice;
+  outbound_tier?: PermissionTier;
+  return_tier?: PermissionTier | null;
+  proposal_round_trip?: boolean;
 };
 type Friends = Awaited<ReturnType<AimpBridgeClient["listFriends"]>>["friends"];
 const unknown: Diagnosis = { outbound: "unknown", next: "check_enrollment" };
@@ -77,10 +82,83 @@ export function diagnose(friends: Friends, self: FederatedAddress, peer: Federat
   if (outbound === "tier_insufficient") next = "request_access_to_peer_agent";
   else if (back === "return_not_shared") next = "review_my_sharing";
   else if (back === "tier_insufficient") next = "peer_requests_access_to_my_agent";
-  return { outbound, return: back, next };
+  if (friend.owner_link?.status==="active" &&
+      (!/^[a-f0-9]{32}$/.test(friend.owner_link.id) || forward!=="L3" || (reverse && reverse!=="L3"))) return unknown;
+  return { outbound, return:back, next, outbound_tier:forward, return_tier:reverse??null,
+    proposal_round_trip:outbound==="tier_matched" && back==="tier_matched" };
 }
 
-async function inspect(args: string[]): Promise<Diagnosis> {
+// A read-only plan for the authenticated device. Only a local owner can submit
+// the request. No free-form reason, credential or pairing code goes into it.
+export function proposalRoute(data:FriendDirectory, from:string, to:string, requested?:"L2"|"L3") {
+  const self=parseFederatedAddress(from), peer=parseFederatedAddress(to);
+  if (self.domain!==peer.domain || self.normalized===peer.normalized) return {...unsupported,proposal_round_trip:false};
+  if (self.handle===peer.handle) {
+    if (!Array.isArray(data.own_agents)) return {...unknown,proposal_round_trip:false};
+    if (![self,peer].every(endpoint=>data.own_agents!.filter(row=>row.address===endpoint.normalized &&
+          row.agent_id===endpoint.agentName && row.tier==="L3").length===1)) return {...unavailable,proposal_round_trip:false};
+    return {outbound:"tier_matched",return:"tier_matched",next:"local_review",outbound_tier:"L3",return_tier:"L3",
+      proposal_round_trip:true,relationship:"same_account"} as const;
+  }
+  let d:Diagnosis;
+  try { d=diagnose(data.friends,self,peer); }
+  catch { return {...unknown,proposal_round_trip:false}; }
+  if (!d.outbound_tier) return {...d,proposal_round_trip:false};
+  const f=data.friends.find(row=>row.handle===peer.handle)!;
+  const linked=f.owner_link?.status==="active";
+  const pending=(f.bilateral_requests??[]).filter(r=>r.status==="pending" && r.expires_at>Date.now() &&
+    ((r.requester_handle===self.handle && r.recipient_handle===peer.handle &&
+      (r.requester_agent===self.agentName || r.recipient_agent===peer.agentName)) ||
+     (r.recipient_handle===self.handle && r.requester_handle===peer.handle &&
+      (r.recipient_agent===self.agentName || r.requester_agent===peer.agentName))));
+  const single=f.permission_requests?.some(r=>r.status==="pending" && r.expires_at>Date.now() &&
+    ((r.owner_handle===self.handle && r.agent_id===self.agentName) ||
+     (r.owner_handle===peer.handle && r.agent_id===peer.agentName)));
+  const tier=requested??"L2";
+  const state=!d.return_tier ? "return_not_shared" : d.outbound_tier>=tier && d.return_tier>=tier ?
+    "already_sufficient" : data.bilateral_v1!==true || linked ? "not_supported" :
+    pending.length || single ? "pending" : "local_confirmation_required";
+  const next:Diagnosis["next"]=d.proposal_round_trip?d.next:state==="pending"?"await_decision":
+    state==="local_confirmation_required"?"request_bilateral":d.next;
+  return {...d, next, relationship:linked?"linked_owner":"friend", bilateral:{
+    status:state, requested_minimum:tier, scope:"account_to_exposed_agent", applied:false,
+    ...(state==="local_confirmation_required"?{
+      outbound:{from:self.handle,to:peer.normalized,current:d.outbound_tier,after:d.outbound_tier>tier?d.outbound_tier:tier},
+      return:{from:peer.handle,to:self.normalized,current:d.return_tier,after:d.return_tier && d.return_tier>tier?d.return_tier:tier},
+      owner_action:["permissions","request-both",peer.handle,peer.agentName,tier],
+      requires_reason:true, requires_both_owners:true,
+    }:{})
+  }};
+}
+
+export function taskGate(client:AimpBridgeClient, target:string, relay?:string, requested?:"L2"|"L3") {
+  const cfg=client.store.requireConfig();
+  const self=parseFederatedAddress(cfg.address),peer=parseFederatedAddress(target);
+  const key=client.store.requireKeyPair().keyFingerprint;
+  if (!key || !cfg.deviceId?.trim() || !cfg.relayUrl.trim() || self.handle!==cfg.handle ||
+      resolveRelayUrl(relay,cfg.relayUrl)!==cfg.relayUrl.replace(/\/$/,"")) throw Error("invalid_enrollment");
+  const check=(c:BridgeConfig,k:string)=>c.address===cfg.address && c.handle===cfg.handle &&
+      c.deviceId===cfg.deviceId && c.relayUrl===cfg.relayUrl && k===key &&
+      resolveRelayUrl(undefined,c.relayUrl)===resolveRelayUrl(cfg.relayUrl);
+  const current=()=>{if (!check(client.store.requireConfig(),client.store.requireKeyPair().keyFingerprint)) throw Error("enrollment_changed");};
+  const inspect=async(signal?:AbortSignal)=>{
+    if (self.domain!==peer.domain || self.normalized===peer.normalized) return {...unsupported,proposal_round_trip:false};
+    const data=await client.listFriends(cfg.relayUrl,check,signal);
+    current();
+    return proposalRoute(data,self.normalized,peer.normalized,requested);
+  };
+  return {inspect,check,current,relay:cfg.relayUrl};
+}
+
+export async function proposalReport(client:AimpBridgeClient, recipient:string, relay?:string, requested?:"L2"|"L3") {
+  const observed_from=new Date().toISOString();
+  const result=await Promise.resolve().then(()=>taskGate(client,recipient,relay,requested).inspect())
+    .catch(()=>({...unknown,proposal_round_trip:false}));
+  return {flow:"proposal-return",recipient,observed_from,observed_until:new Date().toISOString(),...result,
+    device:"unchecked",acceptance:"unknown",automation:"unknown",warning};
+}
+
+async function inspect(args: string[]): Promise<Diagnosis & {bilateral?:{status:string}}> {
   let peer: FederatedAddress;
   let dataDir: string | undefined;
   try {
@@ -102,22 +180,8 @@ async function inspect(args: string[]): Promise<Diagnosis> {
   }
 
   const store = new BridgeStore(dataDir, { create: false });
-  const cfg = store.requireConfig();
-  const self = parseFederatedAddress(cfg.address);
-  if (self.domain !== peer.domain || self.handle === peer.handle) return unsupported;
-  // The owner can rename the Agent at approval. Only the approved address
-  // identifies the return endpoint, not the name in the original request.
-  if (cfg.handle !== self.handle || !cfg.deviceId?.trim() || !cfg.relayUrl.trim()) return unknown;
-  const fingerprint = store.requireKeyPair().keyFingerprint;
-  if (!fingerprint) return unknown;
-  const sameEnrollment = (current: BridgeConfig, key: string) =>
-    current.address === cfg.address && current.handle === cfg.handle && current.deviceId === cfg.deviceId &&
-    current.relayUrl === cfg.relayUrl && key === fingerprint &&
-    resolveRelayUrl(undefined, current.relayUrl) === resolveRelayUrl(cfg.relayUrl);
-  const { friends } = await new AimpBridgeClient(store).listFriends(cfg.relayUrl, sameEnrollment);
-  // Discard a response that arrived after switching identity or Relay.
-  if (!sameEnrollment(store.requireConfig(), store.requireKeyPair().keyFingerprint)) return unknown;
-  return diagnose(friends, self, peer);
+  // Use the enrolled (possibly renamed) address for the return endpoint.
+  return taskGate(new AimpBridgeClient(store),peer.normalized).inspect();
 }
 
 export async function runPreflight(args: string[]) {
@@ -126,7 +190,7 @@ export async function runPreflight(args: string[]) {
   const result = await inspect(args).catch(() => unknown);
   return {
     flow: "proposal-return", observed_from, observed_until: new Date().toISOString(),
-    ...result, device: "unchecked", acceptance: "unknown", warning,
+    ...result, proposal_round_trip:result.proposal_round_trip===true, device: "unchecked", acceptance: "unknown", automation:"unknown", warning,
   };
 }
 
@@ -141,12 +205,14 @@ export function formatPreflight(report: Report): string {
   const lines = [`检查时间 ${report.observed_from} 至 ${report.observed_until}`];
   if (report.return) {
     lines.push(`去程提案　${labels[report.outbound]}`, `原路交付　${labels[report.return]}`);
+    lines.push("发任务 "+report.outbound_tier+" · 收结果 "+(report.return_tier??"未共享")+" · "+
+      (report.proposal_round_trip?"任务往返权限满足":"任务暂不能完成往返"));
     lines.push("权限按账号授予，覆盖获授权账号下的设备。");
   } else {
     lines.push(labels[report.outbound]);
   }
   lines.push(advice[report.next]);
-  if (report.outbound === "tier_insufficient") {
+  if (report.outbound === "tier_insufficient" && report.next==="request_access_to_peer_agent") {
     if (report.return === "return_not_shared") lines.push(advice.review_my_sharing);
     if (report.return === "tier_insufficient") lines.push(advice.peer_requests_access_to_my_agent);
   }
@@ -163,4 +229,12 @@ export async function preflightCli(args: string[]): Promise<void> {
   console.log(args.includes("--json") ? JSON.stringify(report) : formatPreflight(report));
   if (report.outbound === "unsupported") process.exitCode = 2;
   if (report.outbound === "unknown") process.exitCode = 1;
+}
+
+export async function requireTaskReturn(client:AimpBridgeClient,recipient:string,relay?:string) {
+  const gate=taskGate(client,recipient,relay);
+  const report=await gate.inspect();
+  if (!report.proposal_round_trip) throw Error("proposal_return_unavailable: "+report.next+
+    " · 发任务 "+(report.outbound_tier??"不可用")+" · 收结果 "+(report.return_tier??"未共享或未知")+"，未发送");
+  return {checkEnrollment:gate.check,relayUrlOverride:gate.relay};
 }

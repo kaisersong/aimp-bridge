@@ -13,6 +13,9 @@ import { AimpBridgeClient, type FriendDirectory } from "../src/client.ts";
 import { AutoReply } from "../src/auto-reply.ts";
 import { BridgeStore } from "../src/store.ts";
 import { owner } from "../src/owner.ts";
+import { deviceEmail } from "../src/device-email.ts";
+import { nativeHook } from "../src/native-hook.ts";
+import { service } from "../src/service.ts";
 import { authorization, RuleBook, rules } from "../src/rules.ts";
 import { policyFor } from "../src/service.ts";
 
@@ -87,6 +90,40 @@ it("pairs through the signed CLI with explicit SSH input, without echoing codes 
   expect(accept.stderr+accept.stdout).not.toContain(pairCode);
   expect(changes).toEqual([{action:"request",peer:"alice"},{action:"accept",id:linkID,code:pairCode}]);
 },15000);
+
+it("binds mailbox requests to the enrolled device and never displays a proof or owner token",async({onTestFinished})=>{
+  const {client,cfg,store}=setup(onTestFinished);
+  await client.initKeyPair();
+  const calls:{method:string;data:string}[]=[];
+  const base=await loopback(onTestFinished,async(req,res)=>{
+    let data="";for await(const part of req)data+=part;
+    if(req.url!=="/aimp/v1/devices/existing-email"||req.headers["x-aimp-device-id"]!==cfg.deviceId ||
+       !req.headers["x-aimp-signature"]||req.headers.authorization)return res.writeHead(400).end();
+    calls.push({method:req.method!,data});
+    res.end(JSON.stringify({email_verified:false,sent:true,expires_in:600,proof:"never-return",email:"private@example.com"}));
+  });
+  store.saveConfig({...cfg,relayUrl:base});
+  const confirm=vi.fn(async()=>"");
+  expect(await deviceEmail(client,["status"],{},confirm)).toEqual({handle:"bob",address:self,email_verified:false});
+  expect(confirm).not.toHaveBeenCalled();
+  const forbidden:Record<string,string>[]=[{email:"other@example.com"},{relay:"https://different.example.org"},{handle:"alice"}];
+  for(const flags of forbidden) await expect(deviceEmail(client,["request"],flags,confirm)).rejects.toThrow();
+  const sent=await deviceEmail(client,["request"],{},confirm);
+  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(sent)).not.toMatch(/private|never-return/);
+  expect(sent).toMatchObject({sent:true,email_verified:false,expires_in:600});
+  await expect(deviceEmail(client,["request"],{},async()=>{
+    store.saveConfig({...cfg,deviceId:"another-device",relayUrl:base});
+    return "";
+  })).rejects.toThrow("enrollment_changed");
+  expect(calls).toEqual([{method:"GET",data:""},{method:"POST",data:"{}"}]);
+});
+
+it("explains pairing prerequisites without claiming which mailbox is unverified",async({onTestFinished})=>{
+  const {client}=setup(onTestFinished);
+  vi.spyOn(client,"signedFetch").mockResolvedValue(Response.json({error:"owner_link_unavailable"},{status:409}));
+  await expect(owner(client,["request","alice"],{},async()=>"")).rejects.toThrow(/owner_link_unavailable HTTP 409.*双方都已验证邮箱/);
+});
 
 it("requires the correct account, current pending link, confirmation and unchanged enrollment",async({onTestFinished})=>{
   const {client,friend,store,cfg}=setup(onTestFinished);
@@ -209,4 +246,146 @@ it("routes a signed proposal once through a local signed webhook and delivers on
   expect(book.read()).toHaveLength(1);
   RuleBook.retire(dir,policy.revision);
   expect(existsSync(join(dir,"automation-rules.json"))).toBe(false);
+});
+
+async function hooked(clean:Cleanup) {
+  const subject=setup(clean);
+  const {client,store,book,friend}=subject;
+  const logger=vi.spyOn(console,"log").mockImplementation(()=>{});
+  clean(()=>logger.mockRestore());
+  const set=()=>rules(client,["set"],{target:"hook",from:peer},async()=>"");
+  await expect(set()).rejects.toThrow(/本人/);
+  friend.owner_link={id:linkID,status:"active",requester:"alice",expires_at:null};
+  await set();
+  const key=await generateEd25519KeyPair();
+  await client.initKeyPair();
+  const resolve=vi.spyOn(client,"resolveAddress").mockResolvedValue({
+    address:peer,aimp_uri:toAimpAgentUri(peer),online:true,devices:[{
+      key_fingerprint:key.keyFingerprint,public_key_b64:key.publicKeyB64,device_id:"d",runtime:"runtime",
+    }],
+  });
+  const ts=new Date().toISOString();
+  const sign=(suffix:string,extra:Partial<AimpEnvelope>={})=>createSignedRelayEnvelope({
+    from:peer,to:self,senderKeyId:key.keyFingerprint,privateKeyPkcs8B64:key.privateKeyPkcs8B64,
+    payload:{aimp:"1.0",id:"evt_r1_"+suffix.repeat(32),thread_id:"topic",from:toAimpAgentUri(peer),to:[toAimpAgentUri(self)],
+      ts,act:"propose",source_level:"peer",body:"private text "+suffix,...extra},
+  });
+  const turn=vi.fn(async()=>"wrong handler");
+  const worker=()=>new AutoReply(client,{from:"",since:Date.parse(ts)-1000,until:Date.parse(ts)+3600000},turn,()=>true,()=>book.read());
+  const send=vi.spyOn(client,"signedFetch").mockImplementation(async()=>Response.json({id:"ack",status:"waiting"}));
+  const command=(op:string,id?:string,answer="")=>nativeHook(client,id?[op,id]:[op],{from:peer},async()=>answer);
+  const pending=async()=> (await command("pending")).ids as string[];
+  return {...subject,command,pending,set,send,resolve,sign,store,worker,turn,logger};
+}
+
+it("hands only authenticated owner proposals to a local host once, survives restart, and joins out-of-order results",async({onTestFinished})=>{
+  const {command,client,pending,send,sign,worker,turn,logger,store}=await hooked(onTestFinished);
+  for (const patch of [{act:"chat" as const},{act:"request" as const},{artifacts:[]},{body:"AIMP-FILE/v1"}])
+    expect(await worker().process(await sign("d",patch))).toBe(false);
+  expect(await pending()).toEqual([]);
+  const one=await sign("a"), two=await sign("b");
+  expect(await worker().process(one)).toBe(true);
+  const [first]=await pending();
+  expect(first).toMatch(/^[a-f0-9]{64}$/);
+  expect(await worker().process(two)).toBe(true);
+  expect(await worker().process(one)).toBe(true);
+  const ids=await pending();
+  expect(ids).toHaveLength(2);
+  expect(JSON.stringify(ids)).not.toContain("private");
+  const second=ids.find(i=>i!==first)!;
+  await expect(command("answer",second,"early")).rejects.toThrow();
+  const race=await Promise.allSettled([command("take",first),command("take",first)]);
+  expect(race.filter(r=>r.status==="fulfilled")).toHaveLength(1);
+  expect(race.find(r=>r.status==="fulfilled")?.value).toMatchObject({untrusted_text:"private text a"});
+  expect(await pending()).toEqual([second]);
+  await expect(nativeHook(client,["take",second],{from:"other@alice.example.org"})).rejects.toThrow();
+  await expect(command("take",second)).resolves.toMatchObject({untrusted_text:"private text b"});
+  await expect(command("answer",second,"AIMP-COLLAB/1")).rejects.toThrow();
+  await expect(command("answer",second,"text b")).resolves.toMatchObject({state:"accepted_for_delivery"});
+  await expect(command("answer",second,"duplicate")).rejects.toThrow();
+  expect(send).not.toHaveBeenCalled();
+  expect(await worker().process(two)).toBe(true);
+  expect(await worker().process(one)).toBe(true);
+  await command("answer",first,"text a");
+  for (const e of [one,two,one]) expect(await worker().process(e)).toBe(true);
+  expect(send).toHaveBeenCalledTimes(2);
+  for (const [i,e] of [two,one].entries()) expect(send.mock.calls[i]![2]).toMatchObject({
+    to:peer,payload:{act:"deliver",thread_id:"topic",reply_to:e.payload.id,body:i?"text a":"text b"}});
+  expect(await pending()).toEqual([]);
+  expect(store.loadInbox()).toHaveLength(2);
+  expect(turn).not.toHaveBeenCalled();
+  expect(JSON.stringify(logger.mock.calls)).not.toContain("private text");
+});
+
+it("withdrawal, re-pairing, scope changes and forged content block native claims and delivery",async({onTestFinished})=>{
+  const {command,pending,friend,send,sign,worker,client,set}=await hooked(onTestFinished);
+  const proposal=await sign("a");
+  await expect(worker().process({...proposal,payload:{...proposal.payload,body:"forged"}})).rejects.toThrow();
+  expect(await pending()).toEqual([]);
+  await worker().process(proposal);
+  const [id]=await pending();
+  const original=friend.owner_link!;
+  friend.owner_link={...original,id:"b".repeat(32)};
+  await expect(command("take",id)).rejects.toThrow();
+  friend.owner_link=original;
+  await command("take",id);
+  friend.owner_link=undefined;
+  await expect(command("answer",id,"must not deliver")).rejects.toThrow();
+  friend.owner_link=original;
+  await command("answer",id,"good");
+  friend.owner_link={...original,id:"d".repeat(32)};
+  expect(await worker().process(proposal)).toBe(false);
+  expect(send).not.toHaveBeenCalled();
+  await rules(client,["disable"],{from:peer},async()=>"");
+  await expect(command("pending")).rejects.toThrow();
+  await set();
+  expect(await pending()).toEqual([]);
+  expect(await worker().process(proposal)).toBe(false);
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("removes a queued wake signal on owner revocation and never claims an old proposal on a new link",async({onTestFinished})=>{
+  const {command,pending,friend,send,sign,worker}=await hooked(onTestFinished);
+  const proposal=await sign("a");
+  await worker().process(proposal);
+  const [id]=await pending();
+  expect(id).toBeTruthy();
+  const original=friend.owner_link!;
+  friend.owner_link=undefined;
+  await worker().process(proposal);
+  expect(await pending()).toEqual([]);
+  friend.owner_link={...original,id:"c".repeat(32)};
+  await expect(command("take",id)).rejects.toThrow();
+  expect(await worker().process(proposal)).toBe(false);
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("caps uncompleted hook work, rejects late answers and delivers only one failure with the original reference",async({onTestFinished})=>{
+  vi.useFakeTimers({toFake:["Date"]});
+  onTestFinished(()=>{vi.useRealTimers();});
+  const {command,pending,send,sign,worker}=await hooked(onTestFinished);
+  const proposal=await sign("c");
+  await worker().process(proposal);
+  const [id]=await pending();
+  await command("take",id);
+  vi.setSystemTime(Date.now()+30*60_000);
+  await expect(command("answer",id,"late")).rejects.toThrow();
+  expect(await worker().process(proposal)).toBe(true);
+  expect(await worker().process(proposal)).toBe(true);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(send.mock.calls[0]![2]).toMatchObject({to:peer,payload:{reply_to:proposal.payload.id,body:expect.stringContaining("未在时限内")}});
+});
+
+it("does not dispatch a scheduled task or imply a running process for externally supervised rules",async({onTestFinished})=>{
+  const {client,file}=setup(onTestFinished);
+  const log=vi.spyOn(console,"log").mockImplementation(()=>{});
+  onTestFinished(()=>log.mockRestore());
+  rmSync(file);
+  const flags={startup:"external",until:"revoked","rules-only":"true"};
+  await service(client,"install",flags);
+  await service(client,"status",{});
+  expect(JSON.parse(log.mock.calls.at(-1)![0])).toMatchObject({startup:"external",state:"external",from:""});
+  await expect(service(client,"install",{...flags,startup:"login"})).rejects.toThrow(/switching/);
+  await service(client,"remove",{});
+  expect(existsSync(file)).toBe(false);
 });

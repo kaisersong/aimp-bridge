@@ -10,7 +10,7 @@ import type { AimpBridgeClient } from "./client.ts";
 import { RuleBook } from "./rules.ts";
 import { autoReply } from "./auto-reply.ts";
 
-type Startup = "login" | "boot";
+type Startup = "login" | "boot" | "external";
 export type ServicePolicy = { address:string; from:string; since:string; until:string; startup:Startup; dist:string; proxy?:string; disabled?:boolean; revision?:string };
 type Job = { label:string; node:string; cli:string; data:string; until?:string; startup:Startup };
 type Flags = Record<string,string>;
@@ -22,7 +22,8 @@ export function policyFor(address:string, flags:Flags, now=Date.now()):ServicePo
   const rulesOnly=flags["rules-only"]==="true";
   if (rulesOnly && from) throw Error("--rules-only cannot be used with --from");
   if (!rulesOnly && (!from || normalizeFederatedAddress(from)!==from || address===from)) throw Error("provide one exact --from address");
-  if (startup!=="login" && startup!=="boot") throw Error("--startup login|boot");
+  if (startup!=="login" && startup!=="boot" && startup!=="external") throw Error("--startup login|boot|external");
+  if (startup==="external" && !rulesOnly) throw Error("external requires --rules-only");
   if ((!rulesOnly || dist) && (!isAbsolute(dist) || !existsSync(join(dist,"ai/agent.js")))) throw Error("provide --xiaok-dist ABSOLUTE_PATH");
   const end=until==="revoked"?farFuture:until;
   if (!end || !(Date.parse(since)<=now && Date.parse(end)>now)) throw Error("provide valid --since and --until ISO_DATE|revoked");
@@ -119,6 +120,9 @@ Start-ScheduledTask -TaskName $name -TaskPath '\\'
 }
 
 function manage(job:Job, action:string, snapshot?:string){
+  // An external supervisor owns the process. Never install a timer or claim
+  // that a process is running based on the existence of a policy file.
+  if(job.startup==="external")return action==="status"?"external":undefined;
   if(process.platform==="win32"){
     const script=Buffer.from(scheduledTask(job,action),"utf16le").toString("base64");
     const ps=join(process.env.SystemRoot!,"System32","WindowsPowerShell","v1.0","powershell.exe");
@@ -183,7 +187,7 @@ export function policyStillActive(file:string,revision:string) {
 
 export async function service(client:AimpBridgeClient, action:string|undefined, flags:Flags, scheduler=manage){
   if(!action||!["install","status","remove","run"].includes(action))
-    throw Error("service install|status|remove --data-dir DIR [--startup login|boot (--from ADDRESS --xiaok-dist DIR | --rules-only) --until ISO_DATE|revoked]");
+    throw Error("service install|status|remove --data-dir DIR [--startup login|boot|external (--from ADDRESS --xiaok-dist DIR | --rules-only) --until ISO_DATE|revoked]");
   const data=realpathSync(client.store.dataDir);
   const file=join(data,"service.json"),log=join(data,"service.jsonl");
   const label="space.aimp.bridge."+createHash("sha256").update(data).digest("hex").slice(0,20);
@@ -230,7 +234,7 @@ export async function service(client:AimpBridgeClient, action:string|undefined, 
     // Save the actual scheduler definition in memory, including the old Node
     // and CLI paths. Never serialize a task definition into the user policy.
     const snapshot=prev ? scheduler(job,"snapshot") : undefined;
-    if(!prev && (orphanBoot || !/^absent$/i.test(scheduler(job,"status")??"")))
+    if(!prev && (orphanBoot || (job.startup!=="external" && !/^absent$/i.test(scheduler(job,"status")??""))))
       throw Error("remove the orphaned service before installing");
     save(file,JSON.stringify(policy,null,2));
     try{scheduler(job,action);}
