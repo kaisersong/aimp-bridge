@@ -1,4 +1,11 @@
 #!/usr/bin/env node
+import { randomHex } from "@aimp-relay/protocol";
+import { formatInboxEntry } from "./inbox-format.ts";
+import { submitText, waitMillis } from "./reply-send.ts";
+import { readReply } from "./reply-reader.ts";
+import { trackingAvailable } from "./reply-store.ts";
+import { safeId, textThread } from "./reply-wire.ts";
+import { redactOutboundSecrets } from "./security.ts";
 import { attachmentCommand } from "./attachment-service.ts";
 import { fileCli } from "./file-cli.ts";
 import { friendShares } from "./friend-shares.ts";
@@ -30,7 +37,7 @@ function parseArgs(argv: string[]): { cmd: string; flags: Record<string, string>
     const arg = argv[i]!;
     if (arg.startsWith("--")) {
       const key = arg.slice(2);
-      if (["collab","joint","mcp","attachments"].includes(cmd) && (key in flags || !key)) throw Error("参数不可重复");
+      if (["collab","joint","mcp","attachments","send","wait"].includes(cmd) && (key in flags || !key)) throw Error("参数不可重复");
       const next = argv[i + 1];
       if (next && !next.startsWith("--")) {
         flags[key] = next;
@@ -59,6 +66,10 @@ async function main(): Promise<void> {
         } else process.exit(1);
       } catch { process.send!({failure:true}); }
     });
+    return;
+  }
+  if (cmd==="capabilities") {
+    console.log(JSON.stringify({reply_tracking_v1:trackingAvailable, signed_text_replies:true}));
     return;
   }
   const store = new BridgeStore(flags["data-dir"]);
@@ -195,11 +206,44 @@ async function main(): Promise<void> {
 
   if (cmd === "send") {
     const to = flags.to ?? positional[0];
-    const body = flags.body ?? positional[1];
+    const body = flags.body ?? positional[flags.to===undefined?1:0];
     if (!to || !body) throw new Error("Usage: aimp-bridge send <address> --body <text> [--relay <url>]");
-    const act = flags.act === "inform" ? "inform" : "chat";
-    const res = await client.sendMessage(to, body, { act, relayUrlOverride: flags.relay });
-    console.log(JSON.stringify({ id: res.id, status: res.status }, null, 2));
+    const act = flags.act ?? "chat";
+    if (positional.length!==Number(flags.to===undefined)+Number(flags.body===undefined) ||
+        (flags.timeout!==undefined && !/^[0-9]+$/.test(flags.timeout)) ||
+        !["chat","inform","propose","deliver"].includes(act) || Object.keys(flags).some(k=>
+        !["to","body","act","thread","reply-to","track-reply","wait","timeout","relay","data-dir"].includes(k)) ||
+        (flags.thread !== undefined && !safeId(flags.thread)) || !textThread(flags.thread??"default",body) ||
+        (flags.wait!==undefined && flags.wait!=="true") ||
+        (flags["track-reply"]!==undefined && flags["track-reply"]!=="true") ||
+        (flags.timeout!==undefined && !flags.wait)) throw Error("invalid_send_parameters");
+    const track=!!flags.wait || !!flags["track-reply"];
+    if (track || flags["reply-to"]!==undefined) {
+      const wait=track ? "w_"+randomHex(16) : undefined;
+      if (wait) console.error("wait_id="+wait);
+      const result=await submitText(client,{
+        to,act,body,thread_id:flags.thread,reply_to:flags["reply-to"],wait_id:wait,
+        wait_for_reply:flags.wait ? true : undefined,
+        wait_timeout_sec:flags.timeout===undefined ? undefined : Number(flags.timeout),
+      },{relayUrl:flags.relay,cli:true});
+      console.log(JSON.stringify(result,null,2));
+      return;
+    }
+    const clean=redactOutboundSecrets(body);
+    const res=await client.sendMessage(to,clean.text,{
+      act:act as "chat"|"inform"|"propose"|"deliver",threadId:flags.thread,relayUrlOverride:flags.relay,
+    });
+    console.log(JSON.stringify({id:res.id,status:res.status,inner_id:res.envelope.payload.id,
+      thread_id:res.envelope.payload.thread_id,reply_to:null,redacted_count:clean.redactedCount},null,2));
+    return;
+  }
+
+  if (cmd==="wait") {
+    if (positional.length!==1 || (flags.timeout!==undefined&&!/^[0-9]+$/.test(flags.timeout)) ||
+        Object.keys(flags).some(k=>!["relay","timeout","data-dir"].includes(k)))
+      throw Error("Usage: aimp-bridge wait WAIT_ID [--timeout SEC]");
+    const timeoutMs=waitMillis(flags.timeout===undefined ? undefined : Number(flags.timeout),600,0);
+    console.log(JSON.stringify(await readReply(client,positional[0]!,{timeoutMs,relayUrl:flags.relay}),null,2));
     return;
   }
 
@@ -208,7 +252,7 @@ async function main(): Promise<void> {
       relayUrlOverride: flags.relay,
       onAuthOk: () => console.error("[aimp-bridge] WebSocket authenticated, listening..."),
       onMessage: (msg, replay) => {
-        console.log(JSON.stringify({ replay, trust: msg.trust, source_level: msg.effectiveSourceLevel, from: msg.fromAddress, body: msg.wrappedBody }));
+        console.log(JSON.stringify({ replay, ...formatInboxEntry(msg), body: formatInboxEntry(msg).untrusted_peer_body }));
       },
       onError: (err) => console.error("[aimp-bridge] error:", err.message),
       onClose: (code, reason) => {
@@ -296,7 +340,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.log("Commands: init | login | owner-register | owner-verify-email | owner-approve | enroll | friend-invite | friend-accept | friend-confirm | permissions | preflight | files | attachments | owner | rules | collab | joint | text-turn | service | auto-reply | send | listen | draft-approval | approve | mcp");
+  console.log("Commands: init | login | owner-register | owner-verify-email | owner-approve | enroll | friend-invite | friend-accept | friend-confirm | permissions | preflight | files | attachments | owner | rules | collab | joint | text-turn | service | auto-reply | capabilities --json | send | wait | listen | draft-approval | approve | mcp");
 }
 
 main().catch((err) => {

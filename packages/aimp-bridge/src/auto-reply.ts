@@ -5,6 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { MAX_OFFLINE_TTL_MS, normalizeFederatedAddress, randomHex, toAimpAgentUri, type RelayEnvelope } from "@aimp-relay/protocol";
 import { MessageSubmissionError, resolveRelayUrl, type AimpBridgeClient } from "./client.ts";
 import { redactOutboundSecrets } from "./security.ts";
+import { canReference, plainLetter, textThread } from "./reply-wire.ts";
 import { authorization, defaultRule, type Rule } from "./rules.ts";
 import { dispatchAimpTask } from "./dispatch.ts";
 import { Collaboration, isCollaboration, type CollaborationTurn } from "./collaboration.ts";
@@ -16,6 +17,7 @@ type Policy = { from: string; since: number; until: number };
 type Turn = CollaborationTurn;
 type Delivery = {
   answer: string;
+  replyTo?: string;
   ruleId?: string;
   identity: { nonce: string; timestamp: string };
   enrollment: string;
@@ -111,7 +113,7 @@ export class AutoReply {
         Object.keys(p).sort().join(",")!==textKeys || typeof p.ts!=="string" ||
         p.from !== toAimpAgentUri(e.from) || !Array.isArray(p.to) || p.to.length !== 1 ||
         p.to[0] !== toAimpAgentUri(this.self) || typeof p.body !== "string" ||
-        !p.body.trim() || p.body.length > 4000 || typeof p.thread_id !== "string" ||
+        !p.body.trim() || p.body.length > 4000 || typeof p.thread_id !== "string" || !textThread(p.thread_id,p.body) ||
         !/^[a-zA-Z0-9_-]{1,128}$/.test(p.thread_id) || typeof p.id !== "string" || !p.id || p.id.length>128) return false;
     const rule=this.ruleFor(e.from);
     if (!rule || (rule.keyword && !p.body.includes(rule.keyword))) return false;
@@ -170,13 +172,14 @@ export class AutoReply {
       let answer: string;
       try {
         answer = redactOutboundSecrets(await this.dispatch(rule,e,meta)).text.trim();
-        if (!answer || answer.length > 4000) throw new Error("invalid_result");
+        if (!answer || answer.length > 4000 || !textThread(e.payload.thread_id,answer)) throw new Error("invalid_result");
       } catch {
         log("agent_failed",meta);
         answer = "本次文本任务未完成，请核对接收端的处理记录。";
       }
       const now = Date.now();
       delivery = {
+        ...(canReference(e.payload) && plainLetter(e,false) ? {replyTo:e.payload.id} : {}),
         answer, ruleId:rule.id, enrollment: this.enrollment, attempt: 0, retryAt: 0,
         identity: {nonce: randomHex(16), timestamp: new Date(now).toISOString()},
         deadline: Math.min(this.policy.until, Date.parse(e.expires_at), now + MAX_OFFLINE_TTL_MS),
@@ -207,6 +210,7 @@ export class AutoReply {
     try {
       receipt = await this.client.sendMessage(e.from,redactOutboundSecrets(delivery.answer).text,{
         act:"deliver",threadId:meta.thread,idempotencyKey:"auto_"+meta.id.slice(0,32),
+        ...(delivery.replyTo ? {replyTo:delivery.replyTo} : {}),
         retryIdentity:delivery.identity,
         expiresAt:new Date(Date.parse(delivery.identity.timestamp) + MAX_OFFLINE_TTL_MS).toISOString(),
       });
@@ -263,9 +267,9 @@ export class AutoReply {
     const {messages} = await this.client.getPendingMessages(undefined, undefined, {reconcileStored: true});
     const seen = new Set<string>();
     const stored: string[] = [];
-    for (const {id,status,envelope} of messages) {
+    const receive=async({id,status,envelope}:typeof messages[number])=>{
       if (!this.enabled()) return;
-      if (status !== "waiting" && status !== "delivered") continue;
+      if (status !== "waiting" && status !== "delivered") return;
       seen.add(envelope.sig);
       try {
         if (isCollaboration(envelope)) {
@@ -277,6 +281,13 @@ export class AutoReply {
             if (this.client.store.loadInbox().some(({outer:m})=>m.id===id && m.sig===envelope.sig &&
                 m.payload_hash===envelope.payload_hash && m.from===envelope.from && m.to===this.self))
               stored.push(id);
+          }
+        } else if (envelope.payload?.reply_to && plainLetter(envelope,true) &&
+                   ["deliver","chat","inform"].includes(envelope.payload.act)) {
+          // Exact replies are data even without a rule for inbound proposals.
+          if (envelope.id === id && envelope.to === this.self) {
+            await this.client.processInboundEnvelope(envelope,true);
+            stored.push(id);
           }
         } else if (envelope.payload?.act === "deliver") {
           if (await this.receiveDelivery(id, envelope, messages.length >= 100)) stored.push(id);
@@ -291,7 +302,23 @@ export class AutoReply {
           stored.push(id);
         }
       } catch { log("review_required",{id}); }
+    };
+    // One slow proposal must not prevent reception of another independent
+    // tracked turn. Only the isolated text runner gets a second slot.
+    // Ordered legacy work and all dedicated protocols retain their barriers.
+    let parallel:Promise<void>[]=[];
+    for(const row of messages){
+      const e=row.envelope;
+      const concurrent=e?.payload?.act==="propose" && canReference(e.payload) &&
+        this.ruleFor(e.from)?.target==="xiaok" && plainLetter(e,false);
+      if(!concurrent || parallel.length>=2){
+        await Promise.all(parallel);
+        parallel=[];
+      }
+      if(concurrent)parallel.push(receive(row));
+      else await receive(row);
     }
+    await Promise.all(parallel);
     if (stored.length) await this.client.ackPendingMessages(stored);
     this.attachments?.tick();
     // Also progresses peer drafts and reviews saved by a different inbox consumer.

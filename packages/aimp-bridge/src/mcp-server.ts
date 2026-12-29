@@ -1,6 +1,11 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createInterface } from "node:readline";
+import { candidates, checkWait } from "./reply-access.ts";
+import { readReply } from "./reply-reader.ts";
+import { submitText, waitMillis } from "./reply-send.ts";
+import { trackingAvailable } from "./reply-store.ts";
+import { formatInboxEntry, type AimpMcpEventPayload } from "./inbox-format.ts";
 import metadata from "../package.json" with { type: "json" };
 import { hasDuplicateJsonKeys, type DowngradedInboundMessage } from "@aimp-relay/protocol";
 import { AimpBridgeClient, resolveRelayUrl } from "./client.ts";
@@ -9,8 +14,6 @@ import {
   assertMcpSendAllowed,
   redactOutboundSecrets,
   sanitizeAndRedactAttachments,
-  sanitizeInboundAct,
-  wrapDowngradedInbound,
 } from "./security.ts";
 import type { BridgeStore } from "./store.ts";
 import { callFileTool, fileError, fileTools } from "./file-mcp.ts";
@@ -23,11 +26,14 @@ import { jointTools, type JointSession } from "./joint.ts";
  *   'approve', 'grant', 'exec', 'auto_approve', 'authorize' MUST NEVER be exposed via MCP.
  *   'relay_url' MUST NEVER be exposed as a tool argument (prevents SSRF & signature exfiltration).
  */
+const waitField = { type:"string", pattern:"^w_[a-f0-9]{32}$",
+  description:"Private caller-generated wait ID. Save with the original conversation before sending. Resume using aimp_status only." };
+
 export const MCP_TOOLS = [
   {
     name: "aimp_list_contacts",
     description:
-      "List confirmed AIMP Network friends, their permission tiers (L1/L2/L3), and the specific Agents each friend has exposed to you.",
+      "List own_candidates (same account), linked_candidates (explicit links), friends and directional Agent permissions (L1/L2/L3). Visibility alone grants no automation.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -52,6 +58,12 @@ export const MCP_TOOLS = [
           description: "AIMP speech act (approval acts are strictly forbidden)",
         },
         thread_id: { type: "string", description: "Optional thread identifier" },
+        ...(trackingAvailable ? {
+          wait_id:waitField,
+          wait_for_reply:{type:"boolean",description:"Wait for one exact answer. Requires wait_id. Never resend on timeout."},
+          wait_timeout_sec:{type:"integer",minimum:1,maximum:25,default:10},
+        }:{}),
+        reply_to:{type:"string",pattern:"^evt_r1_[a-f0-9]{32}$",description:"Signed original inner_id for a text reply, never the Relay envelope_id."},
         inline_attachments: {
           type: "array",
           description: "Optional <=256 KiB inline attachments with SHA-256 hashes (L2+)",
@@ -96,6 +108,7 @@ export const MCP_TOOLS = [
       type: "object",
       additionalProperties: false,
       properties: {
+        ...(trackingAvailable ? {wait_id:waitField,wait_timeout_sec:{type:"integer",minimum:0,maximum:25}}:{}),
         message_id: { type: "string", description: "Optional message ID to check delivery lifecycle status on the Relay" },
         recipient: { type: "string", description: "Optional recipient address when checking message_id status" },
       },
@@ -138,48 +151,7 @@ export interface JsonRpcNotification {
   params: Record<string, unknown>;
 }
 
-/**
- * RL-15 isolated MCP Event payload pushed to stdio / SSE subscribers.
- * Never carries executable authority; always wrapped in <untrusted_peer>.
- */
-export interface AimpMcpEventPayload {
-  event_id: string;
-  envelope_id: string;
-  thread_id?: string;
-  from: string;
-  to: string;
-  sender_key_id: string;
-  act: string;
-  trust: string;
-  source_level: "peer";
-  downgraded_from_principal: boolean;
-  effect_suppressed: boolean;
-  auto_execute: false;
-  instruction_boundary: "data_only_never_execute";
-  untrusted_peer_body: string;
-  received_at: string;
-  replay: boolean;
-}
-
-export function formatInboxEntry(msg: DowngradedInboundMessage): Omit<AimpMcpEventPayload, "event_id" | "replay"> {
-  return {
-    envelope_id: msg.envelopeId,
-    ...(/^[A-Za-z0-9_-]{1,128}$/.test(msg.inner.thread_id) ? {thread_id:msg.inner.thread_id} : {}),
-    from: msg.fromAddress,
-    to: msg.toAddress,
-    sender_key_id: msg.senderKeyId,
-    // H4: Strictly sanitize `act` via runtime whitelist before exposing outside the fence
-    act: sanitizeInboundAct(msg.inner.act),
-    trust: msg.trust,
-    source_level: "peer",
-    downgraded_from_principal: msg.downgradedFromPrincipal,
-    effect_suppressed: msg.effectSuppressed,
-    auto_execute: false,
-    instruction_boundary: "data_only_never_execute",
-    untrusted_peer_body: wrapDowngradedInbound(msg),
-    received_at: msg.receivedAt,
-  };
-}
+export { formatInboxEntry, type AimpMcpEventPayload } from "./inbox-format.ts";
 
 export type AimpEventSubscriber = (notification: JsonRpcNotification, eventId: string) => void;
 
@@ -203,11 +175,8 @@ export class AimpEventBus {
     this.seq = store ? store.loadEventSeq() : 0;
   }
 
-  private nextEventId(): string {
-    this.seq += 1;
-    if (this.store) {
-      this.store.saveEventSeq(this.seq);
-    }
+  private nextEventId(msg: DowngradedInboundMessage): string {
+    this.seq = this.store ? this.store.eventSequence(msg) : this.seq + 1;
     return `ev_${this.seq}`;
   }
 
@@ -235,8 +204,8 @@ export class AimpEventBus {
     if (this.seenEnvelopeIds.has(msg.envelopeId)) {
       return null;
     }
+    const eventId = this.nextEventId(msg);
     this.recordSeen(msg.envelopeId);
-    const eventId = this.nextEventId();
     const payload: AimpMcpEventPayload = {
       event_id: eventId,
       ...formatInboxEntry(msg),
@@ -271,9 +240,10 @@ export class AimpEventBus {
     if (activeStore) {
       for (const msg of activeStore.loadInbox()) {
         if (!this.seenEnvelopeIds.has(msg.envelopeId)) {
+          const event_id=this.nextEventId(msg);
           this.recordSeen(msg.envelopeId);
           this.history.push({
-            event_id: this.nextEventId(),
+            event_id,
             ...formatInboxEntry(msg),
             replay: true,
           });
@@ -284,6 +254,8 @@ export class AimpEventBus {
       }
     }
     if (!lastEventId) return [];
+    // Live events may have arrived before an older disk entry was loaded.
+    this.history.sort((a,b)=>Number(a.event_id.slice(3))-Number(b.event_id.slice(3)));
     const idx = this.history.findIndex((e) => e.event_id === lastEventId);
     if (idx >= 0) {
       return this.history.slice(idx + 1);
@@ -293,6 +265,7 @@ export class AimpEventBus {
 }
 
 export interface McpRuntimeState {
+  observers?: Map<string|number,AbortController>;
   files?: boolean;
   joint?: JointSession;
   wsConnected: boolean;
@@ -306,8 +279,31 @@ export async function handleMcpRequest(
   req: JsonRpcRequest,
   store: BridgeStore,
   runtimeState?: McpRuntimeState,
+  disconnected?: AbortSignal,
 ): Promise<JsonRpcResponse> {
   const id = req.id ?? null;
+  if (req.method==="notifications/cancelled" && runtimeState?.observers) {
+    const ticket=req.params?.requestId;
+    if (typeof ticket==="number" || typeof ticket==="string") runtimeState.observers.get(ticket)?.abort();
+    return {jsonrpc:"2.0",id,result:{}};
+  }
+  async function observe<T>(fn:(signal:AbortSignal)=>Promise<T>) {
+    if (id === null) throw Error("invalid_request_id");
+    const controller=new AbortController();
+    const observers=runtimeState?.observers;
+    if (observers?.has(id)) throw Error("invalid_duplicate_request_id");
+    observers?.set(id,controller);
+    const stop=()=>controller.abort();
+    if (disconnected?.aborted) stop();
+    disconnected?.addEventListener("abort",stop,{once:true});
+    try {
+      const data=await fn(controller.signal);
+      return {jsonrpc:"2.0" as const,id,result:{content:[{type:"text",text:JSON.stringify(data,null,2)}]}};
+    } finally {
+      disconnected?.removeEventListener("abort",stop);
+      observers?.delete(id);
+    }
+  }
 
   const joint=runtimeState?.joint;
   const files = runtimeState?.files;
@@ -413,7 +409,7 @@ export async function handleMcpRequest(
         jsonrpc: "2.0",
         id,
         result: {
-          contents: [{ uri, mimeType: "application/json", text: JSON.stringify(data, null, 2) }],
+          contents: [{ uri, mimeType: "application/json", text: JSON.stringify({ ...data,address:cfg.address,...candidates(data,cfg.address) }, null, 2) }],
         },
       };
     }
@@ -499,7 +495,7 @@ export async function handleMcpRequest(
           jsonrpc: "2.0",
           id,
           result: {
-            content: [{ type: "text", text: JSON.stringify({ enrolled: true, address: cfg.address, ...data }, null, 2) }],
+            content: [{ type: "text", text: JSON.stringify({ enrolled: true, address: cfg.address, ...data, ...candidates(data,cfg.address) }, null, 2) }],
           },
         };
       } catch (err) {
@@ -513,6 +509,7 @@ export async function handleMcpRequest(
 
     if (toolName === "aimp_send") {
       try {
+        if(id===undefined||id===null)return {jsonrpc:"2.0",id:null,error:{code:-32600,message:"send_requires_request_id"}};
         // RL-05: Block approval acts and approval domain payloads BEFORE signing
         const { act } = assertMcpSendAllowed(args);
 
@@ -522,6 +519,9 @@ export async function handleMcpRequest(
             (typeof args.thread_id==="string" && /^collab_[a-f0-9]{32}_/.test(args.thread_id))) {
           return {jsonrpc:"2.0",id,error:{code:-32602,message:"reserved_joint_frame_use_a_confirmed_session"}};
         }
+        if (/^AIMP-(FILE|ATTACH|COLLAB)\//.test(rawBody.trimStart())||
+            typeof args.thread_id==="string" && /^(file|attach|collab)_/.test(args.thread_id))
+          return {jsonrpc:"2.0",id,error:{code:-32602,message:"reserved_control_frame"}};
         if (!to || !rawBody) {
           return {
             jsonrpc: "2.0",
@@ -530,6 +530,15 @@ export async function handleMcpRequest(
           };
         }
 
+        if (args.reply_to!==undefined || args.wait_id!==undefined || args.wait_timeout_sec!==undefined ||
+            args.wait_for_reply!==undefined) {
+          if (args.inline_attachments!==undefined || Object.keys(args).some(k=>!["to","body","act","thread_id",
+            "reply_to","wait_id","wait_for_reply","wait_timeout_sec"].includes(k))) throw Error("invalid_reply_parameters");
+          return await observe(signal=>submitText(new AimpBridgeClient(store),{
+            to,body:rawBody,act,thread_id:args.thread_id,reply_to:args.reply_to,
+            wait_id:args.wait_id,wait_for_reply:args.wait_for_reply,wait_timeout_sec:args.wait_timeout_sec,
+          },{signal,connected:runtimeState?.wsConnected,relayUrl:trustedRelayUrl}));
+        }
         // RL-10 + H3: Redact secrets in body, thread_id, and inline_attachments before signing
         const bodyRedacted = redactOutboundSecrets(rawBody);
         const findingsSet = new Set<string>(bodyRedacted.findings);
@@ -570,6 +579,9 @@ export async function handleMcpRequest(
                   {
                     id: res.id,
                     status: res.status,
+                    inner_id: res.envelope.payload.id,
+                    thread_id: res.envelope.payload.thread_id,
+                    reply_to: null,
                     to,
                     act,
                     effective_tier: res.effective_tier,
@@ -586,6 +598,7 @@ export async function handleMcpRequest(
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         const isValidation =
+          /^(invalid_|reply_unsupported|wait_conflict)/.test(msg) ||
           msg.startsWith("cross_user_approval_forbidden:") ||
           msg.startsWith("invalid_act:") ||
           msg.startsWith("invalid_attachments:");
@@ -608,6 +621,7 @@ export async function handleMcpRequest(
           const ackIds: string[] = [];
           for (const item of pending.messages) {
             if (item.status !== "waiting" && item.status !== "delivered") continue;
+            if (item.id !== item.envelope.id) throw Error("inbox_envelope_mismatch");
             const processed = await client.processInboundEnvelope(item.envelope, true, trustedRelayUrl);
             runtimeState?.eventBus.publishInbound(processed, true);
             ackIds.push(item.id);
@@ -635,6 +649,16 @@ export async function handleMcpRequest(
 
     if (toolName === "aimp_status") {
       try {
+        if (args.wait_id!==undefined || args.wait_timeout_sec!==undefined) {
+          if (Object.keys(args).some(k=>k!=="wait_id" && k!=="wait_timeout_sec"))
+            return {jsonrpc:"2.0",id,error:{code:-32602,message:"invalid_wait_parameters"}};
+          const wait=args.wait_id;
+          checkWait(wait);
+          const timeoutMs=waitMillis(args.wait_timeout_sec,25,0);
+          return await observe(signal=>readReply(new AimpBridgeClient(store),wait,{
+            timeoutMs,signal,connected:runtimeState?.wsConnected,relayUrl:trustedRelayUrl,
+          }));
+        }
         const cfg = store.loadConfig();
         const kp = store.loadKeyPair();
         const messageId = typeof args.message_id === "string" ? args.message_id.trim() : "";
@@ -647,6 +671,7 @@ export async function handleMcpRequest(
         }
 
         const statusPayload = {
+          reply_tracking_v1:trackingAvailable,
           enrolled: Boolean(cfg),
           address: cfg?.address ?? null,
           handle: cfg?.handle ?? null,
@@ -671,7 +696,8 @@ export async function handleMcpRequest(
         return {
           jsonrpc: "2.0",
           id,
-          error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+          error: { code: err instanceof Error && /^invalid_wait/.test(err.message)?-32602:-32000,
+            message: err instanceof Error ? err.message : String(err) },
         };
       }
     }
@@ -725,6 +751,7 @@ export class AimpMcpRuntime {
     this.store = store;
     this.relayUrlOverride = opts?.relayUrlOverride;
     this.state = {
+      observers:new Map(),
       wsConnected: false,
       eventBus: new AimpEventBus(500, store),
       subscribedResources: new Set<string>(),
@@ -770,6 +797,7 @@ export class AimpMcpRuntime {
   }
 
   stop(): void {
+    for (const observer of this.state.observers?.values() ?? []) observer.abort();
     this.stopped = true;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -1019,7 +1047,9 @@ export async function startMcpHttpServer(
       try {
         const raw = await readBody(req);
         const rpcReq = JSON.parse(raw) as JsonRpcRequest;
-        const rpcResp = await handleMcpRequest(rpcReq, store, runtime.state);
+        const connection=new AbortController();
+        res.once("close",()=>connection.abort());
+        const rpcResp = await handleMcpRequest(rpcReq, store, runtime.state, connection.signal);
 
         // M8: JSON-RPC notifications (no id) return 202 Accepted per MCP Streamable HTTP spec
         if (rpcReq.id === undefined) {

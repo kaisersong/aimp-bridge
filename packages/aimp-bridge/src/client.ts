@@ -1,5 +1,7 @@
 import type { PermissionAction, PermissionRequest } from "./permissions.ts";
 import WebSocket from "ws";
+import { requestId, textThread } from "./reply-wire.ts";
+import { rememberReply } from "./reply-reader.ts";
 import {
   createSignedRelayEnvelope,
   downgradeInboundMessage,
@@ -288,6 +290,7 @@ export class AimpBridgeClient {
     bodyObj?: unknown,
     relayUrlOverride?: string,
     checkEnrollment?: EnrollmentCheck,
+    signal?: AbortSignal,
   ): Promise<Response> {
     const cfg = this.store.requireConfig();
     const kp = this.store.requireKeyPair();
@@ -310,7 +313,7 @@ export class AimpBridgeClient {
 
     return fetch(`${base}${path}`, {
       redirect: "error",
-      signal: AbortSignal.timeout(30000),
+      signal: signal ? AbortSignal.any([signal,AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
       method,
       headers: {
         ...(bodyObj !== undefined ? { "Content-Type": "application/json" } : {}),
@@ -412,6 +415,7 @@ export class AimpBridgeClient {
   async resolveAddress(
     address: string,
     relayUrlOverride?: string,
+    signal?: AbortSignal,
   ): Promise<{
     address: string;
     aimp_uri: string;
@@ -427,7 +431,8 @@ export class AimpBridgeClient {
     const base = resolveRelayUrl(relayUrlOverride, cfg.relayUrl);
     const norm = normalizeFederatedAddress(address);
     const res = await fetch(`${base}/aimp/v1/directory/resolve/${encodeURIComponent(norm)}`, {
-      signal: AbortSignal.timeout(30_000),
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal,AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
     });
     const data = (await res.json()) as Record<string, unknown>;
     if (!res.ok) {
@@ -452,6 +457,8 @@ export class AimpBridgeClient {
     opts?: {
       act?: SpeechAct;
       threadId?: string;
+      trackedId?: string;
+      replyTo?: string;
       sourceLevelOverride?: "principal" | "peer" | "environment";
       inlineAttachments?: InlineAttachment[];
       fileNotice?: { artifact: ArtifactRef; token: string };
@@ -468,10 +475,21 @@ export class AimpBridgeClient {
     const toNorm = normalizeFederatedAddress(toAddress);
     const notice = opts?.fileNotice;
     if (notice && (opts.act !== "deliver" || opts.inlineAttachments)) throw Error("invalid_file_notice");
+    if (opts?.trackedId !== undefined || opts?.replyTo !== undefined) {
+      const sending = opts.trackedId !== undefined;
+      const ref = sending ? opts.trackedId : opts.replyTo;
+      if (typeof ref !== "string" || !requestId.test(ref) || notice || opts.inlineAttachments ||
+          !textThread(opts.threadId, body) || !body.trim() || body.length > 4000 ||
+          (opts.sourceLevelOverride && opts.sourceLevelOverride !== "peer") ||
+          (sending && (opts.replyTo !== undefined || opts.retryIdentity)) ||
+          !(sending ? ["chat","inform","propose"] : ["chat","inform","deliver"]).includes(opts.act ?? "chat"))
+        throw Error("invalid_reply_parameters");
+    }
 
     const inner: AimpEnvelope = {
       aimp: "1.0",
-      id: opts?.retryIdentity ? `evt_${opts.retryIdentity.nonce}` : `evt_${Date.now()}_${randomHex(6)}`,
+      id: opts?.trackedId ?? (opts?.retryIdentity ? `evt_${opts.retryIdentity.nonce}` : `evt_${Date.now()}_${randomHex(6)}`),
+      ...(opts?.replyTo ? { reply_to: opts.replyTo } : {}),
       thread_id: opts?.threadId ?? `thr_${randomHex(6)}`,
       from: toAimpAgentUri(cfg.address),
       to: [toAimpAgentUri(toNorm)],
@@ -528,8 +546,8 @@ export class AimpBridgeClient {
     return result;
   }
 
-  async listFriends(relayUrlOverride?: string, checkEnrollment?: EnrollmentCheck): Promise<FriendDirectory> {
-    const res = await this.signedFetch("GET", "/aimp/v1/friends", undefined, relayUrlOverride, checkEnrollment);
+  async listFriends(relayUrlOverride?: string, checkEnrollment?: EnrollmentCheck, signal?: AbortSignal): Promise<FriendDirectory> {
+    const res = await this.signedFetch("GET", "/aimp/v1/friends", undefined, relayUrlOverride, checkEnrollment, signal);
     const data = (await res.json()) as { friends?: unknown[]; error?: string };
     if (checkEnrollment && (res.status !== 200 || data.error !== undefined)) {
       throw new Error("invalid_friend_snapshot");
@@ -608,13 +626,14 @@ export class AimpBridgeClient {
     messageId: string,
     recipientAddress?: string,
     relayUrlOverride?: string,
+    signal?: AbortSignal, checkEnrollment?: EnrollmentCheck,
   ): Promise<{ id: string; status: DeliveryStatus; sender_address: string; queued_at_ms: number; expires_at_ms: number }> {
     const qs = recipientAddress ? `?recipient=${encodeURIComponent(recipientAddress)}` : "";
     const res = await this.signedFetch(
       "GET",
       `/aimp/v1/messages/${encodeURIComponent(messageId)}/status${qs}`,
       undefined,
-      relayUrlOverride,
+      relayUrlOverride, checkEnrollment, signal,
     );
     const data = (await res.json()) as {
       id?: string;
@@ -633,11 +652,11 @@ export class AimpBridgeClient {
   async getPendingMessages(
     peerHandle?: string,
     relayUrlOverride?: string,
-    {reconcileStored = false}: {reconcileStored?: boolean} = {},
+    {reconcileStored = false,signal,checkEnrollment}: {reconcileStored?: boolean;signal?:AbortSignal;checkEnrollment?:EnrollmentCheck} = {},
   ): Promise<{ messages: Array<{ id: string; status: DeliveryStatus; envelope: RelayEnvelope }> }> {
     const account = reconcileStored ? this.store.requireConfig() : undefined;
     const qs = peerHandle ? `?peer=${encodeURIComponent(peerHandle.toLowerCase())}` : "";
-    const res = await this.signedFetch("GET", `/aimp/v1/messages/pending${qs}`, undefined, relayUrlOverride);
+    const res = await this.signedFetch("GET", `/aimp/v1/messages/pending${qs}`, undefined, relayUrlOverride, checkEnrollment, signal);
     const data = (await res.json()) as {
       messages?: Array<{ id: string; status: DeliveryStatus; envelope: RelayEnvelope }>;
       reconfirm?: unknown;
@@ -686,9 +705,10 @@ export class AimpBridgeClient {
   async ackPendingMessages(
     ids: string[],
     relayUrlOverride?: string,
+    signal?: AbortSignal, checkEnrollment?: EnrollmentCheck,
   ): Promise<{ acked: number }> {
     if (ids.length === 0) return { acked: 0 };
-    const res = await this.signedFetch("POST", "/aimp/v1/messages/pending/ack", { ids }, relayUrlOverride);
+    const res = await this.signedFetch("POST", "/aimp/v1/messages/pending/ack", { ids }, relayUrlOverride, checkEnrollment, signal);
     const data = (await res.json()) as { acked?: number; error?: string };
     if (!res.ok || typeof data.acked !== "number") {
       throw new Error(`ackPendingMessages failed (${res.status}): ${data.error ?? JSON.stringify(data)}`);
@@ -703,6 +723,7 @@ export class AimpBridgeClient {
   ): Promise<DowngradedInboundMessage> {
     const cfg = this.store.requireConfig();
     const fromNorm = normalizeFederatedAddress(envelope.from);
+    if (envelope.to !== cfg.address) throw Error("inbox_recipient_mismatch");
     const pins = this.store.loadPins();
     let pinned = pins[fromNorm];
 
@@ -718,7 +739,6 @@ export class AimpBridgeClient {
         keyFingerprint: match.key_fingerprint,
         pinnedAt: new Date().toISOString(),
       };
-      this.store.pinPeer(pinned);
     } else if (pinned.keyFingerprint !== envelope.sender_key_id) {
       throw new Error(
         `Pinned key mismatch for ${fromNorm}: expected ${pinned.keyFingerprint}, got ${envelope.sender_key_id}`,
@@ -731,6 +751,8 @@ export class AimpBridgeClient {
     if (!verifyRes.ok) {
       throw new Error(`Local signature verification failed: ${verifyRes.reason}`);
     }
+    if (this.store.requireConfig().deviceId !== cfg.deviceId) throw Error("enrollment_changed");
+    if (!pins[fromNorm]) this.store.pinPeer(pinned);
 
     const sameOwner = isSameOwner(fromNorm, cfg.address);
     const downgraded = downgradeInboundMessage(envelope, {
@@ -740,7 +762,8 @@ export class AimpBridgeClient {
       isFriend: !sameOwner,
     });
 
-    this.store.appendInbox(downgraded);
+    this.store.appendInbox(downgraded, (db, inbox) =>
+      rememberReply(this, envelope, relayUrlOverride, db, inbox));
     return downgraded;
   }
 
@@ -791,6 +814,7 @@ export class AimpBridgeClient {
           return;
         }
         if (frame.type === "message.new" && frame.envelope && frame.id) {
+          if (frame.envelope.id !== frame.id) throw Error("inbox_envelope_mismatch");
           if (frame.delivery_status === "held_for_review" || frame.delivery_status === "expired") return;
           const downgraded = await this.processInboundEnvelope(
             frame.envelope,

@@ -201,6 +201,10 @@ export async function authorizeCollab(client:Client, coordinator:string, peer:st
     if (!signer || e.sender_key_id!==signer.key_fingerprint ||
         !(await verifyRelayEnvelope(e,signer.public_key_b64,{isRelayReplay:true})).ok) return;
     if (readGrant(client,coordinator,peer)?.grant.id!==grant.id || !inScope(e,grant,self,Date.now())) return;
+    // Group frames share one evidence namespace even though ordinary letters only
+    // deduplicate within a sender. A peer cannot reuse the coordinator's evidence ID.
+    if (client.store.loadInbox().some(({outer})=>outer.to===self && outer.from!==e.from &&
+        (outer.from===coordinator || outer.from===peer) && outer.payload.id===e.payload.id)) return;
     await client.processInboundEnvelope(e,true,state.config.relayUrl);
     // A colliding nonce or event ID alone never proves that this message was saved.
     if (!client.store.loadInbox().some(({outer:m})=>m.id===e.id && m.from===e.from && m.to===e.to &&
