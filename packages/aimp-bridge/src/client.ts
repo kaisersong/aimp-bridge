@@ -762,8 +762,8 @@ export class AimpBridgeClient {
       isFriend: !sameOwner,
     });
 
-    this.store.appendInbox(downgraded);
-    rememberReply(this,envelope,relayUrlOverride);
+    this.store.appendInbox(downgraded, (db, inbox) =>
+      rememberReply(this, envelope, relayUrlOverride, db, inbox));
     return downgraded;
   }
 

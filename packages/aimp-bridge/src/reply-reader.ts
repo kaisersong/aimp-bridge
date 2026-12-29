@@ -1,11 +1,12 @@
 import { readFileSync,watchFile,unwatchFile } from "node:fs";
 import { join } from "node:path";
 import { downgradeInboundMessage, isSameOwner, verifyRelayEnvelope,
-  type RelayEnvelope, type DeliveryStatus } from "@aimp-relay/protocol";
+  type RelayEnvelope, type DeliveryStatus, type DowngradedInboundMessage } from "@aimp-relay/protocol";
 import type { AimpBridgeClient } from "./client.ts";
 import { formatInboxEntry } from "./inbox-format.ts";
 import { access, checkWait, NoAccess, trackingScope, type Scope } from "./reply-access.ts";
-import { trackingAvailable, type WaitRecord } from "./reply-store.ts";
+import type { WaitRecord } from "./reply-store.ts";
+import type { DatabaseSync } from "node:sqlite";
 import { plainLetter, responseAct } from "./reply-wire.ts";
 
 export type WaitOptions = {
@@ -22,16 +23,17 @@ function matches(e: RelayEnvelope, r: WaitRecord) {
     Date.parse(e.sent_at) < r.expires && !!e.id;
 }
 
-// Save a pointer only after the verified original has been flushed. A crash in between
-// these writes is repaired from the inbox on the next read, without a second POST.
-export function rememberReply(client: AimpBridgeClient, e: RelayEnvelope, relay?: string) {
-  if (!e.payload.reply_to || !trackingAvailable || !plainLetter(e,true)) return;
-  const ctx = trackingScope(client,relay);
-  const r = ctx.db.byRequest(e.payload.reply_to);
-  if (!r || r.state !== "pending" || r.match || !matches(e,r)) return;
-  ctx.db.read(r.wait, active => {
-    if (active.state === "pending" && !active.match)
-      active.match = {sig:e.sig,hash:e.payload_hash,envelope:e.id!};
+// The inbox writer still holds the device lock. A crash can leave an earlier
+// original on disk without its pointer, so always select in persisted order.
+// The reader re-verifies the selected envelope and current access before use.
+export function rememberReply(client: AimpBridgeClient, e: RelayEnvelope, relay: string | undefined,
+  db: DatabaseSync, inbox: readonly DowngradedInboundMessage[]) {
+  if (!e.payload.reply_to || !plainLetter(e, true)) return;
+  const ctx = trackingScope(client, relay);
+  ctx.db.rememberFirst(db, e.payload.reply_to, r => {
+    if (!matches(e, r)) return;
+    const first = inbox.find(item => matches(item.outer, r))?.outer;
+    if (first) return {sig: first.sig, hash: first.payload_hash, envelope: first.id!};
   });
 }
 

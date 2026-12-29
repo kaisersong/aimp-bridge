@@ -170,3 +170,19 @@ it("keeps the original directory and never infers owner links from similar names
   expect(views.own_candidates).toEqual([sibling]);expect(views.linked_candidates).toEqual([]);
   expect(own_agents).toHaveLength(2);expect(candidates({friends:[]},self).own_candidates).toBeNull();
 });
+
+tracked("a later signed delivery cannot overtake an earlier fsynced answer after an index rollback",async()=>{
+  const {client,input,sign,dir,store}=await setup();
+  const sent=await submitText(client,input);
+  const first=await sign(sent.inner_id,{body:"first persisted"});
+  const next=await sign(sent.inner_id,{body:"second persisted"});
+  locked(dir,db=>db.exec("CREATE TRIGGER interrupted BEFORE UPDATE ON waits BEGIN SELECT RAISE(ABORT,'interrupted'); END"));
+  await expect(client.processInboundEnvelope(first,true)).rejects.toThrow("interrupted");
+  locked(dir,db=>db.exec("DROP TRIGGER interrupted"));
+  await client.processInboundEnvelope(next,true);
+  // A second writer can finish before the first writer retries, or before the original host returns.
+  expect(store.loadInbox().map(m=>m.envelopeId)).toEqual([first.id,next.id]);
+  expect((await readReply(client,input.wait_id,{connected:true})).reply?.envelope_id).toBe(first.id);
+  await client.processInboundEnvelope(first,true);
+  expect((await readReply(client,input.wait_id,{connected:true})).reply?.envelope_id).toBe(first.id);
+});

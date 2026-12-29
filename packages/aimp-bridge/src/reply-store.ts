@@ -82,6 +82,18 @@ export class ReplyStore {
       .get(this.scope, request)));
   }
 
+  // Called inside the inbox writer's BEGIN IMMEDIATE. Never open a second connection here.
+  rememberFirst(db: DatabaseSync, request: string, pick: (r: WaitRecord) => WaitRecord["match"]) {
+    const row = db.prepare("SELECT data FROM waits WHERE scope=? AND request=?").get(this.scope, request);
+    const record = parse(row);
+    if (!record || record.state !== "pending" || record.match || record.expires <= Date.now()) return;
+    const match = pick(record);
+    if (match) {
+      record.match = match;
+      write(db, record);
+    }
+  }
+
   // The sole winner owns the right to submit. A crashed sender can only be queried.
   claim(r: WaitRecord): boolean {
     return locked(this.dir, db => {

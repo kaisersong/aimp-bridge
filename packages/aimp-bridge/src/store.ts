@@ -159,17 +159,19 @@ export class BridgeStore {
     return this.readJson<DowngradedInboundMessage[]>(join(this.dataDir, "inbox.json"), []);
   }
 
-  appendInbox(msg: DowngradedInboundMessage): boolean {
-    if(!trackingAvailable)return this.appendVerified(msg);
-    return locked(this.dataDir,db=>{
-      const created=this.appendVerified(msg);
-      this.allocateEvent(db,msg);
+  appendInbox(msg: DowngradedInboundMessage,
+    index?: (db: DatabaseSync, inbox: readonly DowngradedInboundMessage[]) => void): boolean {
+    if (!trackingAvailable) return this.appendVerified(msg, this.loadInbox());
+    return locked(this.dataDir, db => {
+      const inbox = this.loadInbox();
+      const created = this.appendVerified(msg, inbox);
+      this.allocateEvent(db, msg);
+      index?.(db, inbox);
       return created;
     });
   }
 
-  private appendVerified(msg: DowngradedInboundMessage): boolean {
-    const inbox = this.loadInbox();
+  private appendVerified(msg: DowngradedInboundMessage, inbox: DowngradedInboundMessage[]): boolean {
     const dup = inbox.find(
       (m) => m.fromAddress === msg.fromAddress && m.toAddress === msg.toAddress &&
         (m.outer.nonce === msg.outer.nonce || m.inner.id === msg.inner.id),
