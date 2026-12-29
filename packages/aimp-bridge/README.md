@@ -23,6 +23,74 @@ In MCP, use `aimp_status` with `preflight` set to `proposal-return` and
 本人关联流程。关联只覆盖已共享的 Agent。原生收件需要另行授权并启用，
 宿主离线时，仍在有效期内的消息可在上线后补收。
 
+## External host wake / 虚拟机外部事件唤醒
+
+This source build adds `host_wake_v1`. Check `aimp-bridge capabilities` on both
+machines. The 0.6.0 npm package can keep receiving after the VM starts but
+does not include the external listener. Use a Bridge build with this feature
+for the following commands. Node.js must provide `node:sqlite`.
+
+A registered receiver delegates only notification of new tracked text
+proposals from one of its owner's shared Agents. The Mac uses a separate
+Ed25519 key. It never acquires the receiver identity, task contents or
+inbox controls. Ordinary AIMP delivery and native task handling stay separate.
+
+1. On an always-on Mac, sign in to the desktop client and leave its main
+   conversation open. The macOS adapter checks the signed applications in
+   `/Applications`, Tailscale, and Cua Driver with background accessibility
+   access. It needs two existing conversation entries identifying both AIMP
+   addresses. The two tailnet nodes must belong to the same user as the Mac.
+   Use an empty private directory and substitute your own addresses and names.
+
+```sh
+HOST="$HOME/.config/aimp-hosts/reviewer"
+aimp-bridge wake init --data-dir "$HOST" --provider muse-mac \
+  --from desk@alice.aimp.space --to review@bob.aimp.space \
+  --vm review-vm --companion review
+aimp-bridge wake check --data-dir "$HOST"
+```
+
+2. On the enrolled VM confirm a live unrestricted text `hook` rule for the
+   exact sender, with a same-account or active owner link and both grants
+   at L3. Compare the displayed host fingerprint. Transfer only the public
+   `host_key` printed above. The authorization expires with the receiver
+   policy or after 30 days, whichever comes first.
+
+```sh
+aimp-bridge wake authorize --data-dir "$BRIDGE_DATA_DIR" \
+  --from desk@alice.aimp.space --host-key "$HOST_PUBLIC_KEY"
+```
+
+3. Run the external listener on the Mac. Keep it running to receive events.
+   `--once` stops after one eligible event. The library also exports
+   `watchHostEvents` for other host providers.
+
+```sh
+aimp-bridge wake listen --data-dir "$HOST"
+```
+
+To disable the route, run the following on the receiver. Revoke the old
+route before changing the host key or pairing. Disabling the inbox rule
+stops processing. Revoke the separate host lease to stop its notifications.
+
+```sh
+aimp-bridge wake revoke --data-dir "$BRIDGE_DATA_DIR" --from desk@alice.aimp.space
+```
+
+外部主机只收到事件编号、投递编号、双方地址与时间。两节点均离线且可确认身份、
+原聊天仍可核对、输入框为空时，桌面适配器才会后台发送一条固定通知，请对方回显
+事件编号和系统启动标识前八位。不会点击启动按钮、打开设置或把任务正文送进聊天。
+本机 `host-audit.jsonl` 记录各阶段。`visible` 表示界面出现了通知。要核实唤醒，
+还需对照通知编号、虚拟机内启动时间与启动标识、收件日志和签名回信。
+
+The adapter uses the desktop conversation. The Mac, its signed
+apps and the correct conversation must remain available. Changed windows,
+drafts, ambiguous offline state and uncertain submissions fail closed. Event
+pointers expire within two minutes. Bursts share a wake with at most one
+notification per minute for the pair. A lost notification does not remove or
+resubmit a task. The receiver can still process valid pending mail on its next
+ordinary startup.
+
 ## Exact text replies / 精确回信
 
 Since 0.5.0, Bridge matches each reply to the signed ID of its original question.

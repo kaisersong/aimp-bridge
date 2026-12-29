@@ -17,3 +17,4 @@ export type { BilateralRequest, PermissionAction, PermissionRequest } from "./pe
 export { submitText, type SendInput } from "./reply-send.ts";
 export { readReply, type WaitOptions } from "./reply-reader.ts";
 export { trackingAvailable } from "./reply-store.ts";
+export { watchHostEvents, type HostNotification, type HostWatch } from "./host-wake.ts";
