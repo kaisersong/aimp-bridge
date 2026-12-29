@@ -49,7 +49,10 @@ export async function owner(client: AimpBridgeClient, args: string[], flags: Rec
   const result = await res.json().catch(()=>null) as {id?:string;status?:string;code?:string;expires_at?:number;error?:string}|null;
   if (!res.ok) {
     const reason = typeof result?.error==="string" && /^[a-z_]{1,80}$/.test(result.error) ? result.error : "owner_link_failed";
-    throw Error(reason+" HTTP "+res.status);
+    const hint = reason==="owner_link_unavailable"
+      ? "，请用 owner list 核对好友和待处理申请，并确认双方都已验证邮箱。"
+      : "";
+    throw Error(reason+" HTTP "+res.status+hint);
   }
   if (!result?.id || !idPattern.test(result.id) || !result.status ||
       (action!=="request" && result.id!==target) ||

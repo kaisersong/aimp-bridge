@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { isSameOwner, normalizeFederatedAddress, parseFederatedAddress } from "@aimp-relay/protocol";
 import type { AimpBridgeClient, FriendDirectory } from "./client.ts";
 import { confirmLocal } from "./confirm-local.ts";
+import { trackingAvailable } from "./reply-store.ts";
 import { validateAimpWebhook } from "./dispatch.ts";
 import type { ServicePolicy } from "./service.ts";
 import type { BridgeConfig } from "./store.ts";
@@ -13,7 +14,7 @@ export type Rule = {
   id: string;
   since: number;
   enabled: boolean;
-  target: "xiaok" | "codex" | "webhook";
+  target: "xiaok" | "codex" | "webhook" | "hook";
   keyword?: string;
   ownerLink?: string;
   url?: string;
@@ -49,7 +50,8 @@ export function defaultRule(from:string, since:number): Rule {
 function checkRule(rule:Rule, self:string) {
   if (!rule || rule.from===self || normalizeFederatedAddress(rule.from)!==rule.from ||
       !rule.id || typeof rule.enabled!=="boolean" || !Number.isSafeInteger(rule.since) ||
-      !["xiaok","codex","webhook"].includes(rule.target) ||
+      !["xiaok","codex","webhook","hook"].includes(rule.target) ||
+      (rule.target==="hook" && rule.ownerLink!=="same-account" && !/^[a-f0-9]{32}$/.test(rule.ownerLink??"")) ||
       (rule.keyword!==undefined && (typeof rule.keyword!=="string" || !rule.keyword.trim() ||
         rule.keyword.length>128 || /[\x00-\x1f\x7f]/.test(rule.keyword)))) throw Error("invalid_automation_rule");
   if (rule.target==="webhook") validateAimpWebhook(rule.url??"",rule.secret??"");
@@ -113,7 +115,7 @@ export class RuleBook {
   }
 }
 
-const usage = "rules list | set --from ADDRESS --target xiaok|codex|webhook [--keyword TEXT] [--url URL] | enable|disable|remove --from ADDRESS";
+const usage = "rules list | set --from ADDRESS --target xiaok|codex|webhook|hook [--keyword TEXT] [--url URL] | enable|disable|remove --from ADDRESS";
 function describe(rule:Rule) {
   return {
     from:rule.from,target:rule.target,keyword:rule.keyword,enabled:rule.enabled,since:new Date(rule.since).toISOString(),
@@ -143,7 +145,7 @@ export async function rules(client:AimpBridgeClient, args:string[], flags:Record
   const changed=await book.edit(from,async prior=>{
     let next:Rule;
     if (action==="set") {
-      if (target!=="xiaok" && target!=="codex" && target!=="webhook") throw Error(usage);
+      if (target!=="xiaok" && target!=="codex" && target!=="webhook" && target!=="hook") throw Error(usage);
       if (target==="xiaok" && !policy.dist) throw Error("请在收件服务中配置 --xiaok-dist");
       if (target==="webhook" && !url) throw Error(usage);
       if (target!=="webhook" && url!==undefined) throw Error(usage);
@@ -154,9 +156,11 @@ export async function rules(client:AimpBridgeClient, args:string[], flags:Record
     }
     const access = next.enabled ? authorization(await client.listFriends(cfg.relayUrl),cfg.address,from) : undefined;
     if (next.enabled && !access) throw Error("不可自动处理。请确认本人设备有效或双向授权至少为 L2");
+    if (next.enabled && next.target==="hook" && !trackingAvailable) throw Error("原生收件需要支持 node:sqlite 的 Node.js");
+    if (next.enabled && next.target==="hook" && !access?.ownerLink) throw Error("原生收件仅支持已关联的本人账号或同账号设备，需双向 L3");
     const prompt = action==="set" && next.target==="webhook" ? "请输入 Webhook 签名密钥，24 至 256 位可打印非空格 ASCII" : undefined;
     const secret=await confirm(action,
-      "自动处理纯文本提案并原会话回传。规则到期时间 "+policy.until+"\n"+
+      (next.target==="hook"?"将新提案正文交给本机原生 Agent，处理结果由 Bridge 原路回传。":"自动处理纯文本提案并原会话回传。")+"规则到期时间 "+policy.until+"\n"+
       JSON.stringify({action,receiver:cfg.address,previous:prior&&describe(prior),next:describe(next),url:next.url}),prompt);
     const now=Date.now();
     const current=client.store.requireConfig();
