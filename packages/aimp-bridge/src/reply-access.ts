@@ -1,6 +1,7 @@
 import { computeKeyFingerprint, isSameOwner, normalizeFederatedAddress, parseFederatedAddress,
   verifyRelayEnvelope, type RelayEnvelope } from "@aimp-relay/protocol";
 import { AimpBridgeClient, resolveRelayUrl, type FriendDirectory } from "./client.ts";
+import { proposalRoute } from "./preflight.ts";
 import { digest, ReplyStore } from "./reply-store.ts";
 import type { BridgeConfig } from "./store.ts";
 import { plainLetter, responseAct, waitId } from "./reply-wire.ts";
@@ -26,11 +27,15 @@ export function candidates(data: FriendDirectory, self: string) {
     .flatMap(f => (f.peer_exposed_agents ?? []).filter(a => a.owner_handle === f.handle && a.tier === "L3" &&
       a.address === a.agent_id+"@"+f.handle+"."+parseFederatedAddress(self).domain).map(a => a.address));
   // Direction is relative to the current Agent, never to an account name.
-  const routes=data.friends.filter(f=>f.status==="active").flatMap(f=>
+  const peers=data.friends.filter(f=>f.status==="active").flatMap(f=>
     (f.peer_exposed_agents??[]).filter(a=>a.owner_handle===f.handle&&a.address===a.agent_id+"@"+f.handle+"."+domain)
-      .map(a=>({address:a.address,outbound:a.tier,
-        inbound:f.my_exposed_agents?.find(g=>g.address===self)?.tier??null,
-        proposal_round_trip:!!relationship(data,self,a.address,true)})));
+      .map(a=>a.address));
+  const routes=[...new Set([...result,...peers])].map(address=>{
+    const route=proposalRoute(data,self,address);
+    return {address,outbound:route.outbound_tier??null,inbound:route.return_tier??null,
+      proposal_round_trip:route.proposal_round_trip,preflight:route.next,
+      bilateral:"bilateral" in route?route.bilateral:undefined};
+  });
   return { own_candidates: own ? result : null, linked_candidates: [...new Set(linked)],routes };
 }
 
@@ -51,6 +56,7 @@ export type Scope = ReturnType<typeof trackingScope>;
 
 function relationship(data: FriendDirectory, self: string, peer: string, proposal: boolean) {
   if (peer === self) return;
+  if (proposal && !proposalRoute(data,self,peer).proposal_round_trip) return;
   if (isSameOwner(self,peer)) {
     if ([self,peer].every(address=>data.own_agents?.filter(a=>a.address===address && a.tier==="L3" &&
         a.agent_id===address.split("@")[0]).length===1)) return "self";

@@ -20,7 +20,7 @@ import { service } from "./service.ts";
 import { autoReply } from "./auto-reply.ts";
 import { runTextTurn, runCollaborationTurn } from "./xiaok-turn.ts";
 import { permissions } from "./permissions.ts";
-import { preflightCli } from "./preflight.ts";
+import { preflightCli, requireTaskReturn } from "./preflight.ts";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -38,7 +38,7 @@ function parseArgs(argv: string[]): { cmd: string; flags: Record<string, string>
     const arg = argv[i]!;
     if (arg.startsWith("--")) {
       const key = arg.slice(2);
-      if (["collab","joint","mcp","attachments","send","wait"].includes(cmd) && (key in flags || !key)) throw Error("参数不可重复");
+      if (["collab","joint","mcp","attachments","send","wait","permissions"].includes(cmd) && (key in flags || !key)) throw Error("参数不可重复");
       const next = argv[i + 1];
       if (next && !next.startsWith("--")) {
         flags[key] = next;
@@ -74,7 +74,7 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd==="capabilities") {
-    console.log(JSON.stringify({reply_tracking_v1:trackingAvailable, signed_text_replies:true}));
+    console.log(JSON.stringify({reply_tracking_v1:trackingAvailable, signed_text_replies:true, bilateral_v1:true, proposal_return_preflight:true}));
     return;
   }
   const store = new BridgeStore(flags["data-dir"]);
@@ -184,6 +184,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "permissions") {
+    if (Object.keys(flags).some(k=>k!=="data-dir" && k!=="reason")) throw Error("invalid_permission_parameters");
     return permissions(client, store.requireConfig().address.split("@")[1]!.split(".")[0]!, positional, flags.reason);
   }
 
@@ -235,8 +236,9 @@ async function main(): Promise<void> {
       return;
     }
     const clean=redactOutboundSecrets(body);
+    const gate=act==="propose" ? await requireTaskReturn(client,to,flags.relay) : undefined;
     const res=await client.sendMessage(to,clean.text,{
-      act:act as "chat"|"inform"|"propose"|"deliver",threadId:flags.thread,relayUrlOverride:flags.relay,
+      act:act as "chat"|"inform"|"propose"|"deliver",threadId:flags.thread,relayUrlOverride:flags.relay,...gate,
     });
     console.log(JSON.stringify({id:res.id,status:res.status,inner_id:res.envelope.payload.id,
       thread_id:res.envelope.payload.thread_id,reply_to:null,redacted_count:clean.redactedCount},null,2));

@@ -164,6 +164,35 @@ still require local approval. Enabling unattended handling is a separate
 decision. These controls are available through the local CLI and are
 excluded from MCP.
 
+## Two-way collaboration / 双向协作授权
+
+Use a build that reports `bilateral_v1` in `aimp-bridge capabilities --json`
+and a Relay with migration 0009. On the initiating device, select a friend's
+shared Agent. The return endpoint is the current enrolled Agent.
+
+```sh
+# On the sender, inspect both directions and confirm one request locally
+aimp-bridge permissions list
+aimp-bridge permissions request-both bob reviewer L2 --reason "Review the release notes"
+# On the receiving account, inspect the two endpoints before deciding
+aimp-bridge permissions list
+aimp-bridge permissions accept-both REQUEST_ID
+```
+
+Use `decline-both REQUEST_ID` on the recipient or `withdraw-both REQUEST_ID` on
+the requester to cancel. The pair expires after 24 hours. One acceptance
+applies both grants together, retaining any higher level. An L3/L1 pair
+requested at L2 becomes L3/L2. Each grant covers the named target Agent
+for all devices of the sending account. Neither party shares new Agents.
+Changing either grant before acceptance invalidates the request. A later
+`permissions lower` changes only the grant you own. Use the existing
+`permissions request` command for intentionally one-way access.
+
+在 KTeam 的「设置 → AIMP Network」或外发任务的权限卡里，可以核对发任务和收结果
+两个方向。选择双向协作并说明用途，对方确认后同时生效，保留更高等级。任一方可
+单独降低自己授出的权限。本人账号请使用上面的本人关联流程。自动处理仍需在收件
+设备单独启用，执行请求仍需逐次确认。
+
 ## Check proposal and return permissions
 
 Run this on the enrolled sending device, using the exact recipient address.
@@ -186,7 +215,22 @@ Relay overrides to a different server are not supported.
 | `outbound` / `return` | `tier_matched` or `tier_insufficient` for each direction. The account needing access requests it and the Agent owner decides. |
 | `return_not_shared` | Decide whether to share the original sender with the peer account before the peer can request L2. |
 | `unavailable` | No visible target in an active friendship. The reverse grant is omitted. |
-| `unknown` / `unsupported` | The check failed or this is outside the same-Relay, cross-account text flow. |
+| `unknown` / `unsupported` | The check failed or the endpoints are outside the supported same-Relay text flow. |
+| `outbound_tier` / `return_tier` | Effective levels for this address pair, including active owner links. Same-account Agents require two distinct enrolled addresses. |
+| `proposal_round_trip` | Both grants meet L2 for this text proposal and its return. |
+| `bilateral.status` | Whether both grants already suffice, permission needs local confirmation, a decision is pending, or sharing / Relay support is missing. |
+
+For MCP, inspect `aimp_list_contacts.routes` or call `aimp_status` with
+
+```json
+{"preflight":"proposal-return","recipient":"reviewer@bob.aimp.space","request_tier":"L2"}
+```
+
+`request_tier` previews an optional minimum L2 or L3. It cannot submit
+or approve a request. Show the plan to the owner and hand off to KTeam or
+the local Bridge terminal. `aimp_send` and the CLI recheck both grants before
+a new text proposal, including untracked sends. Continue a timed-out wait
+by its original ID. No access check implies a remote worker is running.
 
 Exit code 0 means the diagnosis completed, including restricted and unavailable
 results. Code 1 means unknown, and 2 means unsupported input. The observation

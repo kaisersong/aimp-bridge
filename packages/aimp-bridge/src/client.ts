@@ -1,4 +1,4 @@
-import type { PermissionAction, PermissionRequest } from "./permissions.ts";
+import type { BilateralRequest, PermissionAction, PermissionRequest } from "./permissions.ts";
 import WebSocket from "ws";
 import { requestId, textThread } from "./reply-wire.ts";
 import { rememberReply } from "./reply-reader.ts";
@@ -78,12 +78,14 @@ export interface OwnerLink {
 }
 
 export interface FriendDirectory {
+  bilateral_v1?: boolean;
   own_agents?: Array<{agent_id: string; address: string; tier: "L3"}>;
   friends: Array<{
     handle: string;
     status: string;
     owner_link?: OwnerLink;
     permission_requests?: PermissionRequest[];
+    bilateral_requests?: BilateralRequest[];
     granted_tier?: PermissionTier;
     peer_granted_tier?: PermissionTier;
     my_exposed_agents?: Array<{ agent_id: string; address: string; tier: PermissionTier }>;
@@ -539,8 +541,8 @@ export class AimpBridgeClient {
   }
 
 
-  async changePermission(input:PermissionAction):Promise<{id?:string;status:string}>{
-    const response=await this.signedFetch("POST","/aimp/v1/permission-requests",input);
+  async changePermission(input:PermissionAction, enrollment?:{relay:string;check:EnrollmentCheck}):Promise<{id?:string;status:string}>{
+    const response=await this.signedFetch("POST","/aimp/v1/permission-requests",input,enrollment?.relay,enrollment?.check);
     const result=await response.json() as {id?:string;status:string;error?:string};
     if(!response.ok) throw new Error(`changePermission failed (${response.status}): ${result.error}`);
     return result;

@@ -4,6 +4,9 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { generateEd25519KeyPair, verifyHttpRequest } from "@aimp-relay/protocol";
 import { formatPreflight, runPreflight } from "../src/preflight.ts";
+import { handleMcpRequest } from "../src/mcp-server.ts";
+import { permissions } from "../src/permissions.ts";
+import { AimpBridgeClient } from "../src/client.ts";
 import { BridgeStore } from "../src/store.ts";
 
 const cfg = {
@@ -121,10 +124,10 @@ it("does not reveal reverse grants for missing, pending or unexposed targets", a
   }
 });
 
-it("rejects another domain, same owner and unsupported flows before any network call", async () => {
+it("rejects another domain, self and unsupported flows before any network call", async () => {
   expect((await check("invalid")).outbound).toBe("unsupported");
   expect((await check("reviewer@bob.other.example")).outbound).toBe("unsupported");
-  expect((await check("other@alice.aimp.example")).outbound).toBe("unsupported");
+  expect((await check(cfg.address)).outbound).toBe("unsupported");
   expect((await check(target, "delegate")).outbound).toBe("unsupported");
   for (const extra of [["--relay", cfg.relayUrl], ["--flow", "proposal-return"], ["--body", "private-data"]]) {
     const result = await runPreflight([target, "--flow", "proposal-return", "--data-dir", store.dataDir, ...extra]);
@@ -206,4 +209,80 @@ it("discards a response after key rotation", async () => {
   });
   expect((await check()).outbound).toBe("unknown");
   expect(request).toHaveBeenCalledTimes(1);
+});
+
+it("checks two distinct devices of the same account from its enrolled directory",async()=>{
+  const address="other@alice.aimp.example";
+  request.mockResolvedValueOnce(Response.json({friends:[],own_agents:[
+    {agent_id:"desk",address:cfg.address,tier:"L3"},{agent_id:"other",address,tier:"L3"},
+  ]})).mockResolvedValueOnce(Response.json({friends:[],own_agents:[]}));
+  expect(await check(address)).toMatchObject({outbound_tier:"L3",return_tier:"L3",proposal_round_trip:true});
+  expect((await check(address)).proposal_round_trip).toBe(false);
+});
+
+const call=(name:string, args:Record<string,unknown>)=>handleMcpRequest({
+  jsonrpc:"2.0",id:1,method:"tools/call",params:{name,arguments:args}
+},store);
+function json(reply: Awaited<ReturnType<typeof call>>) {
+  expect(reply.error).toBeUndefined();
+  return JSON.parse((reply.result as {content:{text:string}[]}).content[0]!.text);
+}
+it("MCP distinguishes L3/L1, previews a bilateral upgrade without sending or authorizing", async()=>{
+  const snapshot={bilateral_v1:true,friends:[friend("L3","L1")]};
+  request.mockImplementation(async()=>Response.json(snapshot));
+  const args={preflight:"proposal-return",recipient:target,request_tier:"L2"};
+  const out=json(await call("aimp_status",args));
+  expect(out).toMatchObject({outbound_tier:"L3",return_tier:"L1",proposal_round_trip:false,
+    automation:"unknown",acceptance:"unknown",bilateral:{applied:false,status:"local_confirmation_required",
+    outbound:{from:"alice",to:target,current:"L3",after:"L3"},return:{from:"bob",to:cfg.address,current:"L1",after:"L2"},
+    owner_action:["permissions","request-both","bob","reviewer","L2"]}});
+  expect(JSON.stringify(out)).not.toContain("private-");
+  const list=json(await call("aimp_list_contacts",{}));
+  expect(JSON.stringify(list)).not.toContain("private-reason");
+  expect(list.routes.find((r:{address:string})=>r.address===target)).toMatchObject({
+    outbound:"L3",inbound:"L1",proposal_round_trip:false,preflight:"request_bilateral"});
+  for(const payload of [{action:"accept_both"},{body:"draft"},{request_tier:"L4"},{message_id:"x"},{wait_id:"x"}])
+    expect((await call("aimp_status",{...args,...payload})).error?.code).toBe(-32602);
+  const denied=await call("aimp_send",{act:"propose",to:target,body:"Review"});
+  expect(denied.error?.message).toContain("proposal_return_unavailable");
+  expect(request).toHaveBeenCalledTimes(3);
+  expect(request.mock.calls.every(([url,o])=>o?.method==="GET"&&String(url).endsWith("/friends"))).toBe(true);
+  expect(store.loadInbox()).toEqual([]);
+});
+
+it("previews no change for a new owner link, no exposure or an existing pending request", async()=>{
+  const inspect=async (data:unknown)=>{
+    request.mockResolvedValueOnce(Response.json(data));
+    return json(await call("aimp_status",{preflight:"proposal-return",recipient:target,request_tier:"L3"}));
+  };
+  expect((await inspect({friends:[friend("L3","L1")]})).bilateral.status).toBe("not_supported");
+  expect((await inspect({bilateral_v1:true,friends:[friend("L3",null)]})).bilateral.status).toBe("return_not_shared");
+  expect((await inspect({bilateral_v1:true,friends:[{...friend("L3","L1"),bilateral_requests:[{
+    requester_handle:"bob",recipient_handle:"alice",recipient_agent:"desk",requester_agent:"reviewer",status:"pending",expires_at:Date.now()+9000,
+  }]}]})).bilateral.status).toBe("pending");
+  const owner={status:"active",id:"e".repeat(32),requester:"alice"};
+  expect(await inspect({bilateral_v1:true,friends:[{...friend("L3","L3"),owner_link:owner}]}))
+    .toMatchObject({relationship:"linked_owner",proposal_round_trip:true,bilateral:{status:"already_sufficient"}});
+  expect((await inspect({friends:[{...friend("L3","L1"),owner_link:owner}]})).proposal_round_trip).toBe(false);
+});
+
+it("the local requester confirms the exact two addresses and keeps the higher prior level",async()=>{
+  const client=new AimpBridgeClient(store);
+  const args=["request-both","bob","reviewer","L2"];
+  const data={bilateral_v1:true,friends:[friend("L3","L1")]};
+  const shown=vi.fn(async()=> "");
+  vi.spyOn(console,"log").mockImplementation(()=>{});
+  request.mockResolvedValueOnce(Response.json(data)).mockResolvedValueOnce(Response.json({status:"pending",id:"2".repeat(32)}));
+  await permissions(client,"alice",args,"review",shown);
+  expect(shown).toHaveBeenCalledExactlyOnceWith("request-both",expect.stringContaining("L3 → L3"));
+  expect(JSON.stringify(shown.mock.calls)).toContain("desk@alice.aimp.example");
+  expect(JSON.stringify(shown.mock.calls)).toContain("L1 → L2");
+  const [,options]=request.mock.calls[1]!;
+  expect(options?.method).toBe("POST");
+  expect(JSON.parse(String(options?.body))).toEqual({action:"request_both",agent:"reviewer",peer:"bob",return_agent:"desk",
+    tier:"L2",outbound_tier:"L3",return_tier:"L1",reason:"review"});
+  request.mockResolvedValueOnce(Response.json(data));
+  await expect(permissions(client,"alice",args,"review",async()=>{store.saveConfig({...cfg,deviceId:"switched"});return "";}))
+    .rejects.toThrow("enrollment_changed");
+  expect(request).toHaveBeenCalledTimes(3);
 });
