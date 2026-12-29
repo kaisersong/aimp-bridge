@@ -69,6 +69,24 @@ aimp-bridge wake authorize --data-dir "$BRIDGE_DATA_DIR" \
 aimp-bridge wake listen --data-dir "$HOST"
 ```
 
+For a login service, save the receiver's successful authorization result in
+a private file on the Mac. Keep the exact `state`, `sender`, `recipient`,
+`revision` and `expires` fields. An optional `not_before` (epoch milliseconds)
+excludes tasks queued before a chosen start time. Do not copy any device
+credential. Give the file mode 0600 and supply an absolute path.
+
+```sh
+aimp-bridge wake listen --data-dir "$HOST" --lease-file "$HOST/authorized.json"
+```
+
+Use a user login service with absolute executable paths and a private working
+directory. Start on login and restart on unexpected failure only. The listener
+reconnects after a transient network loss. It stops on rejection, a different
+lease revision, or expiry even while disconnected. Never substitute a renewed
+grant without the owner's confirmation. A lost connection during desktop
+checks cancels submission. The local event reservation prevents retries of
+an ambiguous notification.
+
 To disable the route, run the following on the receiver. Revoke the old
 route before changing the host key or pairing. Disabling the inbox rule
 stops processing. Revoke the separate host lease to stop its notifications.

@@ -1,9 +1,11 @@
 import {it,expect} from "vitest";
+import {once} from "node:events";
+import {WebSocketServer,type WebSocket} from "ws";
 import {mkdtempSync,rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {hostChallenge,validHostEvent, type HostWakeEvent} from "@aimp-relay/protocol";
-import {hostEndpoint,reserveNotification} from "../src/host-wake.ts";
+import {generateEd25519KeyPair,hostChallenge,validHostEvent, type HostWakeEvent} from "@aimp-relay/protocol";
+import {checkedWakeLease,hostEndpoint,reserveNotification,watchHostEvents,type HostWakeLease} from "../src/host-wake.ts";
 import {checkComposer,probeNodes,notifyMuse,notice,type MuseBinding} from "../src/muse-host.ts";
 import {digest} from "../src/reply-store.ts";
 
@@ -107,4 +109,96 @@ it("sends only the constant notice, without executing, fetching or replaying a t
   let polls=0;
   await expect(notifyMuse(binding,e,()=>{},{...host,presence:async()=>({...presence,offline:++polls<3})})).rejects.toThrow("state_changed");
   expect(calls).toHaveLength(1);
+});
+
+const lease=():HostWakeLease=>({
+  state:"authorized",sender,recipient,revision:"f".repeat(32),expires:Date.now()+86400_000*29,not_before:Date.now()-2000
+});
+
+async function localHost(callback:(ws:WebSocket,attempt:number)=>void) {
+  const server=new WebSocketServer({host:"127.0.0.1",port:0});
+  await once(server,"listening");
+  const address=server.address();
+  if(!address||typeof address==="string")throw Error("local test socket unavailable");
+  const {privateKeyPkcs8B64}=await generateEd25519KeyPair();
+  let attempts=0;
+  server.on("connection",ws=>{
+    const n=++attempts;
+    ws.send(JSON.stringify({type:"host.challenge",challenge:"c".repeat(64)}));
+    ws.once("message",()=>callback(ws,n));
+  });
+  const ac=new AbortController();
+  return {
+    cfg:{sender,recipient,privateKeyPkcs8B64,relay:"http://127.0.0.1:"+address.port},
+    ac,attempts:()=>attempts,
+    close:async()=>{
+      ac.abort();
+      for(const client of server.clients)client.terminate();
+      await new Promise<void>(resolve=>server.close(()=>resolve()));
+    }
+  };
+}
+
+it("binds a login listener to a single grant, route and start time",()=>{
+  const pin=lease();
+  expect(checkedWakeLease(pin,{sender,recipient})).toEqual(pin);
+  for(const changes of [{sender:recipient},{recipient:sender},{state:"revoked"},{revision:""},
+    {expires:"wrong"},{not_before:pin.expires},{not_before:-1}]){
+    expect(()=>checkedWakeLease({...pin,...changes},{sender,recipient})).toThrow("invalid_host_lease");
+  }
+});
+
+it("reconnects after a broken stream, ignores earlier tasks and stops on revocation",async()=>{
+  const pin=lease();
+  const accepted=event();
+  const past={...accepted,queued:pin.not_before!-10,event:"wake_"+"1".repeat(32),
+    message:"msg_"+(pin.not_before!-10)+"_"+"2".repeat(12)};
+  const received:string[]=[];
+  let connected=0,disconnected=0;
+  const server=await localHost((ws,n)=>{
+    ws.send(JSON.stringify({type:"host.ready",revision:pin.revision,expires:pin.expires}));
+    if(n===1){ws.send(JSON.stringify(past));ws.close(1012);return;}
+    ws.send(JSON.stringify(accepted));
+    ws.close(4003);
+  });
+  try{
+    await expect(watchHostEvents(server.cfg,{lease:pin,signal:server.ac.signal,ready:()=>connected++,
+      disconnected:()=>disconnected++,event:async item=>{received.push(item.event);}})).rejects.toThrow("host_wake_unauthorized");
+    expect({connected,disconnected,received}).toEqual({connected:2,disconnected:1,received:[accepted.event]});
+  }finally{await server.close();}
+},10_000);
+
+it.each(["revision","expires"])("rejects a replacement %s before processing a frame sent with ready",async key=>{
+  const pin=lease();
+  let calls=0;
+  const server=await localHost(ws=>{
+    ws.send(JSON.stringify({type:"host.ready",revision:pin.revision,expires:pin.expires,
+      [key]:key==="revision"?"1".repeat(32):pin.expires-60_000}));
+    ws.send(JSON.stringify(event()));
+  });
+  try{
+    await expect(watchHostEvents(server.cfg,{signal:server.ac.signal,lease:pin,ready:()=>calls++,
+      event:async()=>{calls++;}})).rejects.toThrow("host_wake_unauthorized");
+    expect(calls).toBe(0); expect(server.attempts()).toBe(1);
+  }finally{await server.close();}
+});
+
+it("expires without connecting or re-entering reconnect backoff",async()=>{
+  const server=await localHost(ws=>ws.close(1012));
+  try{
+    const watch={signal:server.ac.signal,event:async()=>{throw Error("unexpected")}};
+    await watchHostEvents(server.cfg,{...watch,lease:{...lease(),expires:Date.now()-50}});
+    expect(server.attempts()).toBe(0);
+    await watchHostEvents(server.cfg,{...watch,lease:{...lease(),expires:Date.now()+700}});
+    expect(server.attempts()).toBe(1);
+  }finally{await server.close();}
+});
+
+it("checks that the authorization is live again immediately before submitting the notice",async()=>{
+  const ac=new AbortController();
+  const e=event();let steps=0;
+  const host={verify:async()=>{},presence:async()=>presence,window:async()=>target,read:async()=>view(),
+    steps:async()=>{steps++;ac.abort();return view(notice(e.event));}};
+  await expect(notifyMuse(binding,e,()=>{},host,ac.signal)).rejects.toThrow("host_state_changed");
+  expect(steps).toBe(1);
 });

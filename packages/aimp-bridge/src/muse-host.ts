@@ -161,8 +161,8 @@ export async function probeMuse(binding:MuseBinding,host:Host=new MuseHost()){
 
 // No general send-text operation. Only an issued host event can reach this
 // provider. The delivery button is used once, without foreground fallback.
-export async function notifyMuse(binding:MuseBinding,event:HostNotification,log:Log,host:Host=new MuseHost()){
-  const valid=()=>validHostEvent(event,binding.recipient,binding.sender);
+export async function notifyMuse(binding:MuseBinding,event:HostNotification,log:Log,host:Host=new MuseHost(),live?:AbortSignal){
+  const valid=()=>!live?.aborted && validHostEvent(event,binding.recipient,binding.sender);
   if(!valid())throw Error("invalid_host_event");
   const {target,presence,token}=await probeMuse(binding,host);
   if(!presence.offline){log("online_or_uncertain");return;}
@@ -171,7 +171,7 @@ export async function notifyMuse(binding:MuseBinding,event:HostNotification,log:
   const confirmOffline=async()=>{
     const current=await host.presence(binding.nodes.map(n=>n.name));
     if(!valid()||!current.offline||digest(current.nodes)!==digest(binding.nodes) ||
-       digest(await host.window())!==digest(target))throw Error("host_state_changed");
+       digest(await host.window())!==digest(target) || !valid())throw Error("host_state_changed");
   };
   await confirmOffline();
   let typed=await host.steps(target,[{click:{element_token:token}},{type_text:{element_token:token,text:body}}]);
@@ -189,6 +189,7 @@ export async function notifyMuse(binding:MuseBinding,event:HostNotification,log:
   // Use a snapshot-bound control, never global key events. No retry if
   // delivery is ambiguous, including timeout after the commit below.
   const button=buttons[0]?.element_token;
+  if(!valid())throw Error("host_state_changed");
   log("committing");
   const sent=await host.steps(target,[button?{click:{element_token:button}}:
     {press_key:{element_token:composer,key:"return"}}]);

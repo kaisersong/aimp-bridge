@@ -3,7 +3,7 @@ import {appendFileSync,lstatSync,readFileSync,writeFileSync} from "node:fs";
 import {computeKeyFingerprint, generateEd25519KeyPair, normalizeFederatedAddress, type SerializedKeyPair} from "@aimp-relay/protocol";
 import {type AimpBridgeClient, DEFAULT_RELAY_URL} from "./client.ts";
 import {confirmLocal} from "./confirm-local.ts";
-import {changeHostWake,hostEndpoint,reserveNotification,watchHostEvents} from "./host-wake.ts";
+import {changeHostWake,checkedWakeLease,hostEndpoint,reserveNotification,watchHostEvents} from "./host-wake.ts";
 import {bindMuse,notifyMuse,probeMuse,type MuseBinding} from "./muse-host.ts";
 import {trackingAvailable} from "./reply-store.ts";
 
@@ -11,7 +11,7 @@ type Registration={provider:"muse-mac";relay:string;binding:MuseBinding;keys:Ser
 const usage="wake init|check|listen|authorize|revoke --data-dir DIR";
 const known:Record<string,string[]>={
   init:["from","to","relay","provider","vm","companion","confirm-stdin"],
-  check:[],listen:["once"],authorize:["from","host-key","confirm-stdin"],revoke:["from","confirm-stdin"],
+  check:[],listen:["once","lease-file"],authorize:["from","host-key","confirm-stdin"],revoke:["from","confirm-stdin"],
 };
 function privatePath(path:string,dir=false){
   const stat=lstatSync(path);
@@ -56,6 +56,12 @@ export async function wakeCli(client:AimpBridgeClient,args:string[],flags:Record
     console.log(JSON.stringify({state:"ready",sender,recipient,relay,offline:presence.offline,
       host_key:keys.publicKeyB64,fingerprint:keys.keyFingerprint}));return;
   }
+  const leasePath=flags["lease-file"];
+  const lease=leasePath===undefined?undefined:(()=>{
+    if(!isAbsolute(leasePath))throw Error("invalid_host_lease");
+    privatePath(leasePath);
+    return checkedWakeLease(JSON.parse(readFileSync(leasePath,"utf8")),{sender,recipient});
+  })();
   const stop=new AbortController();
   const cancel=()=>stop.abort();
   const log=(state:string,meta:object={})=>{
@@ -72,12 +78,12 @@ export async function wakeCli(client:AimpBridgeClient,args:string[],flags:Record
   process.once("SIGINT",cancel);process.once("SIGTERM",cancel);
   try {
     await watchHostEvents({sender,recipient,relay,privateKeyPkcs8B64:keys.privateKeyPkcs8B64},{
-      signal:stop.signal,ready:info=>log("listening",info),disconnected:()=>log("disconnected"),
-      event:async e=>{
+      ...(lease?{lease}:{}),signal:stop.signal,ready:info=>log("listening",info),disconnected:()=>log("disconnected"),
+      event:async (e,live)=>{
         if(!reserveNotification(dir,e))return;
         const record=(state:string,extra?:object)=>log(state,{event:e.event,message:e.message,...extra});
         record("issued",{queued:e.queued,issued:e.issued,expires:e.expires});
-        try{ await notifyMuse(binding,e,record); }
+        try{ await notifyMuse(binding,e,record,undefined,live); }
         catch(err){
           const code=err instanceof Error && /^host_[a-z_]+$/.test(err.message)?err.message:"host_provider_failed";
           record("stopped",{code});
@@ -86,6 +92,11 @@ export async function wakeCli(client:AimpBridgeClient,args:string[],flags:Record
         }
       },
     });
+    if(lease && Date.now()>=lease.expires)log("lease_expired");
+  }catch(err){
+    // A pinned launch service must not restart into a replacement lease.
+    if(!lease || !(err instanceof Error) || err.message!=="host_wake_unauthorized_or_invalid")throw err;
+    log("lease_rejected");
   }finally{
     process.off("SIGINT",cancel);process.off("SIGTERM",cancel);
   }

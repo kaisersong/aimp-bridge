@@ -14,11 +14,24 @@ import type {ServicePolicy} from "./service.ts";
 type Options={sender:string;recipient:string;relay:string;privateKeyPkcs8B64:string};
 type Ready={revision:string;expires:number};
 export type HostNotification=HostWakeEvent;
+export type HostWakeLease=Ready&{state:"authorized";sender:string;recipient:string;not_before?:number};
+
+// A resident process must not silently adopt a later authorization for the same pair.
+export function checkedWakeLease(value:unknown,route:Pick<Options,"sender"|"recipient">):HostWakeLease{
+  const data=value as HostWakeLease;
+  if(!data || data.state!=="authorized" || data.sender!==route.sender || data.recipient!==route.recipient ||
+     typeof data.revision!=="string" || !/^[a-f0-9]{32}$/.test(data.revision) ||
+     !Number.isSafeInteger(data.expires) || data.expires<=0 ||
+     (data.not_before!==undefined && (!Number.isSafeInteger(data.not_before) ||
+       data.not_before<0 || data.not_before>=data.expires)))throw Error("invalid_host_lease");
+  return {...data};
+}
 export type HostWatch={
   signal:AbortSignal;
   ready?:(s:Ready)=>void;
   disconnected?:()=>void;
-  event:(e:HostNotification)=>Promise<void>;
+  lease?:HostWakeLease;
+  event:(e:HostNotification,live:AbortSignal)=>Promise<void>;
 };
 
 function permit(client:AimpBridgeClient,sender:string) {
@@ -78,13 +91,33 @@ export function hostEndpoint(opt:Pick<Options,"sender"|"recipient"|"relay">){
 // ACK, are deliberately absent. Reconnect the stream, never replay a side effect.
 export async function watchHostEvents(opt:Options,watch:HostWatch) {
   const url=hostEndpoint(opt);
+  if(watch.lease===undefined)return watchStream(url,opt,watch);
+  const lease=checkedWakeLease(watch.lease,opt);
+  const deadline=new AbortController();
+  const signal=AbortSignal.any([watch.signal,deadline.signal]);
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  // A 30-day lease exceeds the single-timer limit in Node. Also stop while
+  // disconnected, when no host.ready frame is available to check expiry.
+  function schedule(){
+    const left=lease.expires-Date.now();
+    if(left<=0){deadline.abort();return;}
+    timer=setTimeout(schedule,Math.min(left,86400000));
+  }
+  schedule();
+  try {await watchStream(url,opt,{...watch,signal,lease});}
+  finally {clearTimeout(timer);}
+}
+
+async function watchStream(url:string,opt:Options,watch:HostWatch){
   let pause=1000,work=Promise.resolve();
   const {signal}=watch;
   while(!signal.aborted){
     const stop=await new Promise<boolean>(resolve=>{
       const ws=new WebSocket(url,{handshakeTimeout:10000,followRedirects:false,maxPayload:2048,perMessageDeflate:false});
       let state:"init"|"signing"|"proved"|"ready"="init",last=Date.now(),fatal=false,expires=0;
-      const close=()=>ws.terminate();
+      const connection=new AbortController();
+      const live=AbortSignal.any([connection.signal,signal]);
+      const close=()=>{connection.abort();ws.terminate();};
       signal.addEventListener("abort",close,{once:true});
       const timer=setInterval(()=>{
         if (state==="ready" && Date.now()>=expires){fatal=true;return close();}
@@ -94,12 +127,12 @@ export async function watchHostEvents(opt:Options,watch:HostWatch) {
       ws.on("pong",()=>{if(state==="ready")last=Date.now();});
       ws.on("error",()=>{});
       ws.once("close",code=>{
-        clearInterval(timer);signal.removeEventListener("abort",close);
+        connection.abort();clearInterval(timer);signal.removeEventListener("abort",close);
         resolve(fatal||code===4003);
       });
       ws.on("message",async (data,binary)=>{
         try{
-          if(binary)throw Error();
+          if(binary || live.aborted || fatal)throw Error();
           const o=JSON.parse(data.toString());
           if(state==="init" && o.type==="host.challenge" && typeof o.challenge==="string"){
             state="signing";
@@ -110,12 +143,14 @@ export async function watchHostEvents(opt:Options,watch:HostWatch) {
           }
           if(state==="proved" && o.type==="host.ready" && typeof o.revision==="string" &&
              /^[a-f0-9]{32}$/.test(o.revision) && Number.isSafeInteger(o.expires) && o.expires>Date.now()){
+            if(watch.lease && (o.revision!==watch.lease.revision || o.expires!==watch.lease.expires))throw Error();
             expires=o.expires;state="ready";pause=1000;last=Date.now();
             watch.ready?.({revision:o.revision,expires});return;
           }
           if(state!=="ready" || !validHostEvent(o,opt.recipient,opt.sender) || o.expires>expires) throw Error();
+          if(watch.lease?.not_before!==undefined && o.queued<watch.lease.not_before)return;
           work=work.then(async()=>{
-            if (!signal.aborted && Date.now()<o.expires)await watch.event(o);
+            if (!live.aborted && Date.now()<o.expires)await watch.event(o,live);
           }).catch(()=>{fatal=true;close();});
         }catch{fatal=true;close();}
       });
