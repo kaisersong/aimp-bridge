@@ -141,6 +141,23 @@ default. Use `owner list` to see their exact addresses. To pair two of your
 own accounts, first verify both email addresses and confirm the friendship.
 Run each command with that account's enrolled Bridge data directory.
 
+If an enrolled device belongs to an older account whose original notification
+address is still unverified, check for `device_email_v1` first. Use the
+signed commands below from that device's existing profile. Only the mailbox
+holder can finish the verification. This does not create an owner session,
+change the mailbox, pair accounts or grant further permissions.
+
+```sh
+aimp-bridge device-email status --data-dir "$FIRST"
+aimp-bridge device-email request --data-dir "$FIRST"
+# Open the latest message on your own device, check the handle and confirm.
+aimp-bridge device-email status --data-dir "$FIRST"
+```
+
+已登记设备可以申请复验账号的原通知邮箱。请在十分钟内从原邮箱打开最新邮件，
+核对账号和设备后再确认。切勿把邮件、链接或验证码转给 Agent。
+更换地址仍需账号所有者登录。复验通过后再发起本人账号关联。
+
 ```sh
 # On the first account
 aimp-bridge owner request alice --data-dir "$FIRST"

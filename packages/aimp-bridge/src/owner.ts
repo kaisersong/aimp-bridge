@@ -50,7 +50,7 @@ export async function owner(client: AimpBridgeClient, args: string[], flags: Rec
   if (!res.ok) {
     const reason = typeof result?.error==="string" && /^[a-z_]{1,80}$/.test(result.error) ? result.error : "owner_link_failed";
     const hint = reason==="owner_link_unavailable"
-      ? "，请用 owner list 核对好友和待处理申请，并确认双方都已验证邮箱。"
+      ? "，请用 owner list 核对好友和待处理申请，并确认双方都已验证邮箱。可用 device-email status 查看本账号的状态。"
       : "";
     throw Error(reason+" HTTP "+res.status+hint);
   }

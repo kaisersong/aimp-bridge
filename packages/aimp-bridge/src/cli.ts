@@ -15,6 +15,7 @@ import { collab } from "./collab-policy.ts";
 import { textTurn } from "./text-turn.ts";
 import { promptEmailCode, verifyEmailCli } from "./verify-email.ts";
 import { owner } from "./owner.ts";
+import { deviceEmail } from "./device-email.ts";
 import { rules } from "./rules.ts";
 import { nativeHook } from "./native-hook.ts";
 import { service } from "./service.ts";
@@ -39,7 +40,7 @@ function parseArgs(argv: string[]): { cmd: string; flags: Record<string, string>
     const arg = argv[i]!;
     if (arg.startsWith("--")) {
       const key = arg.slice(2);
-      if (["collab","joint","mcp","attachments","send","wait","permissions","hook","rules","service"].includes(cmd) && (key in flags || !key)) throw Error("参数不可重复");
+      if (["collab","joint","mcp","attachments","send","wait","permissions","hook","rules","service","device-email"].includes(cmd) && (key in flags || !key)) throw Error("参数不可重复");
       const next = argv[i + 1];
       if (next && !next.startsWith("--")) {
         flags[key] = next;
@@ -75,13 +76,14 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd==="capabilities") {
-    console.log(JSON.stringify({reply_tracking_v1:trackingAvailable, signed_text_replies:true, bilateral_v1:true, proposal_return_preflight:true, native_hook_v1:trackingAvailable}));
+    console.log(JSON.stringify({reply_tracking_v1:trackingAvailable, signed_text_replies:true, bilateral_v1:true, proposal_return_preflight:true, native_hook_v1:trackingAvailable, device_email_v1:true}));
     return;
   }
   const store = new BridgeStore(flags["data-dir"]);
   const client = new AimpBridgeClient(store);
 
   if (cmd === "attachments") return attachmentCommand(client,positional,flags);
+  if (cmd === "device-email") return console.log(JSON.stringify(await deviceEmail(client,positional,flags)));
   if (cmd === "owner-verify-email") return verifyEmailCli(store.requireOwnerCredentials());
   if (cmd === "joint") return jointCli(client,positional,flags);
   if (cmd === "collab") return collab(client, positional, flags);
@@ -349,7 +351,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.log("Commands: init | login | owner-register | owner-verify-email | owner-approve | enroll | friend-invite | friend-accept | friend-confirm | permissions | preflight | files | attachments | owner | rules | hook | collab | joint | text-turn | service | auto-reply | --version | capabilities --json | send | wait | listen | draft-approval | approve | mcp");
+  console.log("Commands: init | login | owner-register | owner-verify-email | device-email | owner-approve | enroll | friend-invite | friend-accept | friend-confirm | permissions | preflight | files | attachments | owner | rules | hook | collab | joint | text-turn | service | auto-reply | --version | capabilities --json | send | wait | listen | draft-approval | approve | mcp");
 }
 
 main().catch((err) => {

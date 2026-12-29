@@ -13,6 +13,7 @@ import { AimpBridgeClient, type FriendDirectory } from "../src/client.ts";
 import { AutoReply } from "../src/auto-reply.ts";
 import { BridgeStore } from "../src/store.ts";
 import { owner } from "../src/owner.ts";
+import { deviceEmail } from "../src/device-email.ts";
 import { nativeHook } from "../src/native-hook.ts";
 import { service } from "../src/service.ts";
 import { authorization, RuleBook, rules } from "../src/rules.ts";
@@ -89,6 +90,34 @@ it("pairs through the signed CLI with explicit SSH input, without echoing codes 
   expect(accept.stderr+accept.stdout).not.toContain(pairCode);
   expect(changes).toEqual([{action:"request",peer:"alice"},{action:"accept",id:linkID,code:pairCode}]);
 },15000);
+
+it("binds mailbox requests to the enrolled device and never displays a proof or owner token",async({onTestFinished})=>{
+  const {client,cfg,store}=setup(onTestFinished);
+  await client.initKeyPair();
+  const calls:{method:string;data:string}[]=[];
+  const base=await loopback(onTestFinished,async(req,res)=>{
+    let data="";for await(const part of req)data+=part;
+    if(req.url!=="/aimp/v1/devices/existing-email"||req.headers["x-aimp-device-id"]!==cfg.deviceId ||
+       !req.headers["x-aimp-signature"]||req.headers.authorization)return res.writeHead(400).end();
+    calls.push({method:req.method!,data});
+    res.end(JSON.stringify({email_verified:false,sent:true,expires_in:600,proof:"never-return",email:"private@example.com"}));
+  });
+  store.saveConfig({...cfg,relayUrl:base});
+  const confirm=vi.fn(async()=>"");
+  expect(await deviceEmail(client,["status"],{},confirm)).toEqual({handle:"bob",address:self,email_verified:false});
+  expect(confirm).not.toHaveBeenCalled();
+  const forbidden:Record<string,string>[]=[{email:"other@example.com"},{relay:"https://different.example.org"},{handle:"alice"}];
+  for(const flags of forbidden) await expect(deviceEmail(client,["request"],flags,confirm)).rejects.toThrow();
+  const sent=await deviceEmail(client,["request"],{},confirm);
+  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(sent)).not.toMatch(/private|never-return/);
+  expect(sent).toMatchObject({sent:true,email_verified:false,expires_in:600});
+  await expect(deviceEmail(client,["request"],{},async()=>{
+    store.saveConfig({...cfg,deviceId:"another-device",relayUrl:base});
+    return "";
+  })).rejects.toThrow("enrollment_changed");
+  expect(calls).toEqual([{method:"GET",data:""},{method:"POST",data:"{}"}]);
+});
 
 it("explains pairing prerequisites without claiming which mailbox is unverified",async({onTestFinished})=>{
   const {client}=setup(onTestFinished);
