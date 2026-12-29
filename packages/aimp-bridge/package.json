@@ -23,6 +23,7 @@
   },
   "files": [
     "dist",
+    "host/systemd-receiver.mjs",
     "README.md",
     "THIRD_PARTY_NOTICES.txt"
   ],

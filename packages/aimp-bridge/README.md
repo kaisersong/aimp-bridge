@@ -604,6 +604,52 @@ Stop the external foreground process through its supervisor.
 签名和当前设备，处理完成后通过标准输入交回纯文本。Bridge 复核授权，
 按原线程和原提案回传。自动收件与本人关联需要分别确认。
 
+#### Restoring an external receiver on a rebuilt Linux guest
+
+If a host preserves its workspace and native detector but recreates the system
+partition at boot, the optional `host/systemd-receiver.mjs` adapter can restore
+a lost **runtime** registration. It runs only when the host calls it. Installing
+Bridge, accepting an owner link and invoking MCP never activate this adapter.
+
+Use a dedicated, private installation under the enrolled account. Retain the
+reviewed `aimp-native-inbox.service`, its `bridge-receive` launcher and
+`node_modules/aimp-bridge/dist/cli.js` in that directory. The service runs
+`aimp-bridge service run` on the same profile with `Restart=on-failure`.
+Prefer the user manager. A dedicated guest already running as root uses its
+own system manager. The adapter never requests elevation.
+
+After the owner has enabled a single hook rule, save the approved SHA-256
+digests of the three files and the service policy revision as lowercase hex
+in the local host configuration. Pin the revision string itself. Review and
+renew these values on upgrades. Keep them independent of message contents.
+A single serialized host detector can use the following sequence.
+
+```js
+// Read the approved paths, addresses and pins from private local configuration.
+// Call only after a successful local hook pending check for this exact sender.
+const state = recoverExternalReceiver({
+  directory, profile, from, receiver,
+  pins: { unit, launcher, cli, policy },
+  dryRun: false
+})
+if (state === "running") offerOnlyNewIds(ids)
+```
+
+Import `recoverExternalReceiver` from `host/systemd-receiver.mjs` in the
+installed package. Skip recovery during a detector preview. Record failures
+locally and keep the detector silent until `running`. An absent unit can be
+linked for the current boot and started once. The result `requested` means
+the supervisor accepted a start request. A later check must see the running
+process. A stopped, failed or conflicting service requires operator review.
+The guest must be online for the detector to run. The Relay can retain an
+unexpired task during downtime, but this integration cannot power on a guest.
+
+临时虚拟机重建后，原有宿主检测器可在设备在线时恢复当前启动周期的收件服务。
+仅适用于已确认的单一原生收件规则。适配器校验策略及安装文件，只恢复缺失的
+服务注册。已停用、失败或冲突的服务需由管理员检查。检测器试运行时跳过恢复，
+收到 `requested` 后需等后续检查确认 `running`。虚拟机离线时无法靠本地检测器
+开机，恢复在线后可补收 Relay 仍保留且未过期的任务。
+
 ### Route text proposals to local Agents or a webhook
 
 An existing service keeps its exact sender and xiaok behavior as the
