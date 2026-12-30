@@ -220,6 +220,12 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "send") {
+    if (flags["read-only"] !== undefined) {
+      // 0.7.0: CLI 发送同样受本地只读模式硬拦截，先于任何参数解析、签名与网络请求
+      console.error(JSON.stringify({ error: "read_only_mode", message: "bridge started with --read-only; send is disabled and no outbound request was made." }));
+      process.exitCode = 3;
+      return;
+    }
     const to = flags.to ?? positional[0];
     const body = flags.body ?? positional[flags.to===undefined?1:0];
     if (!to || !body) throw new Error("Usage: aimp-bridge send <address> --body <text> [--relay <url>]");
@@ -227,7 +233,7 @@ async function main(): Promise<void> {
     if (positional.length!==Number(flags.to===undefined)+Number(flags.body===undefined) ||
         (flags.timeout!==undefined && !/^[0-9]+$/.test(flags.timeout)) ||
         !["chat","inform","propose","deliver"].includes(act) || Object.keys(flags).some(k=>
-        !["to","body","act","thread","reply-to","track-reply","wait","timeout","relay","data-dir"].includes(k)) ||
+        !["to","body","act","thread","reply-to","track-reply","wait","timeout","relay","data-dir","read-only"].includes(k)) ||
         (flags.thread !== undefined && !safeId(flags.thread)) || !textThread(flags.thread??"default",body) ||
         (flags.wait!==undefined && flags.wait!=="true") ||
         (flags["track-reply"]!==undefined && flags["track-reply"]!=="true") ||
@@ -316,22 +322,25 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "mcp") {
+    if (Object.keys(flags).some(k => k.startsWith("read-only=")) || (flags["read-only"] !== undefined && flags["read-only"] !== "true"))
+      throw Error("--read-only 不接受取值");
+    const readOnly = flags["read-only"] === "true";
     if(flags.desktop!==undefined){
-      if(!isDesktopApp(flags.desktop) || positional.length || Object.keys(flags).some(k=>!["desktop","no-ws","data-dir"].includes(k)))
+      if(!isDesktopApp(flags.desktop) || positional.length || Object.keys(flags).some(k=>!["desktop","no-ws","data-dir","read-only"].includes(k)))
         throw Error("mcp --desktop workbuddy|grokbot|lingeebuild [--data-dir DIR] requires local stdio");
-      startMcpStdioServer(store,{desktop:flags.desktop,enableWs:false});
+      startMcpStdioServer(store,{desktop:flags.desktop,enableWs:false,readOnly});
       return;
     }
     if (Object.keys(flags).some(k => k.startsWith("file"))) {
-      if (flags.files !== "true" || positional.length || Object.keys(flags).some(k => !["files","data-dir","no-ws"].includes(k)))
+      if (flags.files !== "true" || positional.length || Object.keys(flags).some(k => !["files","data-dir","no-ws","read-only"].includes(k)))
         throw Error("mcp --files [--data-dir DIR] requires local stdio and the enrolled Relay");
-      startMcpStdioServer(store, {files:true, enableWs:false});
+      startMcpStdioServer(store, {files:true, enableWs:false, readOnly});
       return;
     }
     if (flags.joint!==undefined) {
-      if (positional.length || Object.keys(flags).some(k=>!["joint","data-dir","no-ws"].includes(k)))
+      if (positional.length || Object.keys(flags).some(k=>!["joint","data-dir","no-ws","read-only"].includes(k)))
         throw Error("mcp --joint ID [--data-dir DIR] requires local stdio and the enrolled Relay");
-      startMcpStdioServer(store,{enableWs:false,joint:new JointSession(client,flags.joint)});
+      startMcpStdioServer(store,{enableWs:false,joint:new JointSession(client,flags.joint),readOnly});
       return;
     }
     if (Object.keys(flags).some(k=>k.startsWith("joint"))) throw Error("Use --joint ID");
@@ -343,7 +352,7 @@ async function main(): Promise<void> {
     if (flags.transport === "http") {
       const port = Number(flags.port ?? "18421");
       const explicitToken = flags.token || process.env.AIMP_MCP_AUTH_TOKEN || undefined;
-      const handle = await startMcpHttpServer(store, { port, host: "127.0.0.1", enableWs, relayUrlOverride: relayOverride, authToken: explicitToken });
+      const handle = await startMcpHttpServer(store, { port, host: "127.0.0.1", enableWs, relayUrlOverride: relayOverride, authToken: explicitToken, readOnly });
       const tokenFile = flags["token-file"] || (!explicitToken ? join(store.dataDir, "mcp-http.token") : undefined);
       if (tokenFile) {
         mkdirSync(dirname(tokenFile), { recursive: true });
@@ -358,7 +367,7 @@ async function main(): Promise<void> {
       }
       return;
     }
-    startMcpStdioServer(store, { enableWs, relayUrlOverride: relayOverride });
+    startMcpStdioServer(store, { enableWs, relayUrlOverride: relayOverride, readOnly });
     return;
   }
 

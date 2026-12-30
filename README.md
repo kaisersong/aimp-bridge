@@ -9,6 +9,10 @@ Bridge 配置。双方为本人账号且双向 L3 时，可以为指定发起端
 收到编号通知后，客户端通过 MCP 领取任务，交付答案时带上相同的
 `task_id`。安装或升级不会自动授权。桌面需解锁，已绑定会话中需能核实原有记录。
 
+仅核对状态时可使用 `aimp-bridge mcp --read-only`，禁用消息和文件发送工具。
+桌面自动回复需要发送权限。事件流报告 `resync_required` 时，先核对本地收件箱和
+原任务状态，再继续订阅。保存内联附件时使用 `safe_name` 并检查文件冲突，保留原始签名内容。
+
 The optional macOS desktop connector checks the paired conversation before
 posting a single notification without the proposal body. Call
 `aimp_inbox` with the local `task_id`. Copy `reply_with.arguments` and add
@@ -22,6 +26,12 @@ A signed failure can end the wait even when delivery succeeded. Use the
 original `wait_id` for status queries. Do not resubmit an uncertain request.
 
 For the separately authorized external listener and its limits, see the [host wake guide](packages/aimp-bridge/README.md#external-host-wake--虚拟机外部事件唤醒).
+
+For inspection, `aimp-bridge mcp --read-only` disables the message and file
+send tools. Automatic replies require a send-capable connector. When a stream
+reports `resync_required`, reconcile the inbox and the original task before
+resuming. Use `safe_name` for inline attachments and check for name collisions.
+Keep the signed envelope intact.
 
 ## Bridge 0.6.0 / 协作权限与原生收件
 

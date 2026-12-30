@@ -206,31 +206,85 @@ export interface JsonRpcNotification {
 
 export { formatInboxEntry, type AimpMcpEventPayload } from "./inbox-format.ts";
 
-export type AimpEventSubscriber = (notification: JsonRpcNotification, eventId: string) => void;
+export type AimpEventSubscriber = (notification: JsonRpcNotification, eventId: string) => void | boolean;
+
+export type AimpEventLog = (entry: Record<string, unknown>) => void;
+
+export type AimpResyncReason =
+  | "subscriber_error"
+  | "slow_consumer"
+  | "subscriber_disconnected"
+  | "cursor_expired"
+  | "transport_disconnected";
+
+export interface AimpResyncSignal {
+  resync_required: true;
+  reason: AimpResyncReason;
+  /** 客户端最后成功收到的事件游标；null 表示没有可用游标 */
+  resume_from: string | null;
+  /** 重连提示：以 Last-Event-ID / last_event_id = resume_from 续传，或先用 aimp_inbox 全量同步 */
+  resume_hint: string;
+  missed_event_id?: string;
+  latest_event_id?: string | null;
+}
+
+interface SubscriberState {
+  fn: AimpEventSubscriber;
+  lastDelivered: string | null;
+  resync: AimpResyncSignal | null;
+}
+
+const defaultEventLog: AimpEventLog = (entry) => {
+  process.stderr.write(JSON.stringify({ ts: new Date().toISOString(), component: "AimpEventBus", ...entry }) + "\n");
+};
+
+function resumeHint(resumeFrom: string | null): string {
+  return resumeFrom
+    ? "resync_required: reconnect with Last-Event-ID=" + resumeFrom + " (or ?last_event_id=" + resumeFrom + "), or call aimp_inbox to reload."
+    : "resync_required: no delivered cursor; call aimp_inbox {sync:true} to reload, then resume from the latest event_id.";
+}
 
 /**
  * Monotonic event bus with persisted cursor (M3), bounded deduplication set (M4),
  * and Last-Event-ID reconnect catch-up (RL-15).
+ *
+ * 0.7.0: 订阅者回调抛错、慢消费（回调返回 false 表示传输缓冲区已满）或断流时，
+ * 输出结构化错误日志，并向该订阅者显式投递 notifications/aimp/resync_required
+ * （含 resume_from 游标续传提示）；在客户端确认续传前暂停向其推送后续事件，杜绝静默漏收。
  */
 export class AimpEventBus {
   private seq: number;
   private readonly history: AimpMcpEventPayload[] = [];
   private readonly seenEnvelopeIds = new Set<string>();
-  private readonly subscribers = new Set<AimpEventSubscriber>();
+  private readonly subscribers = new Map<AimpEventSubscriber, SubscriberState>();
   private readonly maxHistory: number;
   private readonly maxSeen: number;
   private readonly store?: BridgeStore;
+  private readonly log: AimpEventLog;
+  private trimmed = false;
+  private latestEventId: string | null = null;
 
-  constructor(maxHistory = 500, store?: BridgeStore) {
+  constructor(maxHistory = 500, store?: BridgeStore, opts?: { log?: AimpEventLog }) {
     this.maxHistory = maxHistory;
     this.maxSeen = Math.max(maxHistory * 4, 1000);
     this.store = store;
     this.seq = store ? store.loadEventSeq() : 0;
+    this.log = opts?.log ?? defaultEventLog;
+  }
+
+  private emitLog(entry: Record<string, unknown>): void {
+    try {
+      this.log(entry);
+    } catch (error) {
+      // 日志接收器自身失败也必须可见，不能静默吞掉
+      process.stderr.write(JSON.stringify({ component: "AimpEventBus", event: "log_sink_failed",
+        error: error instanceof Error ? error.message : String(error) }) + "\n");
+    }
   }
 
   private nextEventId(msg: DowngradedInboundMessage): string {
     this.seq = this.store ? this.store.eventSequence(msg) : this.seq + 1;
-    return `ev_${this.seq}`;
+    return "ev_" + this.seq;
   }
 
   private recordSeen(envelopeId: string): void {
@@ -242,15 +296,89 @@ export class AimpEventBus {
     }
   }
 
+  private pushHistory(payload: AimpMcpEventPayload): void {
+    this.history.push(payload);
+    if (!this.latestEventId || Number(payload.event_id.slice(3)) >= Number(this.latestEventId.slice(3))) {
+      this.latestEventId = payload.event_id;
+    }
+    if (this.history.length > this.maxHistory) {
+      this.history.shift();
+      this.trimmed = true;
+    }
+  }
+
   subscriberCount(): number {
     return this.subscribers.size;
   }
 
+  /** 当前处于待重同步状态的订阅者数量（供 aimp_status 观测） */
+  resyncPendingCount(): number {
+    let n = 0;
+    for (const state of this.subscribers.values()) if (state.resync) n++;
+    return n;
+  }
+
   subscribe(fn: AimpEventSubscriber): () => void {
-    this.subscribers.add(fn);
+    this.subscribers.set(fn, { fn, lastDelivered: this.latestEventId, resync: null });
     return () => {
       this.subscribers.delete(fn);
     };
+  }
+
+  private buildResync(reason: AimpResyncReason, resumeFrom: string | null, missed?: string): AimpResyncSignal {
+    return {
+      resync_required: true,
+      reason,
+      resume_from: resumeFrom,
+      resume_hint: resumeHint(resumeFrom),
+      ...(missed ? { missed_event_id: missed } : {}),
+      latest_event_id: this.latestEventId,
+    };
+  }
+
+  private deliverResync(state: SubscriberState): void {
+    if (!state.resync) return;
+    const notification: JsonRpcNotification = {
+      jsonrpc: "2.0",
+      method: "notifications/aimp/resync_required",
+      params: { ...state.resync },
+    };
+    try {
+      const accepted = state.fn(notification, state.resync.resume_from ?? "");
+      if (accepted === false) {
+        this.emitLog({ level: "warn", event: "resync_notice_backpressured", reason: state.resync.reason,
+          resume_from: state.resync.resume_from, resync_required: true });
+      }
+    } catch (error) {
+      this.emitLog({ level: "error", event: "resync_notice_failed", reason: state.resync.reason,
+        resume_from: state.resync.resume_from, resync_required: true,
+        error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  private markResync(state: SubscriberState, reason: AimpResyncReason, missed: string, error?: unknown): void {
+    const first = state.resync === null;
+    if (first) state.resync = this.buildResync(reason, state.lastDelivered, missed);
+    this.emitLog({ level: "error", event: "subscriber_delivery_failed", reason,
+      event_id: missed, resume_from: state.resync!.resume_from, resync_required: true,
+      ...(error !== undefined ? { error: error instanceof Error ? error.message : String(error) } : {}) });
+    if (first) this.deliverResync(state);
+  }
+
+  /** 客户端已按游标续传（例如带 Last-Event-ID 重连）后调用，恢复向该订阅者推送。 */
+  acknowledgeResync(fn: AimpEventSubscriber, resumedFrom: string | null): void {
+    const state = this.subscribers.get(fn);
+    if (!state) return;
+    state.resync = null;
+    state.lastDelivered = resumedFrom ?? state.lastDelivered;
+  }
+
+  /** 传输层断开时记录结构化日志；若该订阅者仍有未确认缺口则一并标出。 */
+  noteDisconnect(fn: AimpEventSubscriber, transport: "stdio" | "sse"): void {
+    const state = this.subscribers.get(fn);
+    this.emitLog({ level: state?.resync ? "warn" : "info", event: "subscriber_disconnected", transport,
+      resume_from: state?.lastDelivered ?? null, resync_required: Boolean(state?.resync),
+      resume_hint: resumeHint(state?.lastDelivered ?? null) });
   }
 
   publishInbound(msg: DowngradedInboundMessage, replay = false): AimpMcpEventPayload | null {
@@ -264,21 +392,29 @@ export class AimpEventBus {
       ...formatInboxEntry(msg),
       replay,
     };
-    this.history.push(payload);
-    if (this.history.length > this.maxHistory) {
-      this.history.shift();
-    }
+    this.pushHistory(payload);
 
     const notification: JsonRpcNotification = {
       jsonrpc: "2.0",
       method: "notifications/aimp/message",
       params: payload as unknown as Record<string, unknown>,
     };
-    for (const sub of this.subscribers) {
+    for (const state of this.subscribers.values()) {
+      if (state.resync) {
+        // 缺口未修复前不继续推送，避免客户端误以为事件连续
+        this.emitLog({ level: "warn", event: "event_withheld_pending_resync", event_id: eventId,
+          resume_from: state.resync.resume_from, resync_required: true });
+        continue;
+      }
       try {
-        sub(notification, eventId);
-      } catch {
-        // Isolate subscriber errors so one broken stream never breaks others
+        const accepted = state.fn(notification, eventId);
+        if (accepted === false) {
+          this.markResync(state, "slow_consumer", eventId);
+        } else {
+          state.lastDelivered = eventId;
+        }
+      } catch (error) {
+        this.markResync(state, "subscriber_error", eventId, error);
       }
     }
     return payload;
@@ -289,31 +425,43 @@ export class AimpEventBus {
    * and seeds from persisted inbox for any envelopes not yet in memory.
    */
   getEventsAfter(lastEventId: string | null | undefined, store?: BridgeStore): AimpMcpEventPayload[] {
+    return this.catchUp(lastEventId, store).events;
+  }
+
+  /**
+   * 带显式缺口判定的续传：当 lastEventId 不在保留窗口内（已被裁剪或未知）时，
+   * 返回 resync_required 信号与 resume_from 提示，调用方必须先告知客户端。
+   */
+  catchUp(lastEventId: string | null | undefined, store?: BridgeStore): {
+    events: AimpMcpEventPayload[];
+    resync: AimpResyncSignal | null;
+  } {
     const activeStore = store ?? this.store;
     if (activeStore) {
       for (const msg of activeStore.loadInbox()) {
         if (!this.seenEnvelopeIds.has(msg.envelopeId)) {
           const event_id=this.nextEventId(msg);
           this.recordSeen(msg.envelopeId);
-          this.history.push({
+          this.pushHistory({
             event_id,
             ...formatInboxEntry(msg),
             replay: true,
           });
-          if (this.history.length > this.maxHistory) {
-            this.history.shift();
-          }
         }
       }
     }
-    if (!lastEventId) return [];
+    if (!lastEventId) return { events: [], resync: null };
     // Live events may have arrived before an older disk entry was loaded.
     this.history.sort((a,b)=>Number(a.event_id.slice(3))-Number(b.event_id.slice(3)));
     const idx = this.history.findIndex((e) => e.event_id === lastEventId);
     if (idx >= 0) {
-      return this.history.slice(idx + 1);
+      return { events: this.history.slice(idx + 1), resync: null };
     }
-    return [...this.history];
+    const oldest = this.history[0]?.event_id ?? null;
+    const resync = this.buildResync("cursor_expired", oldest);
+    this.emitLog({ level: "warn", event: "cursor_not_retained", last_event_id: lastEventId,
+      resume_from: oldest, resync_required: true, trimmed: this.trimmed });
+    return { events: [...this.history], resync };
   }
 }
 
@@ -327,6 +475,18 @@ export interface McpRuntimeState {
   eventBus: AimpEventBus;
   subscribedResources: Set<string>;
   relayUrlOverride?: string;
+  /** 0.7.0 本地只读模式：隐藏并硬拦截一切发送工具 */
+  readOnly?: boolean;
+}
+
+export const READ_ONLY_ERROR = "read_only_mode";
+const SEND_TOOLS = new Set(["aimp_send", "aimp_file_send"]);
+
+type FileTool = (typeof fileTools)[number];
+type JointTool = (typeof jointTools)[number];
+type McpTool = (typeof MCP_TOOLS)[number];
+function visibleTools<T extends { readonly name: string }>(tools: readonly T[], readOnly: boolean | undefined): T[] {
+  return readOnly ? tools.filter((t) => !SEND_TOOLS.has(t.name)) : [...tools];
 }
 
 export async function handleMcpRequest(
@@ -401,7 +561,7 @@ export async function handleMcpRequest(
     return {
       jsonrpc: "2.0",
       id,
-      result: { tools: files ? fileTools : joint ? jointTools : desktop ? desktopTools : MCP_TOOLS },
+      result: { tools: visibleTools<FileTool | JointTool | McpTool | (typeof desktopTools)[number]>(files ? fileTools : joint ? jointTools : desktop ? desktopTools : MCP_TOOLS, runtimeState?.readOnly) },
     };
   }
 
@@ -490,6 +650,18 @@ export async function handleMcpRequest(
     }
 
     const trustedRelayUrl = runtimeState?.relayUrlOverride;
+
+    // 0.7.0: 只读模式在执行层硬拦截发送，防止客户端绕过 tools/list 直接调用；此处不触碰私钥、不产生任何出站请求
+    if (runtimeState?.readOnly && SEND_TOOLS.has(toolName)) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: -32001,
+          message: READ_ONLY_ERROR + ": bridge started with --read-only; '" + toolName + "' is disabled and no outbound request was made.",
+        },
+      };
+    }
 
     if (args && typeof args==="object" && "task_id" in args) {
       if(!desktop || !isDesktopApp(desktop) || files || joint || trustedRelayUrl || req.jsonrpc!=="2.0" ||
@@ -801,6 +973,8 @@ export async function handleMcpRequest(
           ws_connected: runtimeState?.wsConnected ?? false,
           ws_last_error: runtimeState?.lastWsError ?? null,
           event_subscribers: runtimeState?.eventBus.subscriberCount() ?? 0,
+          event_resync_pending: runtimeState?.eventBus.resyncPendingCount() ?? 0,
+          read_only: runtimeState?.readOnly === true,
           inbox_count: store.loadInbox().length,
           ...(messageStatus ? { message_status: messageStatus } : {}),
         };
@@ -867,10 +1041,11 @@ export class AimpMcpRuntime {
   private stopped = false;
   private backoffMs = 1000;
 
-  constructor(store: BridgeStore, opts?: { relayUrlOverride?: string }) {
+  constructor(store: BridgeStore, opts?: { relayUrlOverride?: string; readOnly?: boolean }) {
     this.store = store;
     this.relayUrlOverride = opts?.relayUrlOverride;
     this.state = {
+      readOnly: opts?.readOnly === true,
       observers:new Map(),
       wsConnected: false,
       eventBus: new AimpEventBus(500, store),
@@ -926,8 +1101,9 @@ export class AimpMcpRuntime {
     if (this.activeWs) {
       try {
         this.activeWs.close();
-      } catch {
-        // ignore close errors
+      } catch (error) {
+        process.stderr.write(JSON.stringify({ component: "AimpMcpRuntime", event: "ws_close_failed", level: "warn",
+          error: error instanceof Error ? error.message : String(error) }) + "\n");
       }
       this.activeWs = null;
     }
@@ -937,26 +1113,32 @@ export class AimpMcpRuntime {
 
 export function startMcpStdioServer(
   store: BridgeStore,
-  opts?: { enableWs?: boolean; relayUrlOverride?: string; joint?: JointSession; files?: boolean; desktop?:DesktopApp },
+  opts?: { enableWs?: boolean; relayUrlOverride?: string; joint?: JointSession; files?: boolean; desktop?: DesktopApp; readOnly?: boolean },
 ): AimpMcpRuntime {
-  const runtime = new AimpMcpRuntime(store, { relayUrlOverride: opts?.relayUrlOverride });
+  const runtime = new AimpMcpRuntime(store, { relayUrlOverride: opts?.relayUrlOverride, readOnly: opts?.readOnly });
   if (opts?.files && (opts.joint || opts.relayUrlOverride)) throw Error("invalid_file_session");
   runtime.state.files = opts?.files;
   if(opts?.desktop!==undefined && (!isDesktopApp(opts.desktop)||!trackingAvailable||opts.files||opts.joint||
      opts.relayUrlOverride||opts.enableWs!==false))throw Error("invalid_desktop_session");
   runtime.state.desktop=opts?.desktop;
   runtime.state.joint=opts?.joint;
-  const unsub = runtime.state.eventBus.subscribe((notification) => {
-    process.stdout.write(JSON.stringify(notification) + "\n");
-    if (runtime.state.subscribedResources.has("aimp://inbox")) {
+  const stdioSubscriber: AimpEventSubscriber = (notification) => {
+    if (process.stdout.destroyed || process.stdout.writableEnded) {
+      throw new Error("stdio_stream_closed");
+    }
+    // write() 返回 false 表示内核/管道缓冲区已满（慢消费者）
+    let accepted = process.stdout.write(JSON.stringify(notification) + "\n");
+    if (runtime.state.subscribedResources.has("aimp://inbox") && notification.method === "notifications/aimp/message") {
       const resNotif: JsonRpcNotification = {
         jsonrpc: "2.0",
         method: "notifications/resources/updated",
         params: { uri: "aimp://inbox" },
       };
-      process.stdout.write(JSON.stringify(resNotif) + "\n");
+      accepted = process.stdout.write(JSON.stringify(resNotif) + "\n") && accepted;
     }
-  });
+    return accepted;
+  };
+  const unsub = runtime.state.eventBus.subscribe(stdioSubscriber);
 
   if (!opts?.files && !opts?.joint && opts?.enableWs !== false) {
     runtime.startWs();
@@ -984,6 +1166,7 @@ export function startMcpStdioServer(
     }
   });
   rl.on("close", () => {
+    runtime.state.eventBus.noteDisconnect(stdioSubscriber, "stdio");
     unsub();
     runtime.stop();
   });
@@ -1038,7 +1221,7 @@ function constantTimeTokenMatch(provided: string, expected: string): boolean {
  */
 export async function startMcpHttpServer(
   store: BridgeStore,
-  opts?: { port?: number; host?: string; enableWs?: boolean; relayUrlOverride?: string; authToken?: string },
+  opts?: { port?: number; host?: string; enableWs?: boolean; relayUrlOverride?: string; authToken?: string; readOnly?: boolean },
 ): Promise<McpHttpServerHandle> {
   const host = opts?.host ?? "127.0.0.1";
   if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
@@ -1046,7 +1229,7 @@ export async function startMcpHttpServer(
   }
   const requestedPort = opts?.port ?? 18421;
   const authToken = opts?.authToken ?? randomBytes(32).toString("hex");
-  const runtime = new AimpMcpRuntime(store, { relayUrlOverride: opts?.relayUrlOverride });
+  const runtime = new AimpMcpRuntime(store, { relayUrlOverride: opts?.relayUrlOverride, readOnly: opts?.readOnly });
   const activeSseResponses = new Set<ServerResponse>();
 
   if (opts?.enableWs !== false) {
@@ -1130,7 +1313,16 @@ export async function startMcpHttpServer(
         (typeof req.headers["last-event-id"] === "string" ? req.headers["last-event-id"] : null) ??
         reqUrl.searchParams.get("last_event_id");
       if (lastEventId) {
-        const missed = runtime.state.eventBus.getEventsAfter(lastEventId, store);
+        const caught = runtime.state.eventBus.catchUp(lastEventId, store);
+        if (caught.resync) {
+          const resyncNotif: JsonRpcNotification = {
+            jsonrpc: "2.0",
+            method: "notifications/aimp/resync_required",
+            params: { ...caught.resync },
+          };
+          res.write("event: resync_required\ndata: " + JSON.stringify(resyncNotif) + "\n\n");
+        }
+        const missed = caught.events;
         for (const ev of missed) {
           const notif: JsonRpcNotification = {
             jsonrpc: "2.0",
@@ -1141,9 +1333,18 @@ export async function startMcpHttpServer(
         }
       }
 
-      const unsub = runtime.state.eventBus.subscribe((notification, eventId) => {
-        res.write(`id: ${eventId}\nevent: message\ndata: ${JSON.stringify(notification)}\n\n`);
-      });
+      const sseSubscriber: AimpEventSubscriber = (notification, eventId) => {
+        if (res.destroyed || res.writableEnded) {
+          throw new Error("sse_stream_closed");
+        }
+        if (notification.method === "notifications/aimp/resync_required") {
+          return res.write("event: resync_required\ndata: " + JSON.stringify(notification) + "\n\n");
+        }
+        return res.write(`id: ${eventId}\nevent: message\ndata: ${JSON.stringify(notification)}\n\n`);
+      };
+      const unsub = runtime.state.eventBus.subscribe(sseSubscriber);
+      // 客户端带游标重连即视为已完成续传
+      if (lastEventId) runtime.state.eventBus.acknowledgeResync(sseSubscriber, lastEventId);
 
       const keepalive = setInterval(() => {
         res.write(": keepalive\n\n");
@@ -1151,6 +1352,7 @@ export async function startMcpHttpServer(
 
       req.on("close", () => {
         clearInterval(keepalive);
+        runtime.state.eventBus.noteDisconnect(sseSubscriber, "sse");
         unsub();
         activeSseResponses.delete(res);
       });
@@ -1235,8 +1437,9 @@ export async function startMcpHttpServer(
       for (const sseRes of activeSseResponses) {
         try {
           sseRes.end();
-        } catch {
-          // ignore
+        } catch (error) {
+          process.stderr.write(JSON.stringify({ component: "AimpMcpHttp", event: "sse_close_failed", level: "warn",
+            error: error instanceof Error ? error.message : String(error) }) + "\n");
         }
       }
       activeSseResponses.clear();
