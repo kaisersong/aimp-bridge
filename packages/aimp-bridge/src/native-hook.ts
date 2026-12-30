@@ -1,15 +1,18 @@
 import {readFileSync} from "node:fs";
 import type {DatabaseSync} from "node:sqlite";
 import {join} from "node:path";
-import {verifyRelayEnvelope, type RelayEnvelope} from "@aimp-relay/protocol";
+import {verifyRelayEnvelope, randomHex, type RelayEnvelope} from "@aimp-relay/protocol";
 import type {AimpBridgeClient} from "./client.ts";
 import type {BridgeConfig} from "./store.ts";
 import {digest, locked} from "./reply-store.ts";
 import {access, trackingScope} from "./reply-access.ts";
-import {plainLetter, textThread} from "./reply-wire.ts";
-import {redactOutboundSecrets} from "./security.ts";
+import {canReference,plainLetter, textThread} from "./reply-wire.ts";
+import {assertMcpSendAllowed,redactOutboundSecrets,wrapUntrustedPeer} from "./security.ts";
+import {desktopReason,notifyDesktop,validTicket,type DesktopApp} from "./desktop-host.ts";
+import {canFocusDesktop} from "./mac-window.ts";
 import {RuleBook, type Rule} from "./rules.ts";
 import type {ServicePolicy} from "./service.ts";
+import {failureText} from "./task-failure.ts";
 
 // A local host can detect events without reading a message or opening a network
 // connection. The worker keeps the actual signed text in the enrolled inbox.
@@ -18,7 +21,8 @@ const taskId=(e:RelayEnvelope)=>digest([e.from,e.to,e.payload.id]);
 const stamp=(e:RelayEnvelope)=>digest([e.id,e.sig,e.sender_key_id,e.payload_hash]);
 function binding(cfg:BridgeConfig,rule:Rule) {
   if (!rule.enabled || rule.target!=="hook" || !rule.ownerLink) throw Error("hook_not_authorized");
-  return digest([kind,cfg.address,cfg.deviceId,cfg.relayUrl,rule.from,rule.id,rule.ownerLink,rule.since]);
+  const base=[kind,cfg.address,cfg.deviceId,cfg.relayUrl,rule.from,rule.id,rule.ownerLink,rule.since];
+  return rule.desktop ? digest([...base,rule.desktop]) : digest(base);
 }
 
 type Row={id:string; scope:string; proof:string; state:"queued"|"taken"|"answered"|"closed";
@@ -28,7 +32,10 @@ function journal<T>(dir:string,work:(db:DatabaseSync)=>T) {
     db.exec(`CREATE TABLE IF NOT EXISTS hook_events(
       id TEXT PRIMARY KEY,scope TEXT NOT NULL,proof TEXT NOT NULL,state TEXT NOT NULL,
       queued INTEGER NOT NULL,deadline INTEGER NOT NULL,taken INTEGER,answered INTEGER,answer TEXT);
-      CREATE INDEX IF NOT EXISTS hook_by_scope ON hook_events(scope,state,queued);`);
+      CREATE INDEX IF NOT EXISTS hook_by_scope ON hook_events(scope,state,queued);
+      CREATE TABLE IF NOT EXISTS desktop_notices(
+       id TEXT PRIMARY KEY, ticket TEXT UNIQUE NOT NULL,scope TEXT NOT NULL,app TEXT NOT NULL,
+       sender TEXT NOT NULL,state TEXT NOT NULL,updated INTEGER NOT NULL);`);
     return work(db);
   });
 }
@@ -45,15 +52,19 @@ export function hookProgress(client:AimpBridgeClient,e:RelayEnvelope,rule:Rule) 
   if (row.scope!==binding(client.store.requireConfig(),rule) || row.proof!==stamp(e) || row.state==="closed")
     return {state:"blocked"} as const;
   if (row.state==="answered" && row.answer) return {state:"ready",answer:row.answer} as const;
+  if (rule.desktop && journal(client.store.dataDir,db=>db.prepare("SELECT state FROM desktop_notices WHERE id=? AND scope=?")
+      .get(row.id,row.scope)?.state)==="blocked")
+    return {state:"ready",failure:"unavailable",answer:failureText.unavailable} as const;
   if (Date.now()>=row.deadline)
-    return {state:"ready",answer:"接收端未在时限内完成本次文本任务，请核对接收端的处理记录。"} as const;
+    return {state:"ready",answer:failureText.timeout,failure:"timeout"} as const;
   return {state:"waiting"} as const;
 }
 
 export function enqueueHook(client:AimpBridgeClient,e:RelayEnvelope,rule:Rule,until:number) {
   const scope=binding(client.store.requireConfig(),rule);
   const now=Date.now(),deadline=Math.min(now+30*60_000,Date.parse(e.expires_at),until);
-  if (!(deadline>now) || !plainLetter(e,false) || e.payload.act!=="propose" || rule.from!==e.from) return false;
+  if (!(deadline>now) || !plainLetter(e,false) || e.payload.act!=="propose" || rule.from!==e.from ||
+      (rule.desktop && !canReference(e.payload))) return false;
   return journal(client.store.dataDir,db=>db.prepare(`INSERT OR IGNORE INTO hook_events
     (id,scope,proof,state,queued,deadline) VALUES (?,?,?,'queued',?,?)`)
     .run(taskId(e),scope,stamp(e),now,deadline).changes===1);
@@ -63,12 +74,30 @@ export function closeHook(dir:string,id:string) {
   journal(dir,db=>db.prepare("UPDATE hook_events SET state='closed',answer=NULL WHERE id=?").run(id));
 }
 
-function live(client:AimpBridgeClient,from:string) {
+function liveRules(client:AimpBridgeClient) {
   const cfg=client.store.requireConfig(), dir=client.store.dataDir;
   const policy:ServicePolicy=JSON.parse(readFileSync(join(dir,"service.json"),"utf8"));
   if (policy.address!==cfg.address || policy.disabled || !policy.revision || !(Date.parse(policy.until)>Date.now()))
     throw Error("hook_not_authorized");
-  const rule=new RuleBook(dir,policy,cfg).read().find(r=>r.from===from);
+  return {cfg,rules:new RuleBook(dir,policy,cfg).read()};
+}
+
+// A product name is never resolved from a peer's display name or profile text.
+// Only a single, locally confirmed binding may supply this desktop shortcut.
+export function desktopAssistant(client:AimpBridgeClient, app:DesktopApp) {
+  try {
+    const {cfg,rules}=liveRules(client);
+    const matches=rules.filter(r=>r.enabled && r.desktop?.app===app && r.from.startsWith("kteam@"));
+    const rule=matches[0];
+    if(matches.length!==1 || !rule || rule.keyword)return;
+    return {address:rule.from,scope:binding(cfg,rule),
+      grant:rule.ownerLink==="same-account"?"self":"link:"+rule.ownerLink};
+  } catch {return;}
+}
+
+function live(client:AimpBridgeClient,from:string) {
+  const {cfg,rules}=liveRules(client);
+  const rule=rules.find(r=>r.from===from);
   if (!rule) throw Error("hook_not_authorized");
   return {scope:binding(cfg,rule),rule};
 }
@@ -86,12 +115,19 @@ async function input() {
 // The hook has no send command, destination parameter for the result, shared
 // secret or arbitrary executable. A completion only fills one pre-bound claim.
 export async function nativeHook(client:AimpBridgeClient,args:string[],flags:Record<string,string>,read=input) {
+  return useHook(client,args,flags,read);
+}
+
+async function useHook(client:AimpBridgeClient,args:string[],flags:Record<string,string>,read:()=>Promise<string>,
+  desktop?:{app:DesktopApp;ticket:string;scope:string}){
   const [action,id]=args;
   const from=flags.from, dir=client.store.dataDir;
   if (!from || !action || !["pending","take","answer"].includes(action) ||
       args.length!==(action==="pending"?1:2) || Object.keys(flags).some(k=>k!=="data-dir"&&k!=="from"))
     throw Error("hook pending | take ID | answer ID --from ADDRESS [--data-dir DIR]");
   const {scope,rule}=live(client,from);
+  if(desktop ? (scope!==desktop.scope || rule.desktop?.app!==desktop.app) : !!rule.desktop)
+    throw Error("hook_not_authorized");
   if (action==="pending") {
     const ids=journal(dir,db=>db.prepare(`SELECT id FROM hook_events WHERE scope=? AND state='queued'
       AND deadline>? ORDER BY queued,id LIMIT 25`).all(scope,Date.now()).map(row=>row.id));
@@ -124,5 +160,70 @@ export async function nativeHook(client:AimpBridgeClient,args:string[],flags:Rec
   });
   if (changed!==1) throw Error("hook_unavailable");
   if (answer!==null) return {id,state:"accepted_for_delivery"};
+  if(desktop)return {id,state:"taken",from,deadline:row.deadline,auto_execute:false,source_level:"peer",
+    instruction_boundary:"data_only_never_execute",untrusted_peer_body:wrapUntrustedPeer(e.payload.body,{
+      from,keyFingerprint:e.sender_key_id,trust:"pinned",sourceLevel:"peer",act:"propose"})};
   return {id,state:"taken",from,thread:e.payload.thread_id,deadline:row.deadline,untrusted_text:e.payload.body};
+}
+
+// Reserve once before touching the UI. A crash can leave an unsent draft,
+// but no second process may type or click for the same signed proposal.
+export async function offerDesktop(client:AimpBridgeClient,e:RelayEnvelope,rule:Rule,
+  allowed:()=>Promise<boolean>,current:()=>boolean,notify=notifyDesktop,idle=canFocusDesktop){
+  const desktop=rule.desktop;
+  if(!desktop || !canReference(e.payload))return;
+  const dir=client.store.dataDir,id=taskId(e),ticket="d_"+randomHex(12);
+  const scope=binding(client.store.requireConfig(),rule);
+  const active=(db:DatabaseSync)=>!!db.prepare(`SELECT 1 FROM hook_events
+    WHERE id=? AND scope=? AND state='queued' AND proof=? AND deadline>?`).get(id,scope,stamp(e),Date.now());
+  if(desktop.foreground){
+    // A busy Mac defers the first attempt within the existing hook deadline.
+    // No ticket, input or click has been issued. Never repeat a reserved edit.
+    if(journal(dir,db=>!active(db) || !!db.prepare("SELECT 1 FROM desktop_notices WHERE id=?").get(id)) ||
+        !await idle())return;
+  }
+  const reserve=journal(dir,db=>active(db) && db.prepare(`INSERT OR IGNORE INTO desktop_notices
+    (id,ticket,scope,app,sender,state,updated) VALUES(?,?,?,?,?,'reserved',?)`)
+    .run(id,ticket,scope,desktop.app,e.from,Date.now()).changes===1);
+  if(!reserve)return;
+  const update=(from:string,to:string)=>journal(dir,db=>
+    (to!=="committed" || (active(db) && current())) && db.prepare(`UPDATE desktop_notices SET state=?,updated=?
+     WHERE id=? AND scope=? AND ticket=? AND state=?`).run(to,Date.now(),id,scope,ticket,from).changes===1);
+  let committed=false;
+  try{
+    await notify(desktop,ticket,async()=>await allowed() && journal(dir,active),
+      ()=>committed=update("reserved","committed"));
+    if(!committed)throw Error("desktop_not_committed");
+    update("committed","visible");
+    return {state:"visible"} as const;
+  }catch(err){
+    // Delivery after commit is uncertain. Leave its ticket claimable for
+    // this matching client and rely on the deadline, never click again.
+    if(!committed)update("reserved","blocked");
+    return {state:committed?"unconfirmed":"blocked",reason:desktopReason(err)} as const;
+  }
+}
+
+export function reservedForDesktop(client:AimpBridgeClient,from:string,request:string) {
+  const id=digest([from,client.store.requireConfig().address,request]);
+  return journal(client.store.dataDir,db=>!!db.prepare("SELECT 1 FROM desktop_notices WHERE id=?").get(id));
+}
+
+export async function desktopTask(client:AimpBridgeClient,app:DesktopApp,name:string,args:Record<string,unknown>){
+  const ticket=args.task_id;
+  const take=name==="aimp_inbox";
+  if(!validTicket(ticket) || (!take && name!=="aimp_send") ||
+     Object.keys(args).sort().join(",")!==(take?"task_id":"act,body,task_id,to"))throw Error("desktop_bad_arguments");
+  const row=journal(client.store.dataDir,db=>db.prepare(`SELECT id,scope,sender FROM desktop_notices
+    WHERE ticket=? AND app=? AND state IN ('committed','visible')`).get(ticket,app));
+  if(!row || typeof row.id!=="string" || typeof row.sender!=="string" || typeof row.scope!=="string")
+    throw Error("desktop_unknown_task");
+  if(!take && (args.to!==row.sender || args.act!=="deliver" || typeof args.body!=="string" ||
+      !args.body.trim() || args.body.length>4000))throw Error("desktop_bad_answer");
+  if(!take)assertMcpSendAllowed(args);
+  const reply=await useHook(client,[take?"take":"answer",row.id],{from:row.sender},
+    async()=>String(args.body),{app,ticket,scope:row.scope});
+  if (!("id" in reply))throw Error("desktop_unknown_task");
+  const {id:_internal,...result}=reply;
+  return {task_id:ticket,...result};
 }

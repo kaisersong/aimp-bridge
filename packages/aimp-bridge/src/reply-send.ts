@@ -2,6 +2,7 @@ import { MAX_OFFLINE_TTL_MS, normalizeFederatedAddress, randomHex } from "@aimp-
 import { MessageSubmissionError, type AimpBridgeClient } from "./client.ts";
 import { access, checkedParent, checkWait, trackingScope } from "./reply-access.ts";
 import { deliveryStatus, readReply, type WaitOptions } from "./reply-reader.ts";
+import { reservedForDesktop } from "./native-hook.ts";
 import { digest, type WaitRecord } from "./reply-store.ts";
 import { requestId, safeId, textThread } from "./reply-wire.ts";
 import { redactOutboundSecrets } from "./security.ts";
@@ -19,7 +20,8 @@ export type SendInput = {
 };
 
 export async function submitText(client:AimpBridgeClient, input:SendInput,
-  options:Omit<WaitOptions,"timeoutMs"|"initial"> & {cli?:boolean}={}) {
+  options:Omit<WaitOptions,"timeoutMs"|"initial"> & {cli?:boolean;
+    assistant?:{grant:string;scope:string;current:()=>boolean;automatic:boolean}}={}) {
   const {act,thread_id:thread,reply_to:ref,wait_id:wait}=input;
   options.signal?.throwIfAborted();
   if (typeof input.body !== "string" || typeof input.to !== "string" || !input.body.trim() || input.body.length>4000 ||
@@ -37,6 +39,7 @@ export async function submitText(client:AimpBridgeClient, input:SendInput,
         !["chat","inform","deliver"].includes(act)) throw Error("invalid_reply_parameters");
     if (!requestId.test(ref)) throw Error("reply_unsupported");
     const threadId=await checkedParent(ctx,peer,ref,thread,act);
+    if(reservedForDesktop(client,peer,ref))throw Error("use_desktop_task_id");
     options.signal?.throwIfAborted();
     const receipt=await client.sendMessage(peer,body,{
       threadId,act:act as "chat"|"inform"|"deliver",replyTo:ref,relayUrlOverride:ctx.relay,checkEnrollment:ctx.check,
@@ -51,21 +54,30 @@ export async function submitText(client:AimpBridgeClient, input:SendInput,
   const hash=digest([peer,act,thread??null,body]);
   const existing=ctx.db.find(wait);
   if (existing && existing.input!==hash) throw Error("wait_conflict");
+  const assistant=options.assistant;
+  if (assistant && existing && existing.grant!==assistant.grant) throw Error("reply_access_changed");
   if (!existing) {
     const {pin,grant}=await access(ctx,peer,act==="propose",undefined,options.signal);
     options.signal?.throwIfAborted();
     ctx.current();
+    if (assistant && (grant!==assistant.grant || !assistant.current())) throw Error("reply_access_changed");
     const created=Date.now();
     const record: WaitRecord={
       scope:ctx.scope,self:ctx.self,peer,pin,grant,created,expires:created+MAX_OFFLINE_TTL_MS,
       wait,input:hash,act,thread:thread??"thr_"+randomHex(16),request:"evt_r1_"+randomHex(16),
       state:"pending",submission:"submitting",pid:process.pid,
+      ...(assistant?.automatic ? {desktopScope:assistant.scope} : {}),
     };
-    if (ctx.db.claim(record)) {
+    const claim=ctx.db.claim(record);
+    if (typeof claim==="string") {
+      const prior=await readReply(client,claim,{...options,timeoutMs:ms,initial:false});
+      return {...prior,...info,reused:true};
+    }
+    if (claim) {
       try {
         const receipt=await client.sendMessage(peer,body,{
           act,threadId:record.thread,trackedId:record.request,expiresAt:new Date(record.expires).toISOString(),
-          checkEnrollment:ctx.check,relayUrlOverride:ctx.relay,
+          checkEnrollment:(cfg,key)=>ctx.check(cfg,key) && (!assistant || assistant.current()),relayUrlOverride:ctx.relay,
         });
         const status=receipt.status;
         if (!safeId(receipt.id) || !deliveryStatus(status)) throw Error("invalid_receipt");

@@ -8,17 +8,20 @@ import { redactOutboundSecrets } from "./security.ts";
 import { canReference, plainLetter, textThread } from "./reply-wire.ts";
 import { authorization, defaultRule, type Rule } from "./rules.ts";
 import { dispatchAimpTask } from "./dispatch.ts";
-import { closeHook, enqueueHook, hookProgress } from "./native-hook.ts";
+import { closeHook, enqueueHook, hookProgress, offerDesktop } from "./native-hook.ts";
 import { Collaboration, isCollaboration, type CollaborationTurn } from "./collaboration.ts";
 import { AttachmentInbox } from "./attachment-service.ts";
 import { isControl } from "./attachments/wire.ts";
 import { xiaokTurn } from "./xiaok-turn.ts";
+import { failureText, type TaskFailure } from "./task-failure.ts";
+import { reconcileMatch } from "./reply-reader.ts";
 
 type Policy = { from: string; since: number; until: number };
 type Turn = CollaborationTurn;
 type Delivery = {
   answer: string;
   replyTo?: string;
+  failure?: TaskFailure;
   ruleId?: string;
   identity: { nonce: string; timestamp: string };
   enrollment: string;
@@ -168,8 +171,14 @@ export class AutoReply {
       await this.client.processInboundEnvelope(e,true);
     } else {
       if (Date.now() >= Math.min(this.policy.until, Date.parse(e.expires_at))) return false;
+      if(rule.desktop && !canReference(e.payload))return false;
       const hook=rule.target==="hook"?hookProgress(this.client,e,rule):undefined;
       if (hook?.state==="blocked") return false;
+      const notify=async()=>{
+        if(!rule.desktop)return;
+        const result=await offerDesktop(this.client,e,rule,()=>this.allowed(e,rule),()=>this.current(e,rule));
+        if(result)log("desktop_"+result.state,{...meta,app:rule.desktop.app,reason:result.reason});
+      };
       // The signed proposal and the durable claim were stored before ACK.
       // Let unrelated replies and other jobs progress while the host works.
       if (hook?.state==="waiting") {
@@ -177,30 +186,36 @@ export class AutoReply {
         if (!await this.allowed(e,rule)) {
           closeHook(this.client.store.dataDir,meta.id);
           log("hook_cancelled",meta);
-        }
+        }else await notify();
         return true;
       }
       await this.client.processInboundEnvelope(e,true);
       if (!await this.allowed(e,rule) || !this.current(e,rule)) return false;
       if (hook?.state==="new") {
         const queued=enqueueHook(this.client,e,rule,this.policy.until);
-        if (queued) log("hook_queued",meta);
+        if (queued) {
+          log("hook_queued",meta);
+          await notify();
+        }
         return queued;
       }
       // The native handler already claimed its turn atomically in SQLite.
       if (!hook) record("running");
       let answer: string;
+      let failure:TaskFailure|undefined=hook?.state==="ready" ? hook.failure : undefined;
       try {
         const result=hook?.state==="ready"?hook.answer:await this.dispatch(rule,e,meta);
         answer = redactOutboundSecrets(result).text.trim();
         if (!answer || answer.length > 4000 || !textThread(e.payload.thread_id,answer)) throw new Error("invalid_result");
-      } catch {
+      } catch (err) {
         log("agent_failed",meta);
-        answer = "本次文本任务未完成，请核对接收端的处理记录。";
+        failure=err instanceof Error && err.message==="invalid_result" ? "invalid_result" :
+          err instanceof Error && (err.name==="TimeoutError" || err.message==="timeout") ? "timeout" : "unavailable";
+        answer=failureText[failure];
       }
       const now = Date.now();
       delivery = {
-        ...(canReference(e.payload) && plainLetter(e,false) ? {replyTo:e.payload.id} : {}),
+        ...(canReference(e.payload) && plainLetter(e,false) ? {replyTo:e.payload.id,failure} : {}),
         answer, ruleId:rule.id, enrollment: this.enrollment, attempt: 0, retryAt: 0,
         identity: {nonce: randomHex(16), timestamp: new Date(now).toISOString()},
         deadline: Math.min(this.policy.until, Date.parse(e.expires_at), now + MAX_OFFLINE_TTL_MS),
@@ -232,7 +247,7 @@ export class AutoReply {
     try {
       receipt = await this.client.sendMessage(e.from,redactOutboundSecrets(delivery.answer).text,{
         act:"deliver",threadId:meta.thread,idempotencyKey:"auto_"+meta.id.slice(0,32),
-        ...(delivery.replyTo ? {replyTo:delivery.replyTo} : {}),
+        ...(delivery.replyTo ? {replyTo:delivery.replyTo,failure:delivery.failure} : {}),
         retryIdentity:delivery.identity,
         expiresAt:new Date(Date.parse(delivery.identity.timestamp) + MAX_OFFLINE_TTL_MS).toISOString(),
       });
@@ -342,6 +357,7 @@ export class AutoReply {
     }
     await Promise.all(parallel);
     if (stored.length) await this.client.ackPendingMessages(stored);
+    if (this.enabled()) await reconcileMatch(this.client).catch(()=>log("reply_check_deferred"));
     this.attachments?.tick();
     // Also progresses peer drafts and reviews saved by a different inbox consumer.
     await this.collaboration.advance();

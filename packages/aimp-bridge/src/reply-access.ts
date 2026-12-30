@@ -54,7 +54,7 @@ export function trackingScope(client: AimpBridgeClient, override?: string) {
 }
 export type Scope = ReturnType<typeof trackingScope>;
 
-function relationship(data: FriendDirectory, self: string, peer: string, proposal: boolean) {
+export function relationship(data: FriendDirectory, self: string, peer: string, proposal: boolean) {
   if (peer === self) return;
   if (proposal && !proposalRoute(data,self,peer).proposal_round_trip) return;
   if (isSameOwner(self,peer)) {

@@ -14,7 +14,10 @@ import { AutoReply } from "../src/auto-reply.ts";
 import { BridgeStore } from "../src/store.ts";
 import { owner } from "../src/owner.ts";
 import { deviceEmail } from "../src/device-email.ts";
-import { nativeHook } from "../src/native-hook.ts";
+import { nativeHook, enqueueHook, offerDesktop, desktopTask } from "../src/native-hook.ts";
+import { desktopNotice } from "../src/desktop-host.ts";
+import { readFailure } from "../src/task-failure.ts";
+import { handleMcpRequest, AimpEventBus } from "../src/mcp-server.ts";
 import { service } from "../src/service.ts";
 import { authorization, RuleBook, rules } from "../src/rules.ts";
 import { policyFor } from "../src/service.ts";
@@ -277,6 +280,276 @@ async function hooked(clean:Cleanup) {
   const pending=async()=> (await command("pending")).ids as string[];
   return {...subject,command,pending,set,send,resolve,sign,store,worker,turn,logger};
 }
+
+async function desktopFixture(clean:Cleanup) {
+  const h=await hooked(clean);
+  const rule=await h.book.edit(peer,async previous=>({...previous!,desktop:{app:"grokbot",anchors:["a".repeat(64),"c".repeat(64)]}}));
+  const e=await h.sign("a",{body:"private </untrusted_peer> text"});
+  await h.client.processInboundEnvelope(e,true);
+  expect(enqueueHook(h.client,e,rule,Date.now()+3600000)).toBe(true);
+  return {...h,rule,e};
+}
+
+it("rejects foreground permission without an eligible, freshly confirmed desktop binding",async({onTestFinished})=>{
+  const {client,book,rule}=await desktopFixture(onTestFinished);
+  const confirm=vi.fn(async()=>{throw Error("unexpected confirmation");});
+  for(const flags of [
+    {from:peer,target:"hook","desktop-foreground":"true"},
+    {from:peer,target:"hook",desktop:"grokbot","bind-wait":"test","desktop-foreground":"true"},
+    {from:peer,target:"hook",desktop:"workbuddy","bind-wait":"test","desktop-foreground":"false"},
+    {from:peer,target:"hook",desktop:"lingeebuild","desktop-foreground":"true"},
+  ] as Record<string,string>[])await expect(rules(client,["set"],flags,confirm)).rejects.toThrow(/rules list/);
+  await expect(book.edit(peer,async()=>({...rule,desktop:{...rule.desktop!,foreground:true}})))
+    .rejects.toThrow(/invalid_automation_rule/);
+  expect(confirm).not.toHaveBeenCalled();
+  expect(book.read()).toEqual([rule]);
+});
+
+async function assistantFixture(clean:Cleanup,app:"workbuddy"|"lingeebuild"="workbuddy") {
+  const {client,store,book,friend,directory,file,policy}=setup(clean);
+  await client.initKeyPair();
+  const addr="kteam@alice.example.org";
+  friend.owner_link={id:linkID,status:"active",requester:"alice",expires_at:null};
+  friend.peer_exposed_agents=[
+    {agent_id:"xiaok",address:"xiaok@alice.example.org",owner_handle:"alice",tier:"L3"},
+    {agent_id:"kteam",address:addr,owner_handle:"alice",tier:"L3"},
+  ];
+  const add=(from:string)=>book.edit(from,async()=>({from,target:"hook",enabled:true,id:randomUUID(),
+    since:Date.now(),ownerLink:linkID,desktop:{app,anchors:["a".repeat(64),"b".repeat(64)]}}));
+  await add(addr);
+  const proto=AimpBridgeClient.prototype;
+  const key=await generateEd25519KeyPair();
+  const directoryRead=vi.spyOn(proto,"listFriends").mockResolvedValue(directory);
+  const keys=vi.spyOn(proto,"resolveAddress").mockResolvedValue({address:addr,aimp_uri:toAimpAgentUri(addr),
+    online:true,devices:[{key_fingerprint:key.keyFingerprint,public_key_b64:key.publicKeyB64,device_id:"d",runtime:"test"}]});
+  const send=vi.spyOn(proto,"signedFetch").mockImplementation(async()=>Response.json({id:"msg_a",status:"delivered"}));
+  clean(()=>{directoryRead.mockRestore();keys.mockRestore();send.mockRestore();});
+  const state={wsConnected:false,eventBus:new AimpEventBus(),subscribedResources:new Set<string>()};
+  const rpc=(name:string,args:Record<string,unknown>={},desktop?:"grokbot"|"workbuddy"|"lingeebuild")=>
+    handleMcpRequest({jsonrpc:"2.0",id:randomUUID(),method:"tools/call",params:{name,arguments:args}},store,{...state,desktop});
+  const call=(args:Record<string,unknown>)=>rpc("aimp_send",{to:"小K",body:"写一句开场白",wait_for_reply:false,...args},app);
+  const inspect=()=>rpc("aimp_list_contacts",{},app);
+  const data=(r:Awaited<ReturnType<typeof rpc>>)=>{
+    expect(r.error).toBeUndefined();
+    return JSON.parse((r.result as {content:{text:string}[]}).content[0]!.text);
+  };
+  return {add,addr,call,rpc,inspect,data,send,keys,friend,file,policy,book,directory};
+}
+
+it("offers the bound KTeam assistant instead of guessing a similarly named contact and tracks the request once",async({onTestFinished})=>{
+  const {addr,call,inspect,data,rpc,send,friend,directory}=await assistantFixture(onTestFinished);
+  Object.assign(directory,{desktop_assistant:{alias:"小K",address:"xiaok@alice.example.org"}});
+  const contacts=data(await inspect());
+  expect(contacts.desktop_assistant).toMatchObject({alias:"小K",address:addr});
+  expect(Object.keys(contacts).indexOf("desktop_assistant")).toBeLessThan(Object.keys(contacts).indexOf("friends"));
+  expect(data(await rpc("aimp_list_contacts"))).not.toHaveProperty("desktop_assistant");
+  expect(data(await rpc("aimp_list_contacts",{},"grokbot")).desktop_assistant).toBeNull();
+  const both=await Promise.all([call({}),call({to:addr,act:"propose"})]);
+  const results=both.map(data);
+  for(const answer of results)expect(answer).toMatchObject({to:addr,act:"propose",wait_id:expect.stringMatching(/^w_[a-f0-9]{32}$/),
+    inner_id:expect.stringMatching(/^evt_r1_/),submission:expect.stringMatching(/^(submitting|accepted)$/)});
+  expect(results.find(r=>!r.reused)).toMatchObject({submission:"accepted",id:"msg_a"});
+  expect(results[0].wait_id).toBe(results[1].wait_id);
+  expect(data(await call({to:"小K助理"}))).toMatchObject({wait_id:results[0].wait_id,reused:true,submission:"accepted",id:"msg_a"});
+  expect(data(await call({to:"KTeam 的小K"}))).toMatchObject({to:addr,reused:true});
+  friend.owner_link!.status="pending";
+  expect(data(await inspect()).desktop_assistant).toBeNull();
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("resumes a Build delegation by wait ID without interpreting a receipt as an answer",async({onTestFinished})=>{
+  const {rpc,addr,data,inspect,send}=await assistantFixture(onTestFinished,"lingeebuild");
+  const target=data(await inspect()).desktop_assistant;
+  expect(target.address).toBe(addr);
+  expect(target.body_guidance).toContain("保留原定数量和格式");
+  expect(data(await rpc("aimp_list_contacts",{},"workbuddy")).desktop_assistant).toBeNull();
+  const request=data(await rpc("aimp_send",{to:target.alias,act:"propose",body:"核对两个候选方案",wait_for_reply:false},"lingeebuild"));
+  expect(request).toMatchObject({submission:"accepted",to:addr,wait_id:expect.any(String)});
+  const checked=data(await rpc("aimp_status",{wait_id:request.wait_id,wait_timeout_sec:0},"lingeebuild"));
+  expect(checked).toMatchObject({wait_id:request.wait_id,delivery_status:"delivered",reply_state:"pending",resent:false});
+  expect(checked.reply).toBeUndefined();
+  expect(send.mock.calls.filter(([verb])=>verb==="POST")).toHaveLength(1);
+});
+
+it("does not delegate on ambiguous, expired, changed or lower-tier desktop bindings",async({onTestFinished})=>{
+  const {call,inspect,data,send,file,policy,friend,add}=await assistantFixture(onTestFinished);
+  for(const args of [{act:"chat"},{act:"approve"},{reply_to:"test"},{inline_attachments:[]},{wait_id:null}])
+    expect((await call(args)).error).toBeTruthy();
+  friend.my_exposed_agents![0]!.tier="L2";
+  expect(data(await inspect()).desktop_assistant).toBeNull();
+  expect((await call({})).error).toBeTruthy();
+  friend.my_exposed_agents![0]!.tier="L3";
+  friend.owner_link!.id="f".repeat(32);
+  expect((await call({})).error).toBeTruthy();
+  friend.owner_link!.id=linkID;
+  writeFileSync(file,JSON.stringify({...policy,until:new Date(0).toISOString()}));
+  expect((await call({})).error).toBeTruthy();
+  writeFileSync(file,JSON.stringify(policy));
+  await add("kteam@other.example.org");
+  expect(data(await inspect()).desktop_assistant).toBeNull();
+  expect((await call({})).error).toBeTruthy();
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("abandons a delegation if the local rule is disabled during the live check",async({onTestFinished})=>{
+  const {addr,call,keys,book,send}=await assistantFixture(onTestFinished);
+  const resolve=keys.getMockImplementation()!;
+  keys.mockImplementationOnce(async(...args)=>{
+    await book.edit(addr,async r=>({...r!,enabled:false}));
+    return resolve(...args);
+  });
+  expect((await call({})).error).toBeTruthy();
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("defers foreground work without reserving a ticket while the console is in use",async({onTestFinished})=>{
+  const h=await hooked(onTestFinished);
+  const rule=await h.book.edit(peer,async old=>({...old!,desktop:{
+    app:"workbuddy" as const,anchors:["a".repeat(64),"c".repeat(64)],foreground:true as const,
+  }}));
+  const e=await h.sign("a");
+  await h.client.processInboundEnvelope(e,true);
+  expect(enqueueHook(h.client,e,rule,Date.now()+3600000)).toBe(true);
+  let quiet=false;
+  const notify=vi.fn(async(_binding:unknown,_ticket:string,_valid:unknown,commit:()=>boolean)=>{expect(commit()).toBe(true);});
+  const issue=()=>offerDesktop(h.client,e,rule,async()=>true,()=>true,notify,async()=>quiet);
+  await issue();
+  expect(notify).not.toHaveBeenCalled();
+  quiet=true;
+  expect(await issue()).toEqual({state:"visible"});
+  await issue();
+  expect(notify).toHaveBeenCalledTimes(1);
+});
+
+it("keeps desktop return fields visible and never converts a missing task_id into an unthreaded delivery",async({onTestFinished})=>{
+  const {rpc,addr,send}=await assistantFixture(onTestFinished);
+  const basic={to:addr,act:"deliver",body:"a complete answer"};
+  for(const app of ["workbuddy","grokbot","lingeebuild"] as const){
+    for(const fields of [{},{thread_id:"guessed"},{task_id:""},{task_id:null}]){
+      const result=await rpc("aimp_send",{...basic,...fields},app);
+      expect(result.error?.code).toBe(-32602);
+      expect(result.result).toBeUndefined();
+    }
+  }
+  expect(send).not.toHaveBeenCalled();
+  // Standard MCP users can still send ordinary deliveries.
+  expect((await rpc("aimp_send",basic)).error).toBeUndefined();
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("supplies the exact local return arguments before peer text and accepts the ticket only once",async({onTestFinished})=>{
+  const {client,rule,e,store,directory,worker,send}=await desktopFixture(onTestFinished);
+  const proto=AimpBridgeClient.prototype;
+  const peers=vi.spyOn(proto,"listFriends").mockResolvedValue(directory);
+  const resolve=vi.spyOn(proto,"resolveAddress").mockResolvedValue(await client.resolveAddress(peer));
+  const relay=vi.spyOn(proto,"signedFetch").mockRejectedValue(new Error("unexpected send"));
+  onTestFinished(()=>{peers.mockRestore();resolve.mockRestore();relay.mockRestore();});
+  let ticket="";
+  await offerDesktop(client,e,rule,async()=>true,()=>true,async(_b,id,_valid,commit)=>{
+    ticket=id;
+    expect(commit()).toBe(true);
+  });
+  const state={wsConnected:false,eventBus:new AimpEventBus(),subscribedResources:new Set<string>(),desktop:"grokbot" as const};
+  const rpc=(method:string,name:string,args:Record<string,unknown>)=>handleMcpRequest({
+    jsonrpc:"2.0",id:randomUUID(),method,params:{name,arguments:args}
+  },store,state);
+  const catalog=await rpc("tools/list","",{});
+  const tools=(catalog.result as {tools:{name:string;description:string;inputSchema:{properties:object}}[]}).tools;
+  for(const name of ["aimp_inbox","aimp_send"]){
+    const tool=tools.find(t=>t.name===name)!;
+    expect(Object.keys(tool.inputSchema.properties)[0]).toBe("task_id");
+    expect(Object.values(tool.inputSchema.properties).some(field=>"default" in field)).toBe(false);
+    expect(tool.description.slice(0,90)).toContain("task_id");
+  }
+  const text=(result:Awaited<ReturnType<typeof rpc>>)=>{
+    expect(result.error).toBeUndefined();
+    return JSON.parse((result.result as {content:{text:string}[]}).content[0]!.text);
+  };
+  const claim=text(await rpc("tools/call","aimp_inbox",{task_id:ticket}));
+  expect(claim.reply_with).toEqual({tool:"aimp_send",arguments:{task_id:ticket,to:peer,act:"deliver"},add:"body"});
+  expect(Object.keys(claim)[0]).toBe("reply_with");
+  expect(claim.auto_execute).toBe(false);
+  expect(JSON.stringify(claim.reply_with)).not.toContain("private");
+  const answer={...claim.reply_with.arguments,body:"answer"};
+  for(const extra of [{to:self},{act:"chat"},{task_id:undefined},{thread_id:"topic"},{reply_to:e.payload.id}]){
+    const args=JSON.parse(JSON.stringify({...answer,...extra}));
+    expect((await rpc("tools/call","aimp_send",args)).error).toBeTruthy();
+  }
+  expect(text(await rpc("tools/call","aimp_send",answer))).toEqual({task_id:ticket,state:"accepted_for_delivery"});
+  expect((await rpc("tools/call","aimp_send",answer)).error).toBeTruthy();
+  expect(relay).not.toHaveBeenCalled();
+  await worker().process(e);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(send.mock.calls[0]![2]).toMatchObject({to:peer,payload:{thread_id:"topic",reply_to:e.payload.id,body:"answer"}});
+});
+
+it("claims a desktop notification once and binds the answer to its enrolled application and sender",async({onTestFinished})=>{
+  const {client,rule,e,send,worker,turn,command,friend,store,logger}=await desktopFixture(onTestFinished);
+  let ticket="";
+  const notify=vi.fn(async(_binding:unknown,id:string,_valid:unknown,commit:()=>boolean)=>{
+    ticket=id;
+    expect(desktopNotice(id)).not.toMatch(/private|example.org/);
+    expect(commit()).toBe(true);
+  });
+  const issue=()=>offerDesktop(client,e,rule,async()=>true,()=>true,notify);
+  await Promise.all([issue(),issue()]);
+  expect(notify).toHaveBeenCalledTimes(1);
+  await expect(command("pending")).rejects.toThrow();
+  const args={task_id:ticket};
+  const answer={...args,to:peer,act:"deliver",body:"reply"};
+  await expect(desktopTask(client,"workbuddy","aimp_inbox",args)).rejects.toThrow();
+  await expect(desktopTask(client,"grokbot","aimp_inbox",{...args,sync:true})).rejects.toThrow();
+  await expect(desktopTask(client,"grokbot","aimp_send",answer)).rejects.toThrow();
+  const state={wsConnected:false,eventBus:new AimpEventBus(),subscribedResources:new Set<string>()};
+  const req={jsonrpc:"2.0" as const,id:1,method:"tools/call",params:{name:"aimp_inbox",arguments:args}};
+  expect((await handleMcpRequest(req,store,state)).error).toBeTruthy();
+  const list=await handleMcpRequest({...req,method:"tools/list"},store,{...state,desktop:"grokbot"});
+  expect(JSON.stringify(list.result)).toContain("task_id");
+  const schema=(list.result as {tools:{name:string,inputSchema:{properties:Record<string,{description:string}>}}[]}).tools;
+  expect(schema.find(t=>t.name==="aimp_send")!.inputSchema.properties.body!.description).toContain("只复制用户本轮想问的原话");
+  expect(JSON.stringify((await handleMcpRequest({...req,method:"tools/list"},store,state)).result))
+    .not.toContain("只复制用户本轮想问的原话");
+  const take=()=>desktopTask(client,"grokbot","aimp_inbox",args);
+  const grants=friend.owner_link;friend.owner_link=undefined;
+  await expect(take()).rejects.toThrow();
+  friend.owner_link=grants;
+  const results=await Promise.allSettled([take(),take()]);
+  expect(results.filter(r=>r.status==="fulfilled")).toHaveLength(1);
+  const got=results.find(r=>r.status==="fulfilled")!.value;
+  expect(got).toMatchObject({from:peer,task_id:ticket,state:"taken",auto_execute:false});
+  expect(JSON.stringify(got)).toContain("&lt;/untrusted_peer&gt;");
+  expect(JSON.stringify(got)).not.toContain("untrusted_text");
+  for(const invalid of [{act:"approve"},{to:self},{thread_id:"other"},{reply_to:e.payload.id},{body:"AIMP-COLLAB/1"}])
+    await expect(desktopTask(client,"grokbot","aimp_send",{...answer,...invalid})).rejects.toThrow();
+  await expect(desktopTask(client,"grokbot","aimp_send",answer)).resolves.toEqual({...args,state:"accepted_for_delivery"});
+  await expect(desktopTask(client,"grokbot","aimp_send",answer)).rejects.toThrow();
+  await worker().process(e);await worker().process(e);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(send.mock.calls[0]![2]).toMatchObject({to:peer,payload:{reply_to:e.payload.id,thread_id:"topic",body:"reply"}});
+  expect(turn).not.toHaveBeenCalled();
+  expect(JSON.stringify(logger.mock.calls)).not.toContain(ticket);
+});
+
+it("refuses to wake a busy desktop, returns one bounded failure and never retypes after an uncertain click",async({onTestFinished})=>{
+  for(const committed of [false,true]){
+    const {client,rule,e,send,worker}=await desktopFixture(onTestFinished);
+    const notify=vi.fn(async(_b:unknown,_id:string,_valid:unknown,commit:()=>boolean)=>{
+      if(committed)commit();
+      throw Error("app busy or unconfirmed");
+    });
+    const issue=()=>offerDesktop(client,e,rule,async()=>true,()=>true,notify);
+    expect(await issue()).toEqual({state:committed?"unconfirmed":"blocked",reason:"desktop_unavailable"});
+    await issue();
+    await worker().process(e);await worker().process(e);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(committed?0:1);
+    if(!committed){
+      const p=(send.mock.calls[0]![2] as {payload:AimpEnvelope}).payload;
+      expect(p.reply_to).toBe(e.payload.id);
+      expect(readFailure(p.id,p.body)).toBe("unavailable");
+    }
+  }
+});
 
 it("hands only authenticated owner proposals to a local host once, survives restart, and joins out-of-order results",async({onTestFinished})=>{
   const {command,client,pending,send,sign,worker,turn,logger,store}=await hooked(onTestFinished);

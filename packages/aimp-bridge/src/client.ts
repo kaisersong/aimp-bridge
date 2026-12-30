@@ -1,6 +1,7 @@
 import type { BilateralRequest, PermissionAction, PermissionRequest } from "./permissions.ts";
 import WebSocket from "ws";
 import { requestId, textThread } from "./reply-wire.ts";
+import { failureId, failureText, type TaskFailure } from "./task-failure.ts";
 import { rememberReply } from "./reply-reader.ts";
 import {
   createSignedRelayEnvelope,
@@ -461,6 +462,7 @@ export class AimpBridgeClient {
       threadId?: string;
       trackedId?: string;
       replyTo?: string;
+      failure?: TaskFailure;
       sourceLevelOverride?: "principal" | "peer" | "environment";
       inlineAttachments?: InlineAttachment[];
       fileNotice?: { artifact: ArtifactRef; token: string };
@@ -476,6 +478,9 @@ export class AimpBridgeClient {
     const kp = this.store.requireKeyPair();
     const toNorm = normalizeFederatedAddress(toAddress);
     const notice = opts?.fileNotice;
+    const failure = opts?.failure;
+    if (failure !== undefined && (!opts?.replyTo || !opts.retryIdentity ||
+        opts.act !== "deliver" || failureText[failure] !== body)) throw Error("invalid_task_failure");
     if (notice && (opts.act !== "deliver" || opts.inlineAttachments)) throw Error("invalid_file_notice");
     if (opts?.trackedId !== undefined || opts?.replyTo !== undefined) {
       const sending = opts.trackedId !== undefined;
@@ -490,7 +495,8 @@ export class AimpBridgeClient {
 
     const inner: AimpEnvelope = {
       aimp: "1.0",
-      id: opts?.trackedId ?? (opts?.retryIdentity ? `evt_${opts.retryIdentity.nonce}` : `evt_${Date.now()}_${randomHex(6)}`),
+      id: failure !== undefined ? failureId(failure,opts!.retryIdentity!.nonce) :
+        opts?.trackedId ?? (opts?.retryIdentity ? `evt_${opts.retryIdentity.nonce}` : `evt_${Date.now()}_${randomHex(6)}`),
       ...(opts?.replyTo ? { reply_to: opts.replyTo } : {}),
       thread_id: opts?.threadId ?? `thr_${randomHex(6)}`,
       from: toAimpAgentUri(cfg.address),

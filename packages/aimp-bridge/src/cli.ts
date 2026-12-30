@@ -18,6 +18,7 @@ import { owner } from "./owner.ts";
 import { deviceEmail } from "./device-email.ts";
 import { rules } from "./rules.ts";
 import { nativeHook } from "./native-hook.ts";
+import { isDesktopApp } from "./desktop-host.ts";
 import { wakeCli } from "./wake-cli.ts";
 import { service } from "./service.ts";
 import { autoReply } from "./auto-reply.ts";
@@ -77,7 +78,9 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd==="capabilities") {
-    console.log(JSON.stringify({reply_tracking_v1:trackingAvailable, signed_text_replies:true, bilateral_v1:true, proposal_return_preflight:true, native_hook_v1:trackingAvailable, host_wake_v1:trackingAvailable, device_email_v1:true}));
+    console.log(JSON.stringify({reply_tracking_v1:trackingAvailable, signed_text_replies:true, bilateral_v1:true, proposal_return_preflight:true,
+      native_hook_v1:trackingAvailable, host_wake_v1:trackingAvailable, device_email_v1:true,
+      task_failure_v1:trackingAvailable, desktop_hook_v1:trackingAvailable && process.platform==="darwin"}));
     return;
   }
   const store = new BridgeStore(flags["data-dir"]);
@@ -313,6 +316,12 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "mcp") {
+    if(flags.desktop!==undefined){
+      if(!isDesktopApp(flags.desktop) || positional.length || Object.keys(flags).some(k=>!["desktop","no-ws","data-dir"].includes(k)))
+        throw Error("mcp --desktop workbuddy|grokbot|lingeebuild [--data-dir DIR] requires local stdio");
+      startMcpStdioServer(store,{desktop:flags.desktop,enableWs:false});
+      return;
+    }
     if (Object.keys(flags).some(k => k.startsWith("file"))) {
       if (flags.files !== "true" || positional.length || Object.keys(flags).some(k => !["files","data-dir","no-ws"].includes(k)))
         throw Error("mcp --files [--data-dir DIR] requires local stdio and the enrolled Relay");

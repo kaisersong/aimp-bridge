@@ -2,12 +2,15 @@ import { afterEach, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { createSignedRelayEnvelope, generateEd25519KeyPair, randomHex, toAimpAgentUri,
   type AimpEnvelope, type RelayEnvelope } from "@aimp-relay/protocol";
 import { AimpBridgeClient, AimpEventBus, BridgeStore, type FriendDirectory, handleMcpRequest,
   readReply, submitText, trackingAvailable } from "../src/index.ts";
 import { candidates, trackingScope } from "../src/reply-access.ts";
 import { locked } from "../src/reply-store.ts";
+import { reconcileMatch } from "../src/reply-reader.ts";
+import { failureText, failureId } from "../src/task-failure.ts";
 
 const self="desk@alpha.aimp.space",peer="worker@beta.aimp.space";
 const folders:string[]=[];
@@ -46,6 +49,127 @@ async function setup(){
   }
   return {client,store,config,directory,dir,device,send,ack,pending,friends,receipt,input,sign};
 }
+
+tracked("finishes a signed failure after the caller left, without resubmitting or polling the inbox",async()=>{
+  const {client,sign,input,receipt,send,pending,ack}=await setup();
+  const q=await submitText(client,input);
+  const failure={id:failureId("unavailable",randomHex(16)),body:failureText.unavailable};
+  await client.processInboundEnvelope(await sign(q.inner_id,{...failure,id:failureId("unavailable",randomHex(16)),body:"other"}),true);
+  await client.processInboundEnvelope(await sign(q.inner_id,{...failure,id:failureId("unavailable",randomHex(16)),act:"chat"}),true);
+  expect(await reconcileMatch(client)).toBeUndefined();
+  await client.processInboundEnvelope(await sign(q.inner_id,failure),true);
+  receipt.mockRejectedValueOnce(Error("offline"));
+  expect(await reconcileMatch(client)).toMatchObject({task_state:"failed",failure_code:"unavailable",
+    delivery_status:"waiting",reply_state:"replied",reply:{task_state:"failed",failure_code:"unavailable"}});
+  const db=trackingScope(client).db;
+  expect(db.read(input.wait_id)).toMatchObject({state:"replied",failure:"unavailable"});
+  expect(await reconcileMatch(client)).toBeUndefined();
+  db.read(input.wait_id,r=>{r.nextCheck=0;});
+  expect(await reconcileMatch(client)).toMatchObject({task_state:"failed",delivery_status:"delivered"});
+  expect(await reconcileMatch(client)).toBeUndefined();
+  expect(await readReply(client,input.wait_id)).toMatchObject({task_state:"failed",failure_code:"unavailable"});
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(receipt).toHaveBeenCalledTimes(2);
+  expect(pending).not.toHaveBeenCalled();
+  expect(ack).not.toHaveBeenCalled();
+});
+
+tracked("never treats a plain model sentence as failure or signs an unbound failure",async()=>{
+  const {client,sign,input,send}=await setup();
+  const q=await submitText(client,input);
+  await client.processInboundEnvelope(await sign(q.inner_id,{body:failureText.timeout}),true);
+  expect(await readReply(client,input.wait_id)).toMatchObject({task_state:"completed"});
+  await expect(client.sendMessage(peer,failureText.timeout,{failure:"timeout",act:"deliver"})).rejects.toThrow("invalid_task_failure");
+  await expect(client.sendMessage(peer,"other",{failure:"timeout",act:"deliver",replyTo:q.inner_id,threadId:"shared",
+    retryIdentity:{nonce:randomHex(16),timestamp:new Date().toISOString()}})).rejects.toThrow("invalid_task_failure");
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+tracked("reconciles the first matching result and persists the actual sender receipt",async()=>{
+  const {client,sign,input,send,receipt}=await setup();
+  send.mockImplementationOnce(async(_method,_path,body)=>{
+    const proposal=body as RelayEnvelope;
+    await client.processInboundEnvelope(await sign(proposal.payload.id),true);
+    return Response.json({id:"msg_1",status:"waiting"});
+  });
+  const result=await submitText(client,{...input,wait_for_reply:true,wait_timeout_sec:2});
+  expect(result).toMatchObject({reply_state:"replied",status:"delivered",delivery_status:"delivered",resent:false});
+  expect(await readReply(client,input.wait_id)).toMatchObject({delivery_status:"delivered"});
+  expect(receipt).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+tracked("finishes an authenticated receipt after the answer deadline, including a signed failure",async()=>{
+  const {client,sign,input,send,receipt,pending,ack}=await setup();
+  const q=await submitText(client,input);
+  const code="input_rejected";
+  await client.processInboundEnvelope(await sign(q.inner_id,{
+    id:failureId(code,randomHex(16)),body:failureText[code],
+  }),true);
+  receipt.mockImplementationOnce(async(id,_peer,_url,signal)=>{
+    await delay(200,undefined,{signal});
+    return {id,sender_address:self,status:"delivered",queued_at_ms:1,expires_at_ms:2};
+  });
+  expect(await readReply(client,input.wait_id,{timeoutMs:100,connected:true})).toMatchObject({
+    wait_outcome:"matched",reply_state:"replied",task_state:"failed",failure_code:code,
+    status:"delivered",delivery_status:"delivered",resent:false,
+  });
+  expect(receipt).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(pending).not.toHaveBeenCalled();
+  expect(ack).not.toHaveBeenCalled();
+});
+
+tracked("briefly reconciles a waiting ACK after a match without inventing a delivery",async()=>{
+  const {client,sign,input,send,receipt}=await setup();
+  const q=await submitText(client,input);
+  await client.processInboundEnvelope(await sign(q.inner_id),true);
+  const stale={id:q.id!,sender_address:self,status:"waiting" as const,queued_at_ms:1,expires_at_ms:2};
+  receipt.mockResolvedValueOnce(stale).mockResolvedValueOnce(stale).mockResolvedValueOnce(stale);
+  expect(await readReply(client,input.wait_id)).toMatchObject({
+    task_state:"completed",delivery_status:"waiting",wait_outcome:"matched",
+  });
+  expect(receipt).toHaveBeenCalledTimes(2);
+  expect(await readReply(client,input.wait_id)).toMatchObject({
+    task_state:"completed",delivery_status:"delivered",wait_outcome:"matched",
+  });
+  expect(receipt).toHaveBeenCalledTimes(4);
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+tracked("external cancellation still stops the final receipt and leaves the verified match resumable",async()=>{
+  const {client,sign,input,receipt,send}=await setup();
+  const q=await submitText(client,input);
+  await client.processInboundEnvelope(await sign(q.inner_id),true);
+  const stop=new AbortController();
+  receipt.mockImplementationOnce(async(_id,_peer,_relay,signal)=>{
+    stop.abort();
+    signal!.throwIfAborted();
+    throw Error("expected abort");
+  });
+  const result=await readReply(client,input.wait_id,{signal:stop.signal,timeoutMs:1000});
+  expect(result).toMatchObject({wait_outcome:"cancelled",delivery_status:"waiting"});
+  expect(result).not.toHaveProperty("reply");
+  expect(await readReply(client,input.wait_id)).toMatchObject({delivery_status:"delivered",task_state:"completed"});
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+tracked("keeps the signed result when the receipt is stale, mismatched, slow or unavailable",async()=>{
+  const {client,sign,input,receipt,send}=await setup();
+  const request=await submitText(client,input);
+  await client.processInboundEnvelope(await sign(request.inner_id),true);
+  receipt.mockResolvedValueOnce({id:"other",sender_address:self,status:"delivered",queued_at_ms:1,expires_at_ms:2});
+  receipt.mockRejectedValueOnce(Error("offline"));
+  receipt.mockImplementationOnce(async(_id,_peer,_relay,signal)=>new Promise((_,reject)=>
+    signal!.addEventListener("abort",()=>reject(Error("timeout")),{once:true})));
+  for(const timeoutMs of [500,500,100]) {
+    expect(await readReply(client,input.wait_id,{timeoutMs})).toMatchObject({
+      reply_state:"replied",wait_outcome:"matched",delivery_status:"waiting",reason:"receipt_unavailable",
+    });
+  }
+  expect(await readReply(client,input.wait_id)).toMatchObject({reply_state:"replied",delivery_status:"delivered"});
+  expect(send).toHaveBeenCalledTimes(1);
+});
 
 tracked("only the first caller submits, including a reply before the POST result is lost",async()=>{
   const {send,sign,client,store,input,dir}=await setup();

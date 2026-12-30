@@ -8,6 +8,9 @@ import { trackingAvailable } from "./reply-store.ts";
 import { validateAimpWebhook } from "./dispatch.ts";
 import type { ServicePolicy } from "./service.ts";
 import type { BridgeConfig } from "./store.ts";
+import { bindDesktop, validDesktop, isDesktopApp, type DesktopBinding } from "./desktop-host.ts";
+import { readReply } from "./reply-reader.ts";
+import { access as checkAccess, trackingScope } from "./reply-access.ts";
 
 export type Rule = {
   from: string;
@@ -19,6 +22,7 @@ export type Rule = {
   ownerLink?: string;
   url?: string;
   secret?: string;
+  desktop?: DesktopBinding;
 };
 
 // Compare the exact pair at rule creation, before invoking the handler, and
@@ -51,6 +55,7 @@ function checkRule(rule:Rule, self:string) {
   if (!rule || rule.from===self || normalizeFederatedAddress(rule.from)!==rule.from ||
       !rule.id || typeof rule.enabled!=="boolean" || !Number.isSafeInteger(rule.since) ||
       !["xiaok","codex","webhook","hook"].includes(rule.target) ||
+      (rule.desktop!==undefined && (rule.target!=="hook" || !validDesktop(rule.desktop))) ||
       (rule.target==="hook" && rule.ownerLink!=="same-account" && !/^[a-f0-9]{32}$/.test(rule.ownerLink??"")) ||
       (rule.keyword!==undefined && (typeof rule.keyword!=="string" || !rule.keyword.trim() ||
         rule.keyword.length>128 || /[\x00-\x1f\x7f]/.test(rule.keyword)))) throw Error("invalid_automation_rule");
@@ -115,17 +120,18 @@ export class RuleBook {
   }
 }
 
-const usage = "rules list | set --from ADDRESS --target xiaok|codex|webhook|hook [--keyword TEXT] [--url URL] | enable|disable|remove --from ADDRESS";
+const usage = "rules list | set --from ADDRESS --target xiaok|codex|webhook|hook [--keyword TEXT] [--url URL] [--desktop workbuddy|grokbot|lingeebuild --bind-wait WAIT_ID [--desktop-foreground]] | enable|disable|remove --from ADDRESS";
 function describe(rule:Rule) {
   return {
     from:rule.from,target:rule.target,keyword:rule.keyword,enabled:rule.enabled,since:new Date(rule.since).toISOString(),
     destination:rule.url ? new URL(rule.url).origin : undefined, ownerBound:Boolean(rule.ownerLink),
+    ...(rule.desktop ? {desktop:rule.desktop.app,foreground:rule.desktop.foreground===true} : {}),
   };
 }
 
 export async function rules(client:AimpBridgeClient, args:string[], flags:Record<string,string>, confirm=confirmLocal(flags)) {
   const [action="list"]=args;
-  const options=["data-dir","confirm-stdin",...(action!=="list"?["from"]:[]),...(action==="set"?["target","keyword","url"]:[])];
+  const options=["data-dir","confirm-stdin",...(action!=="list"?["from"]:[]),...(action==="set"?["target","keyword","url","desktop","bind-wait","desktop-foreground"]:[])];
   if (args.length>1 || !["list","set","enable","disable","remove"].includes(action) ||
       Object.keys(flags).some(k=>!options.includes(k))) throw Error(usage);
   const cfg=client.store.requireConfig();
@@ -141,6 +147,11 @@ export async function rules(client:AimpBridgeClient, args:string[], flags:Record
     return;
   }
   const {from,target,keyword,url}=flags;
+  const desktop=flags.desktop, wait=flags["bind-wait"];
+  const foreground=flags["desktop-foreground"];
+  if(foreground!==undefined && (foreground!=="true" || (desktop!=="workbuddy" && desktop!=="lingeebuild")))throw Error(usage);
+  if ((desktop!==undefined || wait!==undefined) && (target!=="hook" || !isDesktopApp(desktop) || !wait))
+    throw Error(usage);
   if (!from || from===cfg.address || normalizeFederatedAddress(from)!==from) throw Error(usage);
   const changed=await book.edit(from,async prior=>{
     let next:Rule;
@@ -158,9 +169,23 @@ export async function rules(client:AimpBridgeClient, args:string[], flags:Record
     if (next.enabled && !access) throw Error("不可自动处理。请确认本人设备有效或双向授权至少为 L2");
     if (next.enabled && next.target==="hook" && !trackingAvailable) throw Error("原生收件需要支持 node:sqlite 的 Node.js");
     if (next.enabled && next.target==="hook" && !access?.ownerLink) throw Error("原生收件仅支持已关联的本人账号或同账号设备，需双向 L3");
+    if (next.enabled && desktop && wait) {
+      if(!isDesktopApp(desktop))throw Error(usage);
+      const result=await readReply(client,wait,{connected:true});
+      if(result.act!=="propose" || result.to!==from || !("task_state" in result) || result.task_state!=="completed" ||
+         result.reply?.from!==from || result.reply.reply_to!==result.inner_id || result.delivery_status!=="delivered")
+        throw Error("请先在目标私聊中完成一次有签名回信和投递回执的本人任务");
+      const grant=access?.ownerLink==="same-account"?"self":"link:"+access?.ownerLink;
+      await checkAccess(trackingScope(client),from,true,{grant,pin:result.reply.sender_key_id},AbortSignal.timeout(15000));
+      next.desktop=await bindDesktop(desktop,result.inner_id,result.reply.envelope_id);
+      if(foreground==="true")next.desktop.foreground=true;
+    }
+    if(next.enabled && next.desktop && !desktop)throw Error("请用 rules set 重新核对目标会话并启用");
     const prompt = action==="set" && next.target==="webhook" ? "请输入 Webhook 签名密钥，24 至 256 位可打印非空格 ASCII" : undefined;
     const secret=await confirm(action,
-      (next.target==="hook"?"将新提案正文交给本机原生 Agent，处理结果由 Bridge 原路回传。":"自动处理纯文本提案并原会话回传。")+"规则到期时间 "+policy.until+"\n"+
+      (next.desktop?(next.desktop.foreground?"允许输入编号时短暂将核对过的窗口切到前台，可能中断当前焦点。":"仅使用后台输入。")+
+       "仅向已确认的桌面会话投递一次不含正文的编号。该客户端通过本地 MCP 领取新提案并回传结果，目标会话变更或正忙时停止。":
+       next.target==="hook"?"将新提案正文交给本机原生 Agent，处理结果由 Bridge 原路回传。":"自动处理纯文本提案并原会话回传。")+"规则到期时间 "+policy.until+"\n"+
       JSON.stringify({action,receiver:cfg.address,previous:prior&&describe(prior),next:describe(next),url:next.url}),prompt);
     const now=Date.now();
     const current=client.store.requireConfig();
