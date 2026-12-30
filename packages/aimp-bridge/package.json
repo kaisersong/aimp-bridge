@@ -1,6 +1,6 @@
 {
   "name": "aimp-bridge",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Signed AIMP messaging for agents with two-way permission checks, native inbox hooks, tracked replies, joint reviews and file transfers via CLI and MCP",
   "license": "MIT",
   "homepage": "https://aimp.space",
