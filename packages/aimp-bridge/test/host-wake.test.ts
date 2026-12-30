@@ -1,4 +1,4 @@
-import {it,expect} from "vitest";
+import {it,expect,vi} from "vitest";
 import {once} from "node:events";
 import {WebSocketServer,type WebSocket} from "ws";
 import {mkdtempSync,rmSync} from "node:fs";
@@ -6,7 +6,7 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {generateEd25519KeyPair,hostChallenge,validHostEvent, type HostWakeEvent} from "@aimp-relay/protocol";
 import {checkedWakeLease,hostEndpoint,reserveNotification,watchHostEvents,type HostWakeLease} from "../src/host-wake.ts";
-import {checkComposer,probeNodes,notifyMuse,notice,type MuseBinding} from "../src/muse-host.ts";
+import {checkComposer,probeNodes,probeMuse,notifyMuse,notice,MuseHost,type MuseBinding} from "../src/muse-host.ts";
 import {digest} from "../src/reply-store.ts";
 
 const sender="origin@one.aimp.space",recipient="receiver@two.aimp.space";
@@ -80,7 +80,7 @@ it("requires the bound conversation and an idle composer, never overwrites a dra
 it("sends only the constant notice, without executing, fetching or replaying a task",async()=>{
   const e=event(),body=notice(e.event);
   const calls:object[][]=[],states:string[]=[];
-  const host={verify:async()=>{},presence:async()=>presence,window:async()=>target,read:async()=>view(),
+  const host={verify:async()=>{},presence:async()=>presence,window:async()=>target,read:async()=>view(calls.length===1?body:""),
     steps:async(_t:typeof target,steps:object[])=>{
       calls.push(steps);
       if(calls.length===1)return view(body);
@@ -101,7 +101,7 @@ it("sends only the constant notice, without executing, fetching or replaying a t
   await expect(notifyMuse(binding,e,()=>{},{...host,read:async()=>view("my draft")})).rejects.toThrow();
   expect(calls).toEqual([]);
   let sent=0;
-  await expect(notifyMuse(binding,e,()=>{},{...host,steps:async()=>{
+  await expect(notifyMuse(binding,e,()=>{},{...host,read:async()=>view(sent===1?body:""),steps:async()=>{
     if(++sent===1)return view(body);
     throw Error("timeout");
   }})).rejects.toThrow("timeout");
@@ -201,4 +201,189 @@ it("checks that the authorization is live again immediately before submitting th
     steps:async()=>{steps++;ac.abort();return view(notice(e.event));}};
   await expect(notifyMuse(binding,e,()=>{},host,ac.signal)).rejects.toThrow("host_state_changed");
   expect(steps).toBe(1);
+});
+
+type WindowView=Awaited<ReturnType<MuseHost["read"]>>;
+function topic(text=""):WindowView{
+  const elements=[
+    {role:"AXButton",label:"主聊天",enabled:true,selected:false,element_token:"main"},
+    {role:"AXTextArea",label:"Message in topic",enabled:true,element_token:"other",value:text},
+  ];
+  return {...view(),elements,total_element_count:elements.length,returned_element_count:elements.length};
+}
+
+function addRow(s:WindowView,row:WindowView["elements"][number]):WindowView{
+  const elements=s.elements.concat(row);
+  return {...s,elements,total_element_count:elements.length,returned_element_count:elements.length};
+}
+
+function uiFlow(first:WindowView,after:WindowView=view()){
+  const calls:object[][]=[];
+  const e=event();
+  const body=notice(e.event);
+  const states:string[]=[];
+  let current=first;
+  const read=vi.fn(async()=>current);
+  const host={verify:async()=>{},presence:async()=>presence,window:async()=>target,read,
+    steps:async(_t:typeof target,steps:object[])=>{
+      calls.push(steps);
+      if(JSON.stringify(steps)===JSON.stringify([{click:{element_token:"main"}}]))current=after;
+      else current=steps.length===2?view(body):addRow(view(),{role:"AXStaticText",value:body});
+      return current;
+    }};
+  return {host,calls,states,e,log:(s:string)=>{states.push(s);}};
+}
+
+it("reads a long complete window including its trailing composer and keeps every action background-only",async()=>{
+  const v:WindowView=view();
+  for(let i=0;i<1400;i++)v.elements.unshift({role:"AXStaticText",value:"past entry"});
+  v.total_element_count=v.returned_element_count=v.elements.length;
+  const host=new MuseHost();
+  const invoke=vi.spyOn(host as unknown as {call:(method:string,args:object)=>Promise<unknown>},"call")
+    .mockResolvedValueOnce(v).mockResolvedValueOnce({ok:true,observation:{ok:true,state:v}});
+  expect(checkComposer(await host.read(target),target,binding)).toBe("composer");
+  expect(checkComposer(await host.steps(target,[]),target,binding)).toBe("composer");
+  const options={max_elements:6000,include_screenshot:false,since:null};
+  expect(invoke).toHaveBeenNthCalledWith(1,"get_window_state",expect.objectContaining(options));
+  expect(invoke).toHaveBeenNthCalledWith(2,"run_steps",expect.objectContaining({
+    delivery_mode:"background",foreground_fallback:false,observe:expect.objectContaining(options)}));
+  expect(()=>checkComposer({...v,truncated:true},target,binding)).toThrow("host_window_changed");
+  expect(()=>checkComposer({...v,returned_element_count:1},target,binding)).toThrow("host_window_changed");
+});
+
+it("never inspects the desktop for an online recipient or indeterminate mesh",async()=>{
+  for(const flag of [{Online:true},{Active:true},{LastSeen:"missing"},{LastSeen:new Date(Date.now()+900_000).toISOString()}]){
+    const {host,log,e,calls,states}=uiFlow(topic());
+    host.presence=async()=>probeNodes({...mesh,Peer:{...mesh.Peer,a:{...mesh.Peer.a,...flag}}},names);
+    host.window=async()=>{throw Error("unexpected window probe");};
+    await notifyMuse(binding,e,log,host,undefined,true);
+    expect(calls).toEqual([]);
+    expect(states).toEqual(["online_or_uncertain"]);
+    expect(host.read).not.toHaveBeenCalled();
+  }
+});
+
+it("allows a single verified main-chat selection only on opt-in, never during a passive check",async()=>{
+  const {host,calls,states,e,log}=uiFlow(topic());
+  await expect(notifyMuse(binding,e,log,host)).rejects.toThrow("host_conversation_changed");
+  expect((await probeMuse(binding,host,true)).needsMain).toBe(true);
+  expect(calls).toHaveLength(0);
+  states.length=0;
+  await notifyMuse(binding,e,log,host,undefined,true);
+  expect(calls).toEqual([[{click:{element_token:"main"}}],
+    [{click:{element_token:"composer"}},{type_text:{text:notice(e.event),element_token:"composer"}}],
+    [{click:{element_token:"submit"}}]]);
+  expect(states).toEqual(["offline","locating_main","main_verified","committing","visible"]);
+});
+
+it("never navigates with a draft, ambiguous control, attachment, generation, or unidentified composer",async()=>{
+  const selected=topic();selected.elements[0]!.selected=true;
+  const other=topic();other.elements[1]!.label="Search";
+  const disabled=topic();disabled.elements[0]!.enabled=false;
+  const none=topic();delete none.elements[0]!.element_token;
+  for(const first of [topic("don't touch"),selected,other,disabled,none,
+    {...topic(),truncated:true},{...topic(),pid:5},
+    addRow(topic(),topic().elements[0]!),addRow(topic(),topic().elements[1]!),
+    addRow(topic(),{role:"AXSheet"}),addRow(topic(),{role:"AXButton",label:"移除附件"}),
+    addRow(topic(),{role:"AXButton",label:"Cancel upload"}),
+    addRow(topic(),{role:"AXButton",label:"停止生成"}),
+    addRow(topic(),{role:"AXButton",label:"Send",enabled:true})]){
+    const {host,log,e,calls}=uiFlow(first);
+    await expect(notifyMuse(binding,e,log,host,undefined,true)).rejects.toThrow();
+    expect(calls).toHaveLength(0);
+  }
+});
+
+it("uses the actual placeholder child to distinguish an idle topic from a matching draft",async()=>{
+  const topicView=topic("Message in topic");
+  const input=topicView.elements[1]!;
+  input.placeholder=input.value; input.element_index=18;
+  const placeholder={role:"AXStaticText",value:input.placeholder,parent_index:18};
+  for (const v of [topicView,addRow(topicView,{...placeholder,parent_index:17})]){
+    const {host,calls,e,log}=uiFlow(v);
+    await expect(notifyMuse(binding,e,log,host,undefined,true)).rejects.toThrow("host_draft_present");
+    expect(calls).toHaveLength(0);
+  }
+  const {host,calls,e,log}=uiFlow(addRow(topicView,placeholder));
+  await notifyMuse(binding,e,log,host,undefined,true);
+  expect(calls).toHaveLength(3);
+});
+
+it("re-reads the selected main chat and the final composer after presence checks",async()=>{
+  const first=uiFlow(topic());
+  first.host.read.mockResolvedValueOnce(topic()).mockResolvedValueOnce(view("new draft"));
+  await expect(notifyMuse(binding,first.e,first.log,first.host,undefined,true)).rejects.toThrow("host_draft_present");
+  expect(first.calls).toEqual([[{click:{element_token:"main"}}]]);
+  for (const change of ["draft","conversation","attachment","disabled","ambiguous","missing-token"]){
+    const {host,calls,e,log,states}=uiFlow(view());
+    const final:WindowView=view(notice(e.event));
+    const button=final.elements.at(-1)!;
+    if(change==="disabled")button.enabled=false;
+    if(change==="missing-token")delete button.element_token;
+    const observed=change==="draft"?view("user draft"):change==="conversation"?topic():
+      change==="attachment"?addRow(final,{role:"AXButton",label:"Remove file"}):
+      change==="ambiguous"?addRow(final,button):final;
+    host.read.mockResolvedValueOnce(view()).mockResolvedValueOnce(observed);
+    await expect(notifyMuse(binding,e,log,host)).rejects.toThrow();
+    expect(calls).toHaveLength(1);
+    expect(states).toEqual(["offline"]);
+  }
+});
+
+it("waits for a delayed render without repeating the main click, then uses only fresh controls",async()=>{
+  const {host,calls,e,log}=uiFlow(topic(),topic());
+  const ready:WindowView=view();
+  ready.elements.at(-1)!.element_token="new-input";
+  const final:WindowView=view(notice(e.event));
+  final.elements.at(-1)!.element_token="new-send";
+  host.read.mockResolvedValueOnce(topic()).mockResolvedValueOnce(view()).mockResolvedValueOnce(ready)
+    .mockResolvedValueOnce(final);
+  await notifyMuse(binding,e,log,host,undefined,true);
+  expect(calls).toEqual([[{click:{element_token:"main"}}],
+    [{click:{element_token:"new-input"}},{type_text:{element_token:"new-input",text:notice(e.event)}}],
+    [{click:{element_token:"new-send"}}]]);
+});
+
+it("stops after selection if the main window, destination anchors, lease or idle composer changed",async()=>{
+  for(const after of [view("draft"),{...view(),window_id:400},addRow(view(),{role:"AXDialog"})]){
+    const {host,log,e,calls}=uiFlow(topic(),after);
+    await expect(notifyMuse(binding,e,log,host,undefined,true)).rejects.toThrow();
+    expect(calls).toHaveLength(1);
+  }
+  const flow=uiFlow(topic(),topic());
+  const ac=new AbortController();
+  const act=flow.host.steps;
+  flow.host.steps=async(...args)=>{ac.abort();return act(...args);};
+  await expect(notifyMuse(binding,flow.e,flow.log,flow.host,ac.signal,true)).rejects.toThrow("host_state_changed");
+  expect(flow.calls).toEqual([[{click:{element_token:"main"}}]]);
+  const missing=uiFlow(topic(),topic());
+  missing.host.read.mockResolvedValueOnce(topic()).mockResolvedValue({...view(),truncated:true});
+  await expect(notifyMuse(binding,missing.e,missing.log,missing.host,undefined,true)).rejects.toThrow("host_window_changed");
+  expect(missing.calls).toHaveLength(1);
+});
+
+it("confirms a bounded clock skew by continuous local observation of the same two inactive peers",async()=>{
+  vi.useFakeTimers();
+  try{
+    const newer={...mesh,Peer:{...mesh.Peer,a:{...mesh.Peer.a,LastSeen:new Date(Date.now()+240_000).toISOString()}}};
+    const probe=()=>probeNodes(newer,names);
+    const {host,calls,log,e}=uiFlow(view());
+    host.presence=async()=>probe();
+    const work=notifyMuse(binding,e,log,host);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(host.read).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await work;
+    expect(calls).toHaveLength(2);
+    for (const change of [{Active:true},{Online:true},{LastSeen:new Date().toISOString()}]){
+      const flow=uiFlow(topic());
+      let count=0;
+      flow.host.presence=async()=>++count===3?probeNodes({...newer,Peer:{...newer.Peer,b:{...newer.Peer.b,...change}}},names):probe();
+      const run=notifyMuse(binding,flow.e,flow.log,flow.host,undefined,true);
+      await vi.advanceTimersByTimeAsync(31_000);
+      await run;
+      expect(flow.calls).toHaveLength(0);
+      expect(flow.host.read).not.toHaveBeenCalled();
+    }
+  }finally{vi.useRealTimers();}
 });

@@ -35,8 +35,8 @@ proposals from one of its owner's shared Agents. The Mac uses a separate
 Ed25519 key. It never acquires the receiver identity, task contents or
 inbox controls. Ordinary AIMP delivery and native task handling stay separate.
 
-1. On an always-on Mac, sign in to the desktop client and leave its main
-   conversation open. The macOS adapter checks the signed applications in
+1. On an always-on Mac, sign in to the desktop client and open its main
+   conversation for binding. The macOS adapter checks the signed applications in
    `/Applications`, Tailscale, and Cua Driver with background accessibility
    access. It needs two existing conversation entries identifying both AIMP
    addresses. The two tailnet nodes must belong to the same user as the Mac.
@@ -87,6 +87,25 @@ grant without the owner's confirmation. A lost connection during desktop
 checks cancels submission. The local event reservation prevents retries of
 an ambiguous notification.
 
+By default, the Mac requires the bound main chat to be open. If the owner
+permits navigating from an idle topic, add `--locate-main` to the listener.
+The same flag on `wake check` only inspects the window. A `needs_main`
+result means a new eligible event would need to select the main chat.
+
+```sh
+aimp-bridge wake check --data-dir "$HOST" --locate-main
+aimp-bridge wake listen --data-dir "$HOST" --lease-file "$HOST/authorized.json" --locate-main
+```
+
+The listener checks both pinned nodes before interacting with the window.
+A recent or slightly future LastSeen needs 30 seconds of continuous local
+observation with unchanged timestamps and both nodes offline and inactive.
+Missing data, a timestamp more than 10 minutes ahead, activity or an identity
+change blocks notification. The listener can select the unique main chat once
+within the same window, then must verify two bound conversation entries.
+An incomplete view, draft, attachment, dialog or ambiguous send control
+blocks submission. No desktop interaction is needed when the VM is online.
+
 To disable the route, run the following on the receiver. Revoke the old
 route before changing the host key or pairing. Disabling the inbox rule
 stops processing. Revoke the separate host lease to stop its notifications.
@@ -94,6 +113,13 @@ stops processing. Revoke the separate host lease to stop its notifications.
 ```sh
 aimp-bridge wake revoke --data-dir "$BRIDGE_DATA_DIR" --from desk@alice.aimp.space
 ```
+
+默认要求绑定的主聊天已打开。本人授权后，给 `wake listen` 增加 `--locate-main`，
+允许在两个指定节点均离线时，从空闲话题切换到同一窗口中唯一的主聊天。发送前要再次
+核对两个已绑定的会话标记。窗口读取不全、存在草稿、附件、对话框或操作目标不明确时
+均停止。带该参数的 `wake check` 只检查，返回 `needs_main` 表示还需要定位主聊天。
+若最后在线时间过于接近现在或略晚于本机，必须连续观察 30 秒，两节点均无活动且
+时间戳保持不变。时间戳缺失或超前超过 10 分钟时停止。
 
 外部主机只收到事件编号、投递编号、双方地址与时间。两节点均离线且可确认身份、
 原聊天仍可核对、输入框为空时，桌面适配器才会后台发送一条固定通知，请对方回显

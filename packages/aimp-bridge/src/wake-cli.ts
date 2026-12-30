@@ -11,7 +11,7 @@ type Registration={provider:"muse-mac";relay:string;binding:MuseBinding;keys:Ser
 const usage="wake init|check|listen|authorize|revoke --data-dir DIR";
 const known:Record<string,string[]>={
   init:["from","to","relay","provider","vm","companion","confirm-stdin"],
-  check:[],listen:["once","lease-file"],authorize:["from","host-key","confirm-stdin"],revoke:["from","confirm-stdin"],
+  check:["locate-main"],listen:["once","lease-file","locate-main"],authorize:["from","host-key","confirm-stdin"],revoke:["from","confirm-stdin"],
 };
 function privatePath(path:string,dir=false){
   const stat=lstatSync(path);
@@ -23,7 +23,7 @@ export async function wakeCli(client:AimpBridgeClient,args:string[],flags:Record
   const action=args[0]??"",dir=client.store.dataDir;
   if(args.length!==1 || !Object.hasOwn(known,action) || !isAbsolute(flags["data-dir"]??"") ||
     Object.keys(flags).some(k=>k!=="data-dir"&&!known[action]!.includes(k)) ||
-    ["once","confirm-stdin"].some(k=>flags[k]!==undefined && flags[k]!=="true"))throw Error(usage);
+    ["once","confirm-stdin","locate-main"].some(k=>flags[k]!==undefined && flags[k]!=="true"))throw Error(usage);
   if(!trackingAvailable)throw Error("host_sqlite_required");
   if(action==="authorize"||action==="revoke"){
     console.log(JSON.stringify(await changeHostWake(client,action,flags)));return;
@@ -52,8 +52,8 @@ export async function wakeCli(client:AimpBridgeClient,args:string[],flags:Record
   const {sender,recipient}=binding;
   hostEndpoint({sender,recipient,relay});
   if(action==="check"){
-    const {presence}=await probeMuse(binding);
-    console.log(JSON.stringify({state:"ready",sender,recipient,relay,offline:presence.offline,
+    const {presence,needsMain}=await probeMuse(binding,undefined,flags["locate-main"]==="true");
+    console.log(JSON.stringify({state:needsMain?"needs_main":"ready",sender,recipient,relay,offline:presence.offline,
       host_key:keys.publicKeyB64,fingerprint:keys.keyFingerprint}));return;
   }
   const leasePath=flags["lease-file"];
@@ -83,7 +83,7 @@ export async function wakeCli(client:AimpBridgeClient,args:string[],flags:Record
         if(!reserveNotification(dir,e))return;
         const record=(state:string,extra?:object)=>log(state,{event:e.event,message:e.message,...extra});
         record("issued",{queued:e.queued,issued:e.issued,expires:e.expires});
-        try{ await notifyMuse(binding,e,record,undefined,live); }
+        try{ await notifyMuse(binding,e,record,undefined,live,flags["locate-main"]==="true"); }
         catch(err){
           const code=err instanceof Error && /^host_[a-z_]+$/.test(err.message)?err.message:"host_provider_failed";
           record("stopped",{code});
