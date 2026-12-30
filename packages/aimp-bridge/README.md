@@ -106,6 +106,26 @@ within the same window, then must verify two bound conversation entries.
 An incomplete view, draft, attachment, dialog or ambiguous send control
 blocks submission. No desktop interaction is needed when the VM is online.
 
+When the desktop no longer loads the original entries, the owner can instead
+pin two previously sent notices in the **current** main chat. First verify
+that both original user messages are visible in order. The read-only command
+below checks the exact Chinese user-message labels, local reservations and
+successful submissions under the same host binding and lease. It prints a
+single `notice_pin` fingerprint. Review it once and keep that literal value
+in the listener configuration. Never recalculate it on startup.
+
+```sh
+aimp-bridge wake notice-pin --data-dir "$HOST" --lease-file "$HOST/authorized.json"
+aimp-bridge wake check --data-dir "$HOST" --lease-file "$HOST/authorized.json" --notice-pin "$PIN"
+aimp-bridge wake listen --data-dir "$HOST" --lease-file "$HOST/authorized.json" --notice-pin "$PIN"
+```
+
+This mode excludes `--locate-main`. It never scrolls, changes chats or sends
+probe messages. Both records must still exist and both messages must still
+match before sending. Missing evidence (including a pruned reservation),
+an edited lease or changed device requires a new owner review. The lease's
+`not_before` restriction on incoming tasks remains in force.
+
 To disable the route, run the following on the receiver. Revoke the old
 route before changing the host key or pairing. Disabling the inbox rule
 stops processing. Revoke the separate host lease to stop its notifications.
@@ -736,6 +756,130 @@ Stop the external foreground process through its supervisor.
 原生收件只向宿主提供待处理事件编号。宿主领取时核对本人关联、双向 L3、
 签名和当前设备，处理完成后通过标准输入交回纯文本。Bridge 复核授权，
 按原线程和原提案回传。自动收件与本人关联需要分别确认。
+
+#### Desktop task handoff / 桌面客户端自动收件
+
+On macOS, check `capabilities --json` for `desktop_hook_v1`. Use a separate
+enrolled profile for each app. Keep its rules-only login receiver running.
+The machine must have the signed CuaDriver helper and an unlocked session.
+Use the following stdio arguments for the app's existing local MCP connector.
+Supported values are `workbuddy`, `grokbot` (main Bot private chat), and
+`lingeebuild` (Build development session). These adapters check the Chinese
+desktop controls and fail closed if the UI changes.
+
+```sh
+aimp-bridge mcp --desktop workbuddy --data-dir "$PROFILE"
+# First finish one tracked proposal to this peer in the intended private chat.
+# Keep its original inner ID and the signed reply's envelope ID visible.
+aimp-bridge rules set --from desk@alice.aimp.space --target hook \
+  --desktop workbuddy --bind-wait "$WAIT_ID" --data-dir "$PROFILE"
+aimp-bridge rules list --data-dir "$PROFILE"
+# To stop the handoff, disable this rule. Rebind explicitly before using it again.
+aimp-bridge rules disable --from desk@alice.aimp.space --data-dir "$PROFILE"
+```
+
+Once a single KTeam assistant has an active desktop binding, try asking
+“帮我问问小K，新用户应该先看到哪条提示？” in the client. In desktop mode
+`aimp_list_contacts` reports this route as `desktop_assistant`. For a user
+request to delegate, `aimp_send` accepts `to="小K"`, `act="propose"`
+and a plain text `body`. It checks the current owner relationship and both
+L3 grants before sending. A missing or ambiguous binding stops this shortcut.
+An unrelated account named `xiaok` does not qualify.
+
+After a Bridge upgrade, check the tool descriptions **in the desktop client**.
+Some clients cache the tool list and keep an old server process running. If
+`aimp_send` does not mention 小K, refresh just the local AIMP connector before
+starting a new conversation. No shell access or additional workspace
+permissions are needed for delegation. If the previous request might already
+have been submitted, check its original wait instead of submitting it again.
+
+For clients with a local skill installer, the npm package includes
+`skills/aimp-desktop/SKILL.md`. Import the `aimp-desktop` directory to help
+the client recognize natural-language delegation and follow-ups. It uses
+the existing desktop MCP binding and grants no permissions.
+
+The shortcut creates a tracked request by default, waits up to 20 seconds,
+and returns the wait ID. Continue pending work with `aimp_status` and this
+ID. An identical automatic submission for the same binding reuses a pending
+request or one created in the past five minutes. Use an explicit fresh
+`wait_id` only for an intentionally distinct request.
+
+Only new, signed, tracked text proposals from that same-account or linked
+two-way L3 peer are eligible. The receiver verifies the running app, window
+and two signed conversation references. It stops on a draft, attachment,
+busy or ambiguous state. It never launches an app, navigates to another chat,
+approves a permission dialog or retries a possibly submitted notification.
+A blocked handoff or an unanswered 30-minute claim can produce one fixed
+failure notice if the original authority and task are still valid.
+
+Background input is the default. Some embedded editors accept a value
+without enabling Send. For WorkBuddy and Build only, an owner may add
+`--desktop-foreground` when explicitly setting the rule. This lets the
+driver briefly focus the verified window during entry. It waits for a
+minute without keyboard or pointer activity before its first attempt,
+within the existing claim deadline. The driver measures only that window in memory and checks
+the composer bounds. The receiver rechecks the exact text, conversation,
+permission and enabled button before one background click. A failed edit
+never triggers a second edit or a fallback to another window.
+
+The notification contains a random task number and fixed instructions.
+The client uses `aimp_inbox` with only `task_id` to claim the fenced text
+once, then `aimp_send` with exactly `task_id`, `to` equal to the returned
+`from`, `act=deliver` and a plain `body`. The receiver fixes the thread and
+original reference. The trusted `reply_with.arguments` in the claim already
+contains the three routing fields. Copy them unchanged and add only the
+answer as `body`. If the client hides `task_id`, stop and refresh the connector
+before a future task. In desktop mode a bare `deliver` is rejected before
+signing. Ordinary signed replies to other messages still require their
+verified `reply_to`. The Bridge never guesses a task from the recipient,
+message text, or most recent conversation.
+`accepted_for_delivery` confirms local persistence.
+Check the actual Relay receipt and the original wait to verify the return.
+The text and model answer are visible to the selected app and its provider.
+Only enable this for a trusted account and a dedicated text-only conversation.
+
+在指定私聊完成一条可追踪提案后，使用该会话的等待编号绑定桌面规则。
+收件服务只向已打开并核对过的会话发一次编号通知。客户端通过本机 MCP
+领取纯文本任务并填写结果。请保持客户端登录、目标会话可见且输入框为空。
+若界面切换、旧记录已滚出可读范围、正在生成或需要用户批准，自动处理会停止。
+任务正文将交给选定的客户端和模型服务，请仅在可信的专用会话中启用。
+默认只在后台输入。若 WorkBuddy 或灵基 Build 拒绝后台输入，可在设置规则时
+加上 `--desktop-foreground` 并单独确认。输入编号时会短暂切换到核对过的
+窗口。键鼠连续空闲一分钟后才会尝试，任务原有的截止时间不变。
+发送前会再次核对会话、权限、完整草稿和发送按钮。
+需要关闭此选项时，省略该参数重新绑定原会话。
+
+更新 Bridge 后，在客户端里核对 `aimp_send` 的说明是否已经出现“小K”。
+若仍是旧说明，在灵基 Build 的「设置 → 开发配置 → MCP」中找到本机 AIMP，
+选择「刷新工具」。委托小K无需运行本机命令或增开工作区权限。
+如果之前的任务可能已经发出，请先查原任务进度，避免重复派单。
+
+领取结果的 `reply_with.arguments` 已包含任务编号、收件地址和交付动作。
+原样保留这三个字段，只添加答案 `body`。桌面模式会拒绝没有任务编号
+或有效原始引用的交付，避免把答案当新消息发到另一条会话。
+如果工具未显示 `task_id`，停止操作，在下次委托前刷新本机连接器。
+
+支持本地技能的客户端可从 Bridge 包导入 `skills/aimp-desktop` 目录。
+该技能负责识别委托和追问，沿用已绑定的联系人和现有权限。
+
+#### Failed tasks and delivery receipts / 任务失败与投递回执
+
+`reply_state=replied` identifies a signed answer to the exact request.
+For tracked proposals inspect `task_state` separately. A supported receiver
+can return `failed` and one of `input_rejected`, `timeout`, `invalid_result`
+or `unavailable` in `failure_code`. A normal signed delivery reports
+`completed`. Legacy text alone carries no machine-readable failure signal.
+After matching a signed reply, the Bridge spends up to 2.5 additional
+seconds checking the sender receipt, with one follow-up if the Relay still
+reports waiting. Caller cancellation still applies. A slow receipt never
+discards a verified answer. A running receiver reconciles later receipts
+for indexed replies without submitting another proposal.
+
+收到签名回信、任务处理成功和消息已投递是三种不同的状态。处理失败时，
+原等待自动结束，发件端可读取 `task_state=failed` 和 `failure_code`。
+通知只包含固定说明，不含模型诊断、原提案或部分答案。匹配回信后会额外用
+最多 2.5 秒核实投递回执，仍显示等待时在这段时间内再查一次。调用方可取消。
+回执延迟时保留已核验的回信，常驻服务会续查，也可用原 `wait_id` 查询，勿重发。
 
 #### Restoring an external receiver on a rebuilt Linux guest
 

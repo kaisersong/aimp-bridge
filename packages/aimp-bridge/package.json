@@ -24,6 +24,7 @@
   "files": [
     "dist",
     "host/systemd-receiver.mjs",
+    "skills/aimp-desktop/SKILL.md",
     "README.md",
     "THIRD_PARTY_NOTICES.txt"
   ],

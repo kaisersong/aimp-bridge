@@ -1,6 +1,7 @@
 import type { DowngradedInboundMessage } from "@aimp-relay/protocol";
 import { sanitizeInboundAct, wrapDowngradedInbound } from "./security.ts";
-import { safeId } from "./reply-wire.ts";
+import { plainLetter, safeId } from "./reply-wire.ts";
+import { readFailure, type TaskFailure } from "./task-failure.ts";
 
 /**
  * RL-15 isolated MCP Event payload pushed to stdio / SSE subscribers.
@@ -12,6 +13,8 @@ export interface AimpMcpEventPayload {
   thread_id?: string;
   inner_id: string | null;
   reply_to: string | null;
+  task_state?: "failed";
+  failure_code?: TaskFailure;
   from: string;
   to: string;
   sender_key_id: string;
@@ -28,7 +31,10 @@ export interface AimpMcpEventPayload {
 }
 
 export function formatInboxEntry(msg: DowngradedInboundMessage): Omit<AimpMcpEventPayload, "event_id" | "replay"> {
+  const failure = msg.inner.act==="deliver" && msg.inner.reply_to && plainLetter(msg.outer,true)
+    ? readFailure(msg.inner.id,msg.inner.body) : undefined;
   return {
+    ...(failure ? {task_state:"failed" as const, failure_code:failure} : {}),
     envelope_id: msg.envelopeId,
     inner_id: safeId(msg.inner.id) ? msg.inner.id : null,
     reply_to: safeId(msg.inner.reply_to) ? msg.inner.reply_to : null,

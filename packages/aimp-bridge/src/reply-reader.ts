@@ -1,5 +1,6 @@
-import { readFileSync,watchFile,unwatchFile } from "node:fs";
+import { existsSync,readFileSync,watchFile,unwatchFile } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { downgradeInboundMessage, isSameOwner, verifyRelayEnvelope,
   type RelayEnvelope, type DeliveryStatus, type DowngradedInboundMessage } from "@aimp-relay/protocol";
 import type { AimpBridgeClient } from "./client.ts";
@@ -8,6 +9,7 @@ import { access, checkWait, NoAccess, trackingScope, type Scope } from "./reply-
 import type { WaitRecord } from "./reply-store.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { plainLetter, responseAct } from "./reply-wire.ts";
+import { readFailure } from "./task-failure.ts";
 
 export type WaitOptions = {
   timeoutMs?: number; signal?: AbortSignal; relayUrl?: string;
@@ -39,10 +41,13 @@ export function rememberReply(client: AimpBridgeClient, e: RelayEnvelope, relay:
 
 function view(r: WaitRecord, outcome: Outcome, reply?: ReturnType<typeof formatInboxEntry>, issue?: string) {
   return {
-    id:r.id ?? null, status:r.status ?? null, to:r.peer, act:r.act,
+    id:r.id ?? null, status:r.delivery ?? r.status ?? null, to:r.peer, act:r.act,
     inner_id:r.request, thread_id:r.thread, reply_to:null, wait_id:r.wait,
     submission:r.submission, delivery_status:r.delivery ?? null, observed_at:r.observed ?? null,
     reply_state:r.state, wait_outcome:outcome, resent:false,
+    ...(reply && r.state==="replied" && r.act==="propose" ?
+      (reply.failure_code ? {task_state:"failed" as const,failure_code:reply.failure_code} :
+        {task_state:"completed" as const}) : {}),
     ...(r.reason || issue ? {reason:r.reason ?? issue} : {}), ...(reply ? {reply} : {}),
   };
 }
@@ -71,6 +76,7 @@ async function resolveMatch(ctx: Scope, r: WaitRecord, signal: AbortSignal) {
       if (active.state !== "pending" || (active.match && active.match.sig !== e.sig)) return;
       active.match = {sig:e.sig,hash:e.payload_hash,envelope:e.id!};
       active.state = "replied";
+      active.failure = readFailure(e.payload.id,e.payload.body);
     });
     if (updated.state !== "replied" || updated.match?.sig !== e.sig) return;
     r = updated;
@@ -80,7 +86,7 @@ async function resolveMatch(ctx: Scope, r: WaitRecord, signal: AbortSignal) {
     recipientAddress:r.self,signatureVerified:true,keyPinned:true,
     isFriend:!isSameOwner(r.self,r.peer),receivedAt:item.receivedAt,
   });
-  return view(r, "matched", formatInboxEntry(verified));
+  return formatInboxEntry(verified);
 }
 
 // One foreground catch-up per device, irrespective of the number of waiters. Only
@@ -117,7 +123,8 @@ async function receipt(ctx: Scope, r: WaitRecord, signal:AbortSignal) {
   if (!r.id || r.delivery === "delivered" || r.delivery === "expired") return;
   const receipt = await ctx.client.getMessageStatus(r.id,r.peer,ctx.relay,signal,ctx.check);
   if (receipt.id !== r.id || receipt.sender_address !== r.self ||
-      ("recipient" in receipt && receipt.recipient!==r.peer) || !deliveryStatus(receipt.status)) return;
+      ("recipient" in receipt && receipt.recipient!==r.peer) || !deliveryStatus(receipt.status))
+    throw Error("receipt_mismatch");
   ctx.current();
   ctx.db.read(r.wait, active => {
     if (active.delivery === "delivered" || active.delivery === "expired") return;
@@ -125,6 +132,30 @@ async function receipt(ctx: Scope, r: WaitRecord, signal:AbortSignal) {
     active.delivery=receipt.status;
     if(receipt.status==="expired" && active.state==="pending" && !active.match){active.state="closed";active.reason="expired";}
   });
+}
+
+// The reply deadline stops waiting for an answer. Once verified, give the
+// sender receipt a separate bounded budget, still cancellable by the caller.
+// A receiver can return its answer before its ACK has reached the Relay.
+async function matchedReceipt(ctx:Scope,id:string,cancel?:AbortSignal) {
+  const row=ctx.db.read(id);
+  if(!row.id || row.delivery==="delivered" || row.delivery==="expired")return;
+  const limit=AbortSignal.timeout(2500);
+  const signal=cancel?AbortSignal.any([cancel,limit]):limit;
+  try {
+    signal.throwIfAborted();
+    await receipt(ctx,row,signal);
+    if(ctx.db.read(id).delivery==="waiting"){
+      await delay(200,undefined,{signal});
+      ctx.current();
+      await receipt(ctx,ctx.db.read(id),signal);
+    }
+  }catch{
+    // Never manufacture delivery from a reply or lose the verified result
+    // when a receipt is unavailable. A later observation may reconcile it.
+    const delivery=ctx.db.read(id).delivery;
+    if(delivery!=="delivered" && delivery!=="expired")return "receipt_unavailable";
+  }
 }
 
 function hasService(ctx:Scope){
@@ -157,6 +188,14 @@ function observe(path:string,signal:AbortSignal,enabled:boolean){
   };
 }
 
+// Process one already-indexed reply per poll. Never fetch or acknowledge
+// messages on behalf of another receiver or retry a submission here.
+export async function reconcileMatch(client:AimpBridgeClient) {
+  if (!existsSync(join(client.store.dataDir,"reply-index.sqlite"))) return;
+  const id=trackingScope(client).db.dueMatch();
+  if (id) return readReply(client,id,{connected:true});
+}
+
 export async function readReply(client: AimpBridgeClient, id: string, opts: WaitOptions = {}) {
   checkWait(id);
   const timeout=opts.timeoutMs ?? 0;
@@ -177,7 +216,7 @@ export async function readReply(client: AimpBridgeClient, id: string, opts: Wait
       let r=ctx.db.read(id);
       if(signal.aborted)return stopped();
       if(r.state==="closed" || r.state==="blocked")return view(r,"stopped");
-      if(first&&!opts.initial&&r.delivery!=="delivered"){
+      if(first&&!opts.initial&&!r.match&&r.delivery!=="delivered"){
         await receipt(ctx,r,signal).catch(()=>{issue="receipt_unavailable";});
         if(signal.aborted)return stopped();
         r=ctx.db.read(id);
@@ -187,14 +226,17 @@ export async function readReply(client: AimpBridgeClient, id: string, opts: Wait
         nextScan=Date.now()+4000;
         try{
           const answer=await resolveMatch(ctx,r,signal);
-          if(signal.aborted)return stopped();
+          if(opts.signal?.aborted || (!answer && signal.aborted))return stopped();
           if(answer){
             // A crash between inbox fsync and index commit left an unacknowledged
             // copy. Reconcile the verified original, never issue an ACK by ID alone.
             if(!activeReceiver&&!r.match){
               try{await catchUp(ctx,signal);}catch{/* The next receiver scan can repair the ACK. */}
             }
-            return answer;
+            const problem=await matchedReceipt(ctx,id,opts.signal);
+            ctx.current();
+            if(opts.signal?.aborted)return stopped();
+            return view(ctx.db.read(id),"matched",answer,problem);
           }
           if(first&&!opts.initial&&r.state==="pending")await access(ctx,r.peer,r.act==="propose",r,signal);
         }catch(e){

@@ -7,7 +7,8 @@ import {join} from "node:path";
 import {generateEd25519KeyPair,hostChallenge,validHostEvent, type HostWakeEvent} from "@aimp-relay/protocol";
 import {checkedWakeLease,hostEndpoint,reserveNotification,watchHostEvents,type HostWakeLease} from "../src/host-wake.ts";
 import {checkComposer,probeNodes,probeMuse,notifyMuse,notice,MuseHost,type MuseBinding} from "../src/muse-host.ts";
-import {digest} from "../src/reply-store.ts";
+import {digest,locked} from "../src/reply-store.ts";
+import {noticePair,type NoticePair} from "../src/notice-pin.ts";
 
 const sender="origin@one.aimp.space",recipient="receiver@two.aimp.space";
 const event=():HostWakeEvent=>{
@@ -204,6 +205,94 @@ it("checks that the authorization is live again immediately before submitting th
 });
 
 type WindowView=Awaited<ReturnType<MuseHost["read"]>>;
+const pinned:NoticePair={pin:"a".repeat(64),events:["wake_"+"c".repeat(32),"wake_"+"d".repeat(32)]};
+function recent(value=""):WindowView{
+  const rows=[{role:"AXWebArea",element_index:0},{role:"AXButton",label:"主聊天",element_index:1},
+    ...pinned.events.map((id,i)=>({role:"AXStaticText",element_index:2+i,parent_index:0,value:"用户消息："+notice(id)})),
+    {role:"AXTextArea",label:"消息",value,enabled:true,element_index:4,parent_index:0,element_token:"composer"},
+    ...(value?[{role:"AXButton",label:"发送消息",element_token:"submit",enabled:true}]:[])];
+  return {...view(),elements:rows,total_element_count:rows.length,returned_element_count:rows.length};
+}
+
+it("accepts two exact original user notices only in the open main conversation",async()=>{
+  const check=(s:WindowView)=>checkComposer(s,target,binding,undefined,pinned);
+  expect(check(recent())).toBe("composer");
+  expect(()=>checkComposer(recent(),target,binding)).toThrow();
+  expect(()=>check(view())).toThrow();
+  expect(()=>check(recent("unfinished"))).toThrow();
+  const original=recent().elements[2]!;
+  for(const patch of [{value:original.value+" "},{value:original.value!.replace("用户","助手")},
+    {value:notice(pinned.events[0])},{value:recent().elements[3]!.value},{parent_index:4},{parent_index:9},
+    {role:"AXGroup"},{element_index:5},{element_index:3}]){
+    const s=recent();Object.assign(s.elements[2]!,patch);
+    expect(()=>check(s)).toThrow();
+  }
+  for(const s of [addRow(recent(),original),addRow(recent(),{role:"AXButton",label:"主聊天"}),
+    addRow(recent(),{role:"AXButton",label:"停止生成"}),addRow(recent(),{role:"AXButton",label:"移除附件"})])
+    expect(()=>check(s)).toThrow();
+  const host=uiFlow(topic());
+  await expect(probeMuse(binding,host.host,true,pinned)).rejects.toThrow("host_notice_navigation_forbidden");
+  await expect(notifyMuse(binding,event(),()=>{},host.host,undefined,true,()=>pinned)).rejects.toThrow();
+  expect(host.calls).toHaveLength(0);
+});
+
+it("rechecks the two notices and the local proof before the one irreversible click",async()=>{
+  const e=event(),body=notice(e.event);
+  for(const fault of ["lostRow","revoked","none"]){
+    const calls:object[][]=[];
+    const host={verify:async()=>{},presence:async()=>presence,window:async()=>target,
+      read:async()=>!calls.length?recent():fault==="lostRow"?view(body):recent(body),
+      steps:async(_t:typeof target,actions:object[])=>{
+        calls.push(actions);
+        return calls.length===1?recent(body):addRow(recent(),{role:"AXStaticText",value:"用户消息："+body});
+      }};
+    let checked=0;
+    const operation=notifyMuse(binding,e,()=>{},host,undefined,false,()=>{
+      if(++checked===3 && fault==="revoked")throw Error("host_notice_proof_unavailable");
+      return pinned;
+    });
+    if(fault==="none"){await operation;expect(calls[1]).toEqual([{click:{element_token:"submit"}}]);}
+    else{await expect(operation).rejects.toThrow();expect(calls).toHaveLength(1);}
+    expect(checked).toBe(3);
+  }
+});
+
+it("pins the same two successful and reserved events across restarts, never rotates or crosses a lease",()=>{
+  const dir=mkdtempSync(join(tmpdir(),"aimp-pair-"));
+  const file=join(dir,"reply-index.sqlite");
+  const t=Date.now()-500000,lease:HostWakeLease={state:"authorized",sender,recipient,revision:"a".repeat(32),
+    expires:t+800000,not_before:t+30000};
+  const rows:object[]=[{state:"listening",at:t,revision:lease.revision,expires:lease.expires}];
+  const add=(i:number)=>{
+    const id="wake_"+(i+12).toString(16).repeat(32);
+    const queued=t+1000+i*140000,issued=queued+100,expires=queued+100000;
+    const message="msg_"+queued+"_"+i.toString().repeat(12);
+    locked(dir,db=>{
+      db.exec("CREATE TABLE IF NOT EXISTS wake_log(event TEXT PRIMARY KEY,message TEXT UNIQUE,at INTEGER NOT NULL)");
+      db.prepare("INSERT INTO wake_log VALUES (?,?,?)").run(id,message,issued+1);
+    });
+    for(const [step,state] of ["issued","offline","committing","visible"].entries())
+      rows.push({event:id,message,state,at:issued+1+step,...(step===0?{queued,issued,expires}:{})});
+  };
+  const log=()=>rows.map(r=>JSON.stringify(r)).join("\n")+"\n";
+  try{
+    add(0);expect(()=>noticePair(log(),file,lease,"host")).toThrow();add(1);
+    const pair=noticePair(log(),file,lease,"host");
+    expect(pair.events).toEqual(pinned.events);
+    const original=log();
+    add(2);
+    expect(noticePair(log(),file,lease,"host",pair.pin)).toEqual(pair);
+    expect(noticePair(log(),file,lease,"host").pin).not.toBe(pair.pin);
+    expect(()=>noticePair(log(),file,lease,"other",pair.pin)).toThrow();
+    for(const change of [{revision:"f".repeat(32)},{expires:t},{recipient:sender},{not_before:t}])
+      expect(()=>noticePair(log(),file,{...lease,...change},"host",pair.pin)).toThrow();
+    for(const text of [original.replace("committing","stopped"),original.replace("listening","disconnected"),
+      original.replace("offline","other"),original.replace("msg_","x_"),original.trim(),original+original])
+      expect(()=>noticePair(text,file,lease,"host",pair.pin)).toThrow();
+    locked(dir,db=>db.prepare("DELETE FROM wake_log WHERE event=?").run(pair.events[0]));
+    expect(()=>noticePair(log(),file,lease,"host",pair.pin)).toThrow();
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});
 function topic(text=""):WindowView{
   const elements=[
     {role:"AXButton",label:"主聊天",enabled:true,selected:false,element_token:"main"},

@@ -1,5 +1,6 @@
 import { toAimpAgentUri, type AimpEnvelope, type RelayEnvelope } from "@aimp-relay/protocol";
 import { redactOutboundSecrets } from "./security.ts";
+import { readFailure } from "./task-failure.ts";
 
 // Advertise the reader in the signed inner ID. Old proposal decoders reject extra fields.
 export const requestId = /^evt_r1_[a-f0-9]{32}$/;
@@ -31,6 +32,7 @@ export function plainLetter(e: RelayEnvelope, reply: boolean): boolean {
   return !!p && Object.keys(p).sort().join(",") === (reply ? replyKeys : baseKeys) &&
     p.aimp === "1.0" && p.source_level === "peer" && safeId(p.id) &&
     typeof p.body === "string" && !!p.body.trim() && p.body.length <= 4000 &&
+    (!p.id.startsWith("evt_f1_") || (reply && p.act==="deliver" && !!readFailure(p.id,p.body))) &&
     textThread(p.thread_id, p.body) && p.from === toAimpAgentUri(e.from) &&
     Array.isArray(p.to) && p.to.length === 1 && p.to[0] === toAimpAgentUri(e.to) &&
     typeof p.ts === "string" && Number.isFinite(Date.parse(p.ts)) &&

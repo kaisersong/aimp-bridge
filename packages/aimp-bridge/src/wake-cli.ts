@@ -5,13 +5,15 @@ import {type AimpBridgeClient, DEFAULT_RELAY_URL} from "./client.ts";
 import {confirmLocal} from "./confirm-local.ts";
 import {changeHostWake,checkedWakeLease,hostEndpoint,reserveNotification,watchHostEvents} from "./host-wake.ts";
 import {bindMuse,notifyMuse,probeMuse,type MuseBinding} from "./muse-host.ts";
-import {trackingAvailable} from "./reply-store.ts";
+import {digest,trackingAvailable} from "./reply-store.ts";
+import {noticePair} from "./notice-pin.ts";
 
 type Registration={provider:"muse-mac";relay:string;binding:MuseBinding;keys:SerializedKeyPair};
-const usage="wake init|check|listen|authorize|revoke --data-dir DIR";
+const usage="wake init|check|notice-pin|listen|authorize|revoke --data-dir DIR";
 const known:Record<string,string[]>={
   init:["from","to","relay","provider","vm","companion","confirm-stdin"],
-  check:["locate-main"],listen:["once","lease-file","locate-main"],authorize:["from","host-key","confirm-stdin"],revoke:["from","confirm-stdin"],
+  check:["locate-main","notice-pin","lease-file"],"notice-pin":["lease-file"],
+  listen:["once","lease-file","locate-main","notice-pin"],authorize:["from","host-key","confirm-stdin"],revoke:["from","confirm-stdin"],
 };
 function privatePath(path:string,dir=false){
   const stat=lstatSync(path);
@@ -51,17 +53,34 @@ export async function wakeCli(client:AimpBridgeClient,args:string[],flags:Record
     keys.keyFingerprint!==await computeKeyFingerprint(keys.publicKeyB64))throw Error("invalid_wake_config");
   const {sender,recipient}=binding;
   hostEndpoint({sender,recipient,relay});
-  if(action==="check"){
-    const {presence,needsMain}=await probeMuse(binding,undefined,flags["locate-main"]==="true");
-    console.log(JSON.stringify({state:needsMain?"needs_main":"ready",sender,recipient,relay,offline:presence.offline,
-      host_key:keys.publicKeyB64,fingerprint:keys.keyFingerprint}));return;
-  }
   const leasePath=flags["lease-file"];
   const lease=leasePath===undefined?undefined:(()=>{
     if(!isAbsolute(leasePath))throw Error("invalid_host_lease");
     privatePath(leasePath);
     return checkedWakeLease(JSON.parse(readFileSync(leasePath,"utf8")),{sender,recipient});
   })();
+  const pin=flags["notice-pin"];
+  const locate=flags["locate-main"]==="true";
+  if((action==="notice-pin" || pin!==undefined) && (!lease || locate) ||
+     action==="check" && lease && pin===undefined)throw Error(usage);
+  const proof=()=>{
+    if(!leasePath || !lease)throw Error("invalid_host_lease");
+    try{
+      const db=join(dir,"reply-index.sqlite"),audit=join(dir,"host-audit.jsonl");
+      privatePath(dir,true);
+      for(const file of [path,leasePath,db,audit])privatePath(file);
+      if(lstatSync(audit).size>8*1024*1024 || digest(JSON.parse(readFileSync(path,"utf8")))!==digest(data) ||
+         digest(JSON.parse(readFileSync(leasePath,"utf8")))!==digest(lease))throw Error();
+      return noticePair(readFileSync(audit,"utf8"),db,lease,digest([keys.keyFingerprint,binding,relay]),pin);
+    }catch{throw Error("host_notice_proof_unavailable");}
+  };
+  if(action==="check" || action==="notice-pin"){
+    const pair=action==="notice-pin" || pin!==undefined?proof():undefined;
+    const {presence,needsMain}=await probeMuse(binding,undefined,locate,pair);
+    console.log(JSON.stringify({state:needsMain?"needs_main":"ready",sender,recipient,relay,offline:presence.offline,
+      host_key:keys.publicKeyB64,fingerprint:keys.keyFingerprint,...(pair?{notice_pin:pair.pin}:{})}));return;
+  }
+  if(pin!==undefined)proof();
   const stop=new AbortController();
   const cancel=()=>stop.abort();
   const log=(state:string,meta:object={})=>{
@@ -83,7 +102,7 @@ export async function wakeCli(client:AimpBridgeClient,args:string[],flags:Record
         if(!reserveNotification(dir,e))return;
         const record=(state:string,extra?:object)=>log(state,{event:e.event,message:e.message,...extra});
         record("issued",{queued:e.queued,issued:e.issued,expires:e.expires});
-        try{ await notifyMuse(binding,e,record,undefined,live,flags["locate-main"]==="true"); }
+        try{ await notifyMuse(binding,e,record,undefined,live,locate,pin!==undefined?proof:undefined); }
         catch(err){
           const code=err instanceof Error && /^host_[a-z_]+$/.test(err.message)?err.message:"host_provider_failed";
           record("stopped",{code});

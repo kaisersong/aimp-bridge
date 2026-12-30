@@ -1,13 +1,10 @@
-import {execFile} from "node:child_process";
-import {promisify} from "node:util";
+import { MacWindow, meshStatus, verifyInstalled, type Target, type Snapshot, type AX } from "./mac-window.ts";
 import {setTimeout as delay} from "node:timers/promises";
-import {randomHex,validHostEvent} from "@aimp-relay/protocol";
+import {validHostEvent} from "@aimp-relay/protocol";
 import type {HostNotification} from "./host-wake.ts";
+import type {NoticePair} from "./notice-pin.ts";
 import {digest} from "./reply-store.ts";
 
-const run=promisify(execFile);
-const driver="/Applications/CuaDriver.app/Contents/MacOS/cua-driver";
-const tailscale="/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 const app="/Applications/Muse.app";
 const binary=app+"/Contents/MacOS/Muse";
 const protection=[
@@ -16,16 +13,11 @@ const protection=[
   ["/Applications/Tailscale.app","io.tailscale.ipn.macsys","W5364U7YZB"],
 ] as const;
 
-type Target={pid:number;window_id:number};
 type NodePin={name:string;identity:string};
 export type MuseBinding={recipient:string;sender:string;nodes:NodePin[];anchors:string[]};
 type Probe={offline:boolean;observe?:boolean;seen:number[];nodes:NodePin[]};
 const quietMs=30_000;
 const maxFutureMs=10*60_000;
-const snapshotOptions={tree_format:"elements",max_elements:6000,include_screenshot:false,since:null} as const;
-type AX={role?:string;label?:string;value?:string;placeholder?:string;enabled?:boolean;
-  element_token?:string;parent_index?:number;element_index?:number;selected?:boolean};
-type Snapshot=Target&{app_name:string;window_title:string;total_element_count:number;returned_element_count:number;truncated:boolean;elements:AX[]};
 type Log=(state:string,meta?:Record<string,string|number|boolean>)=>void;
 const matches=(row:AX,r:RegExp)=>r.test(row.label??"");
 const text=(row:AX)=>typeof row.value==="string"?row.value:row.label??"";
@@ -94,12 +86,32 @@ function requireIdle(rows:AX[],input:AX){
     throw Error("host_draft_present");
 }
 
-export function checkComposer(snapshot:Snapshot,target:Target,binding:MuseBinding,expected?:string){
+// Never count assistant quotes, substrings, descendants of the composer,
+// repeated copies, or two fragments of the same message as identity.
+function pinnedNotices(rows:AX[],input:AX,pair:NoticePair){
+  const [first,second]=pair.events;
+  const composer=input.element_index;
+  if(first===second || composer===undefined || input.parent_index===undefined ||
+    rows.filter(r=>r.role==="AXWebArea" && r.element_index===input.parent_index).length!==1 ||
+    rows.filter(r=>r.role==="AXButton" && matches(r,/^(主聊天|Main chat)$/i)).length!==1)return false;
+  const indexes=pair.events.map(id=>{
+    const matches=rows.filter(r=>r.role==="AXStaticText" && r.value==="用户消息："+notice(id));
+    if(matches.length!==1)return;
+    const entry=matches[0]!;
+    if(entry.parent_index!==input.parent_index ||
+       entry.element_index===undefined || entry.element_index>=composer)return;
+    return entry.element_index;
+  });
+  return indexes[0]!==undefined && indexes[1]!==undefined && indexes[0]<indexes[1];
+}
+
+export function checkComposer(snapshot:Snapshot,target:Target,binding:MuseBinding,expected?:string,pair?:NoticePair){
   const rows=checkWindow(snapshot,target);
   const anchors=anchorRows(rows,binding.sender,binding.recipient);
-  if(new Set(binding.anchors.filter(x=>anchors.includes(x))).size<2)throw Error("host_conversation_changed");
+  if(!pair && new Set(binding.anchors.filter(x=>anchors.includes(x))).size<2)throw Error("host_conversation_changed");
   const input=singleComposer(rows);
   if(!matches(input,/^(消息|Message|Message Muse)$/i)) throw Error("host_composer_unavailable");
+  if(pair && !pinnedNotices(rows,input,pair))throw Error("host_conversation_changed");
   if(expected===undefined)requireIdle(rows,input);
   else if(input.value!==expected)throw Error("host_text_unconfirmed");
   return input.element_token!;
@@ -119,50 +131,11 @@ function mainControl(snapshot:Snapshot,target:Target){
   return main.element_token;
 }
 
-async function command(executable:string,args:string[],timeout=10000){
-  // No shell, no provider-specific session data, and no raw UI or command
-  // output in errors. The helper can only interact with an existing window.
-  try{
-    const {stdout}=await run(executable,args,{timeout,maxBuffer:8*1024*1024,encoding:"utf8",
-      env:{HOME:process.env.HOME,USER:process.env.USER,TMPDIR:process.env.TMPDIR,PATH:"/usr/bin:/bin",TAILSCALE_BE_CLI:"1"}});
-    return stdout;
-  }catch{throw Error("host_tool_unavailable");}
-}
-
-export class MuseHost{
-  private readonly session="aimp-host-"+randomHex(6);
-  async verify(){
-    if(process.platform!=="darwin")throw Error("host_macos_required");
-    for (const [bundle,id,team] of protection){
-      await command("/usr/bin/codesign",["--verify","--strict",'-R=identifier "'+id+
-        '" and anchor apple generic and certificate leaf[subject.OU] = "'+team+'"',bundle],20000);
-    }
-  }
+export class MuseHost extends MacWindow{
+  constructor(){super("com.meta.endo","Muse",binary);}
+  async verify(){await verifyInstalled([...protection]);}
   async presence(names:string[]){
-    return probeNodes(JSON.parse(await command(tailscale,["status","--json"])),names);
-  }
-  private async call(action:string,args:object){
-    const result=JSON.parse(await command(driver,["call",action,JSON.stringify({...args,session:this.session})],15000));
-    return result.structuredContent??result.structured_content??result;
-  }
-  async window(){
-    const list=await this.call("list_windows",{app:"com.meta.endo"});
-    const wins=list.windows.filter((w:{app_name:string;title:string;layer:number;is_on_screen:boolean})=>
-      w.app_name==="Muse" && w.title==="Muse" && w.layer===0 && w.is_on_screen);
-    if(wins.length!==1)throw Error("host_window_unavailable");
-    const {pid,window_id}=wins[0];
-    if(!Number.isSafeInteger(pid)||!Number.isSafeInteger(window_id)||
-      (await command("/bin/ps",["-p",String(pid),"-o","comm="])).trim()!==binary)throw Error("host_wrong_application");
-    return {pid,window_id} as Target;
-  }
-  async read(target:Target):Promise<Snapshot>{
-    return this.call("get_window_state",{...target,...snapshotOptions});
-  }
-  async steps(target:Target,steps:object[]):Promise<Snapshot>{
-    const batch=await this.call("run_steps",{...target,delivery_mode:"background",foreground_fallback:false,
-      steps,observe:snapshotOptions});
-    if(!batch.ok || !batch.observation?.ok)throw Error("host_action_unconfirmed");
-    return batch.observation.state;
+    return probeNodes(await meshStatus(),names);
   }
 }
 
@@ -184,13 +157,14 @@ async function pinnedPresence(binding:MuseBinding,host:Host){
   return presence;
 }
 
-export async function probeMuse(binding:MuseBinding,host:Host=new MuseHost(),locateMain=false){
+export async function probeMuse(binding:MuseBinding,host:Host=new MuseHost(),locateMain=false,pair?:NoticePair){
+  if(pair && locateMain)throw Error("host_notice_navigation_forbidden");
   await host.verify();
   const presence=await pinnedPresence(binding,host);
   const target=await host.window();
   const snapshot=await host.read(target);
   if(locateMain && mainControl(snapshot,target))return {presence,target,needsMain:true};
-  const token=checkComposer(snapshot,target,binding);
+  const token=checkComposer(snapshot,target,binding,undefined,pair);
   return {presence,target,token,needsMain:false};
 }
 
@@ -234,7 +208,8 @@ async function selectMain(host:Host,target:Target,binding:MuseBinding,control:st
 // No general send-text operation. Only an issued host event can reach this
 // provider. The delivery button is used once, without foreground fallback.
 export async function notifyMuse(binding:MuseBinding,event:HostNotification,log:Log,host:Host=new MuseHost(),
-  live?:AbortSignal,locateMain=false){
+  live?:AbortSignal,locateMain=false,proof?:()=>NoticePair){
+  if(proof && locateMain)throw Error("host_notice_navigation_forbidden");
   const valid=()=>!live?.aborted && validHostEvent(event,binding.recipient,binding.sender);
   if(!valid())throw Error("invalid_host_event");
   await host.verify();
@@ -262,12 +237,12 @@ export async function notifyMuse(binding:MuseBinding,event:HostNotification,log:
     await confirmOffline();
     token=checkComposer(await host.read(target),target,binding);
     log("main_verified");
-  }else token=checkComposer(snapshot,target,binding);
+  }else token=checkComposer(snapshot,target,binding,undefined,proof?.());
   if(!valid())throw Error("host_state_changed");
   const typed=await host.steps(target,[{click:{element_token:token}},{type_text:{element_token:token,text:body}}]);
   // Web composers can commit their AX value one render after insertion.
   // Recheck without typing or submitting again.
-  try { checkComposer(typed,target,binding,body); }
+  try { checkComposer(typed,target,binding,body,proof?.()); }
   catch(err){
     if(!(err instanceof Error && err.message==="host_text_unconfirmed"))throw err;
     await delay(350);
@@ -276,7 +251,7 @@ export async function notifyMuse(binding:MuseBinding,event:HostNotification,log:
   // Checking both nodes can take time. Never submit a stale draft or a
   // send control captured before the last window / presence check.
   const currentView=await host.read(target);
-  const composer=checkComposer(currentView,target,binding,body);
+  const composer=checkComposer(currentView,target,binding,body,proof?.());
   const buttons=currentView.elements.filter(r=>r.role==="AXButton"&&matches(r,/^(发送|发送消息|Send|Send message)$/i));
   if(buttons.length>1 || (buttons.length===1 && (!buttons[0]?.enabled || !buttons[0].element_token)))
     throw Error("host_ambiguous_send");

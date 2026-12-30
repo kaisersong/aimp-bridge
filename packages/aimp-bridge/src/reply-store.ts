@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { DeliveryStatus } from "@aimp-relay/protocol";
 import type { QuestionAct } from "./reply-wire.ts";
+import type { TaskFailure } from "./task-failure.ts";
 
 type Sqlite = typeof import("node:sqlite");
 // node:sqlite must not prevent older Node installations from opening the ordinary CLI.
@@ -15,6 +16,17 @@ const sqlite = (() => {
 export const trackingAvailable = !!sqlite;
 export const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
+// Inspect an existing host reservation without creating a tracking store,
+// taking its writer lock, migrating it, or changing the file permissions.
+export function wakeReservations(file:string,events:[string,string]){
+  if(!sqlite)throw Error("host_sqlite_required");
+  const db=new sqlite(file,{readOnly:true});
+  try{
+    const query=db.prepare("SELECT message,at FROM wake_log WHERE event=?");
+    return events.map(event=>query.get(event));
+  }finally{db.close();}
+}
+
 export type WaitRecord = {
   scope: string; wait: string; request: string; thread: string; act: QuestionAct;
   self: string; peer: string; pin: string; grant: string; input: string;
@@ -23,6 +35,9 @@ export type WaitRecord = {
   id?: string; status?: DeliveryStatus; delivery?: DeliveryStatus; observed?: number;
   state: "pending" | "replied" | "closed" | "blocked";
   reason?: string;
+  failure?: TaskFailure;
+  desktopScope?: string;
+  nextCheck?: number;
   match?: { sig: string; hash: string; envelope: string };
 };
 
@@ -77,6 +92,26 @@ function refresh(r: WaitRecord) {
 export class ReplyStore {
   constructor(readonly dir: string, readonly scope: string) {}
 
+  // A receiver may persist a signed reply after the caller stopped waiting.
+  // A short lease bounds traffic across processes and rotates unavailable receipts.
+  dueMatch() {
+    if (!sqlite || !existsSync(join(this.dir,"reply-index.sqlite"))) return;
+    return locked(this.dir, db => {
+      const now=Date.now();
+      const r=parse(db.prepare(`SELECT data FROM waits WHERE scope=? AND expires>?
+        AND json_extract(data,'$.match.envelope') IS NOT NULL
+        AND COALESCE(json_extract(data,'$.nextCheck'),0)<=?
+        AND (json_extract(data,'$.state')='pending' OR
+          (json_extract(data,'$.state')='replied' AND json_extract(data,'$.id') IS NOT NULL AND
+           COALESCE(json_extract(data,'$.delivery'),'waiting') IN ('waiting','held_for_review')))
+        ORDER BY COALESCE(json_extract(data,'$.nextCheck'),0),expires LIMIT 1`).get(this.scope,now,now));
+      if (!r || r.scope!==this.scope) return;
+      r.nextCheck=now+30_000;
+      write(db,r);
+      return r.wait;
+    });
+  }
+
   byRequest(request: string) {
     return locked(this.dir, db => parse(db.prepare("SELECT data FROM waits WHERE scope=? AND request=?")
       .get(this.scope, request)));
@@ -95,8 +130,17 @@ export class ReplyStore {
   }
 
   // The sole winner owns the right to submit. A crashed sender can only be queried.
-  claim(r: WaitRecord): boolean {
+  claim(r: WaitRecord): boolean | string {
     return locked(this.dir, db => {
+      if (r.desktopScope) {
+        // An MCP host can reconnect with a different RPC ID. Reuse the same
+        // accepted (or possibly accepted) submission, even across processes.
+        const prior=parse(db.prepare(`SELECT data FROM waits WHERE scope=? AND expires>?
+          AND json_extract(data,'$.desktopScope')=? AND json_extract(data,'$.input')=?
+          AND (json_extract(data,'$.state')='pending' OR json_extract(data,'$.created')>?)
+          ORDER BY expires DESC LIMIT 1`).get(this.scope,Date.now(),r.desktopScope,r.input,Date.now()-300_000));
+        if (prior) return prior.wait;
+      }
       const old = parse(db.prepare("SELECT data FROM waits WHERE scope=? AND wait=?").get(this.scope, r.wait));
       if (old) {
         if (old.input !== r.input) throw Error("wait_conflict");
