@@ -2,6 +2,7 @@ export * from "./store.ts";
 export * from "./client.ts";
 export * from "./approval-engine.ts";
 export * from "./security.ts";
+export * from "./inbound-filename.ts";
 export * from "./mcp-server.ts";
 export { JointSession, prepareJoint } from "./joint.ts";
 export { selfIdentity, type FilePeer } from "./file-identity.ts";

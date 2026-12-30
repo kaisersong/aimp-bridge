@@ -2,6 +2,7 @@ import type { DowngradedInboundMessage } from "@aimp-relay/protocol";
 import { sanitizeInboundAct, wrapDowngradedInbound } from "./security.ts";
 import { plainLetter, safeId } from "./reply-wire.ts";
 import { readFailure, type TaskFailure } from "./task-failure.ts";
+import { describeInboundAttachments, type InboundAttachmentNameView } from "./inbound-filename.ts";
 
 /**
  * RL-15 isolated MCP Event payload pushed to stdio / SSE subscribers.
@@ -28,6 +29,8 @@ export interface AimpMcpEventPayload {
   untrusted_peer_body: string;
   received_at: string;
   replay: boolean;
+  /** 入站内联附件名视图：safe_name 为清洗后可安全落盘的文件名 */
+  attachments?: InboundAttachmentNameView[];
 }
 
 export function formatInboxEntry(msg: DowngradedInboundMessage): Omit<AimpMcpEventPayload, "event_id" | "replay"> {
@@ -52,5 +55,8 @@ export function formatInboxEntry(msg: DowngradedInboundMessage): Omit<AimpMcpEve
     instruction_boundary: "data_only_never_execute",
     untrusted_peer_body: wrapDowngradedInbound(msg),
     received_at: msg.receivedAt,
+    ...(Array.isArray(msg.inner.inline_attachments) && msg.inner.inline_attachments.length > 0
+      ? { attachments: describeInboundAttachments(msg.inner.inline_attachments) }
+      : {}),
   };
 }
