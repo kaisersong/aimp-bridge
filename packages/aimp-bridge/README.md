@@ -149,11 +149,23 @@ aimp-bridge wake check --data-dir "$HOST" --lease-file "$HOST/authorized.json" -
 aimp-bridge wake listen --data-dir "$HOST" --lease-file "$HOST/authorized.json" --notice-pin "$PIN"
 ```
 
-This mode excludes `--locate-main`. It never scrolls, changes chats or sends
-probe messages. Both records must still exist and both messages must still
-match before sending. Missing evidence (including a pruned reservation),
-an edited lease or changed device requires a new owner review. The lease's
-`not_before` restriction on incoming tasks remains in force.
+A notice pin alone keeps the current chat in place. If the owner also
+permits selection of the main chat, combine the **existing** pin with
+`--locate-main` on the same Mac.
+
+```sh
+aimp-bridge wake check --data-dir "$HOST" --lease-file "$HOST/authorized.json" --notice-pin "$PIN" --locate-main
+aimp-bridge wake listen --data-dir "$HOST" --lease-file "$HOST/authorized.json" --notice-pin "$PIN" --locate-main
+```
+
+A read-only check can report `needs_main`. It cannot verify the destination
+until the listener receives an eligible event and confirms both nodes are
+offline. The listener rechecks the lease and both local reservations before
+one main-chat selection. It verifies both complete user notices in order
+after selection and again before sending. There is no scrolling, probe
+message, automatic pin replacement or fallback to other conversation
+markers. Missing evidence, a changed device or an edited lease requires a
+new owner review. The lease's `not_before` restriction remains in force.
 
 To disable the route, run the following on the receiver. Revoke the old
 route before changing the host key or pairing. Disabling the inbox rule
@@ -169,6 +181,13 @@ aimp-bridge wake revoke --data-dir "$BRIDGE_DATA_DIR" --from desk@alice.aimp.spa
 均停止。带该参数的 `wake check` 只检查，返回 `needs_main` 表示还需要定位主聊天。
 若最后在线时间过于接近现在或略晚于本机，必须连续观察 30 秒，两节点均无活动且
 时间戳保持不变。时间戳缺失或超前超过 10 分钟时停止。
+
+若已在主聊天中核对并固定两条历史通知，经本人同意后，
+可以将原有的 `--notice-pin` 与 `--locate-main` 一起使用。只读检查返回
+`needs_main` 时，目标会话仍待核对。监听器收到符合授权的新任务并确认离线后，
+会先核对原授权和本机两条发送记录，最多点击一次同一窗口中唯一的主聊天。
+进入主聊天后与发送前均须按原顺序逐字核对两条用户通知。缺少任一条即停止，
+不会自行更换记录，也不会改用其他标记。生成新指纹仍须本人先打开主聊天。
 
 外部主机只收到事件编号、投递编号、双方地址与时间。两节点均离线且可确认身份、
 原聊天仍可核对、输入框为空时，桌面适配器才会后台发送一条固定通知，请对方回显

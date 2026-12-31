@@ -231,8 +231,8 @@ it("accepts two exact original user notices only in the open main conversation",
     addRow(recent(),{role:"AXButton",label:"停止生成"}),addRow(recent(),{role:"AXButton",label:"移除附件"})])
     expect(()=>check(s)).toThrow();
   const host=uiFlow(topic());
-  await expect(probeMuse(binding,host.host,true,pinned)).rejects.toThrow("host_notice_navigation_forbidden");
-  await expect(notifyMuse(binding,event(),()=>{},host.host,undefined,true,()=>pinned)).rejects.toThrow();
+  await expect(probeMuse(binding,host.host,false,pinned)).rejects.toThrow();
+  await expect(notifyMuse(binding,event(),()=>{},host.host,undefined,false,()=>pinned)).rejects.toThrow();
   expect(host.calls).toHaveLength(0);
 });
 
@@ -475,4 +475,135 @@ it("confirms a bounded clock skew by continuous local observation of the same tw
       expect(flow.host.read).not.toHaveBeenCalled();
     }
   }finally{vi.useRealTimers();}
+});
+
+function pinnedTopic(){
+  const e=event(),body=notice(e.event),calls:object[][]=[],states:string[]=[];
+  let screen=topic();
+  const host={verify:async()=>{},presence:async()=>presence,window:async()=>target,read:async()=>screen,
+    steps:async(_target:typeof target,steps:object[])=>{
+      calls.push(steps);
+      if(calls.length===1)screen=recent();
+      else if(calls.length===2)screen=recent(body);
+      else screen=addRow(recent(),{role:"AXStaticText",value:"用户消息："+body});
+      return screen;
+    }};
+  return {e,calls,states,host,log:(state:string)=>{states.push(state);}};
+}
+
+it("only reports needs_main on check and submits once after navigating with a pinned pair",async()=>{
+  const {host,calls,e,states,log}=pinnedTopic();
+  const proof=vi.fn(()=>pinned);
+  expect((await probeMuse(binding,host,true,pinned)).needsMain).toBe(true);
+  expect(calls).toEqual([]);
+  await notifyMuse(binding,e,log,host,undefined,true,proof);
+  expect(calls).toEqual([[{click:{element_token:"main"}}],
+    [{click:{element_token:"composer"}},{type_text:{element_token:"composer",text:notice(e.event)}}],
+    [{click:{element_token:"submit"}}]]);
+  expect(proof).toHaveBeenCalledTimes(5);
+  expect(states).toEqual(["offline","locating_main","main_verified","committing","visible"]);
+});
+
+it("does not navigate from an already verified main chat when navigation is permitted",async()=>{
+  const {host,calls,e,states,log}=pinnedTopic();
+  let screen=recent();
+  host.read=async()=>screen;
+  host.steps=async(_target,steps)=>{
+    calls.push(steps);
+    screen=calls.length===1?recent(notice(e.event)):
+      addRow(recent(),{role:"AXStaticText",value:"用户消息："+notice(e.event)});
+    return screen;
+  };
+  expect((await probeMuse(binding,host,true,pinned)).needsMain).toBe(false);
+  expect(calls).toEqual([]);
+  await notifyMuse(binding,e,log,host,undefined,true,()=>pinned);
+  expect(calls).toEqual([[{click:{element_token:"composer"}},
+    {type_text:{element_token:"composer",text:notice(e.event)}}],[{click:{element_token:"submit"}}]]);
+  expect(states).toEqual(["offline","committing","visible"]);
+});
+
+it("does not replace a hidden pinned notice with newer notices in the main chat",async()=>{
+  const {host,calls,e,log}=pinnedTopic();
+  const screen=recent();
+  screen.elements[2]!.value="用户消息："+notice("wake_"+"e".repeat(32));
+  const newer=["f","a"].map((hex,i)=>({role:"AXStaticText",parent_index:0,element_index:4+i,
+    value:"用户消息："+notice("wake_"+hex.repeat(32))}));
+  screen.elements[4]!.element_index=6;
+  screen.elements.splice(4,0,...newer);
+  screen.total_element_count=screen.returned_element_count=screen.elements.length;
+  host.read=async()=>screen;
+  await expect(probeMuse(binding,host,true,pinned)).rejects.toThrow("host_conversation_changed");
+  await expect(notifyMuse(binding,e,log,host,undefined,true,()=>pinned)).rejects.toThrow("host_conversation_changed");
+  expect(calls).toEqual([]);
+});
+
+it.each([1,2,3,4,5])("never resumes a revoked pinned navigation at proof check %i",async fault=>{
+  const {host,calls,e,log}=pinnedTopic();
+  let checks=0;
+  await expect(notifyMuse(binding,e,log,host,undefined,true,()=>{
+    if(++checks===fault)throw Error("host_notice_proof_unavailable");
+    return pinned;
+  })).rejects.toThrow("host_notice_proof_unavailable");
+  expect(calls).toHaveLength(fault===1?0:fault<=3?1:2);
+});
+
+it("does not accept the old conversation anchors instead of both notices after selection or typing",async()=>{
+  for(const fault of ["render","selected","before send"]){
+    const {host,calls,e,log}=pinnedTopic();
+    const read=host.read,step=host.steps;
+    if(fault==="render"){
+      host.steps=async(t,s)=>{await step(t,s);return view();};
+      // No further valid rows are loaded. Stop at the first truncated view.
+      host.read=async()=>calls.length?{...view(),truncated:true}:read();
+    }else{
+      host.read=async()=>calls.length===(fault==="selected"?1:2)?
+        view(fault==="selected"?"":notice(e.event)):read();
+    }
+    await expect(notifyMuse(binding,e,log,host,undefined,true,()=>pinned)).rejects.toThrow(/host_(conversation|window)_changed/);
+    expect(calls).toHaveLength(fault==="before send"?2:1);
+  }
+});
+
+it("requires an idle topic, a unique main control and offline nodes even with a valid notice pin",async()=>{
+  for(const first of [topic("draft"),addRow(topic(),{role:"AXButton",label:"移除附件"}),
+    addRow(topic(),{role:"AXButton",label:"Main chat",enabled:true}),addRow(topic(),{role:"AXButton",label:"停止生成"})]){
+    const {host,calls,e,log}=pinnedTopic();
+    host.read=async()=>first;
+    await expect(probeMuse(binding,host,true,pinned)).rejects.toThrow();
+    await expect(notifyMuse(binding,e,log,host,undefined,true,()=>pinned)).rejects.toThrow();
+    expect(calls).toEqual([]);
+  }
+  const {host,calls,e,log,states}=pinnedTopic();
+  await notifyMuse(binding,e,log,{...host,presence:async()=>({...presence,offline:false,observe:false})},
+    undefined,true,()=>pinned);
+  expect(calls).toEqual([]);
+  expect(states).toEqual(["online_or_uncertain"]);
+});
+
+it("accepts the exact Muse unread badge only in the unique sidebar slot",async()=>{
+  const {host,calls,e,log}=pinnedTopic();
+  const screen=topic();
+  const main=screen.elements[0]!;
+  Object.assign(main,{label:"主聊天 未读更新",parent_index:0});
+  const options={role:"AXPopUpButton",parent_index:0,label:"旁聊选项"};
+  screen.elements.unshift({role:"AXWebArea",element_index:0},options);
+  screen.total_element_count=screen.returned_element_count=screen.elements.length;
+  const read=host.read;
+  host.read=async()=>calls.length?read():screen;
+  for(const bad of [{label:"主聊天 未读更新 1"},{label:"主聊天 未读更新 "},{parent_index:1}]){
+    const saved={...main};
+    Object.assign(main,bad);
+    await expect(probeMuse(binding,host,true,pinned)).rejects.toThrow();
+    Object.assign(main,saved);
+  }
+  options.label="话题菜单";
+  await expect(probeMuse(binding,host,true,pinned)).rejects.toThrow();
+  options.label="旁聊选项";
+  await expect(probeMuse(binding,{...host,read:async()=>addRow(screen,{role:"AXButton",label:"主聊天"})},
+    true,pinned)).rejects.toThrow();
+  expect((await probeMuse(binding,host,true,pinned)).needsMain).toBe(true);
+  expect(calls).toHaveLength(0);
+  await notifyMuse(binding,e,log,host,undefined,true,()=>pinned);
+  expect(calls).toHaveLength(3);
+  expect(calls[0]).toEqual([{click:{element_token:"main"}}]);
 });
