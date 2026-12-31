@@ -120,36 +120,43 @@ export function deliveryStatus(status: string): status is DeliveryStatus {
 }
 
 async function receipt(ctx: Scope, r: WaitRecord, signal:AbortSignal) {
-  if (!r.id || r.delivery === "delivered" || r.delivery === "expired") return;
+  if (!r.id || r.delivery === "delivered" || r.delivery === "expired") return r.delivery;
   const receipt = await ctx.client.getMessageStatus(r.id,r.peer,ctx.relay,signal,ctx.check);
   if (receipt.id !== r.id || receipt.sender_address !== r.self ||
       ("recipient" in receipt && receipt.recipient!==r.peer) || !deliveryStatus(receipt.status))
     throw Error("receipt_mismatch");
   ctx.current();
-  ctx.db.read(r.wait, active => {
+  return ctx.db.read(r.wait, active => {
     if (active.delivery === "delivered" || active.delivery === "expired") return;
     active.observed=Date.now();
     active.delivery=receipt.status;
     if(receipt.status==="expired" && active.state==="pending" && !active.match){active.state="closed";active.reason="expired";}
-  });
+  }).delivery;
 }
 
-// The reply deadline stops waiting for an answer. Once verified, give the
-// sender receipt a separate bounded budget, still cancellable by the caller.
-// A receiver can return its answer before its ACK has reached the Relay.
-async function matchedReceipt(ctx:Scope,id:string,cancel?:AbortSignal) {
-  const row=ctx.db.read(id);
+// The receiver can send a signed answer before its ACK reaches the Relay.
+// Only a waiting receipt after a match warrants retries. A reply timeout
+// still needs one fresh observation, since the peer may have ACKed silently.
+async function finalReceipt(ctx:Scope,id:string,outcome:"matched"|"stopped",cancel?:AbortSignal) {
+  let row=ctx.db.read(id);
   if(!row.id || row.delivery==="delivered" || row.delivery==="expired")return;
-  const limit=AbortSignal.timeout(2500);
+  const matched=outcome==="matched";
+  if(!matched && row.state!=="pending" && !(row.state==="closed" && row.reason==="expired"))return;
+  const limit=AbortSignal.timeout(matched?2500:750);
   const signal=cancel?AbortSignal.any([cancel,limit]):limit;
   try {
     signal.throwIfAborted();
-    await receipt(ctx,row,signal);
-    if(ctx.db.read(id).delivery==="waiting"){
-      await delay(200,undefined,{signal});
+    let status=await receipt(ctx,row,signal);
+    if(!matched)return;
+    for(const pause of [200,500,1000]){
+      if(status!=="waiting")return;
+      await delay(pause,undefined,{signal});
       ctx.current();
-      await receipt(ctx,ctx.db.read(id),signal);
+      row=ctx.db.read(id);
+      if(row.delivery!=="waiting")return;
+      status=await receipt(ctx,row,signal);
     }
+    if(status==="waiting")return "receipt_pending";
   }catch{
     // Never manufacture delivery from a reply or lose the verified result
     // when a receipt is unavailable. A later observation may reconcile it.
@@ -208,17 +215,26 @@ export async function readReply(client: AimpBridgeClient, id: string, opts: Wait
   const changes=observe(join(ctx.db.dir,"reply-index.sqlite"),signal,timeout>0);
   const activeReceiver=opts.connected||hasService(ctx);
   let issue:string|undefined,pullAt=0,first=true,nextScan=0;
-  const stopped=()=>view(ctx.db.read(id),opts.signal?.aborted?"cancelled":timeout?"timeout":"not_waited",
-    undefined,issue??(timeout?undefined:"reconciliation_pending"));
+  const finishWait=async(outcome: "stopped" | "timeout" | "not_waited" = timeout ? "timeout" : "not_waited")=>{
+    if(outcome!=="not_waited" && !opts.signal?.aborted){
+      const problem=await finalReceipt(ctx,id,"stopped",opts.signal);
+      ctx.current();
+      if(!issue || issue==="receipt_unavailable")issue=problem;
+    }
+    return view(ctx.db.read(id),opts.signal?.aborted?"cancelled":outcome,
+      undefined,issue??(outcome==="not_waited"?"reconciliation_pending":undefined));
+  };
   try {
     for (;;) {
       ctx.current();
       let r=ctx.db.read(id);
-      if(signal.aborted)return stopped();
+      if(signal.aborted)return finishWait();
+      // Local expiry closes the reply window, not the sender's receipt.
+      if(r.state==="closed" && r.reason==="expired")return finishWait("stopped");
       if(r.state==="closed" || r.state==="blocked")return view(r,"stopped");
       if(first&&!opts.initial&&!r.match&&r.delivery!=="delivered"){
         await receipt(ctx,r,signal).catch(()=>{issue="receipt_unavailable";});
-        if(signal.aborted)return stopped();
+        if(signal.aborted)return finishWait();
         r=ctx.db.read(id);
         if(r.state==="closed"||r.state==="blocked")return view(r,"stopped");
       }
@@ -226,21 +242,21 @@ export async function readReply(client: AimpBridgeClient, id: string, opts: Wait
         nextScan=Date.now()+4000;
         try{
           const answer=await resolveMatch(ctx,r,signal);
-          if(opts.signal?.aborted || (!answer && signal.aborted))return stopped();
+          if(opts.signal?.aborted || (!answer && signal.aborted))return finishWait();
           if(answer){
             // A crash between inbox fsync and index commit left an unacknowledged
             // copy. Reconcile the verified original, never issue an ACK by ID alone.
             if(!activeReceiver&&!r.match){
               try{await catchUp(ctx,signal);}catch{/* The next receiver scan can repair the ACK. */}
             }
-            const problem=await matchedReceipt(ctx,id,opts.signal);
+            const problem=await finalReceipt(ctx,id,"matched",opts.signal);
             ctx.current();
-            if(opts.signal?.aborted)return stopped();
+            if(opts.signal?.aborted)return finishWait();
             return view(ctx.db.read(id),"matched",answer,problem);
           }
           if(first&&!opts.initial&&r.state==="pending")await access(ctx,r.peer,r.act==="propose",r,signal);
         }catch(e){
-          if(signal.aborted)return stopped();
+          if(signal.aborted)return finishWait();
           if(e instanceof NoAccess){
             const blocked=ctx.db.read(id,row=>{
               if(row.state==="pending"){row.state="blocked";row.reason=e.message;}
@@ -255,10 +271,10 @@ export async function readReply(client: AimpBridgeClient, id: string, opts: Wait
         pullAt=Date.now()+4000;
         try{await catchUp(ctx,signal);}
         catch{issue="receiver_unavailable";}
-        if(signal.aborted)return stopped();
+        if(signal.aborted)return finishWait();
         if(ctx.db.read(id).match){first=false;continue;}
       }
-      if(!timeout)return view(r,"not_waited",undefined,issue);
+      if(!timeout)return view(ctx.db.read(id),"not_waited",undefined,issue);
       first=false;
       await changes.next(2000);
     }

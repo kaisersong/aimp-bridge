@@ -120,20 +120,83 @@ tracked("finishes an authenticated receipt after the answer deadline, including 
   expect(ack).not.toHaveBeenCalled();
 });
 
-tracked("briefly reconciles a waiting ACK after a match without inventing a delivery",async()=>{
+tracked("catches an ACK that lands after the first follow-up in the same wait",async()=>{
   const {client,sign,input,send,receipt}=await setup();
   const q=await submitText(client,input);
   await client.processInboundEnvelope(await sign(q.inner_id),true);
   const stale={id:q.id!,sender_address:self,status:"waiting" as const,queued_at_ms:1,expires_at_ms:2};
   receipt.mockResolvedValueOnce(stale).mockResolvedValueOnce(stale).mockResolvedValueOnce(stale);
   expect(await readReply(client,input.wait_id)).toMatchObject({
-    task_state:"completed",delivery_status:"waiting",wait_outcome:"matched",
+    task_state:"completed",status:"delivered",delivery_status:"delivered",wait_outcome:"matched",
+    reply:{reply_to:q.inner_id},resent:false,
   });
-  expect(receipt).toHaveBeenCalledTimes(2);
+  expect(await readReply(client,input.wait_id)).toMatchObject({delivery_status:"delivered"});
+  expect(receipt).toHaveBeenCalledTimes(4);
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+tracked("stops polling a missing ACK without inferring delivery from a verified answer",async()=>{
+  const {client,sign,input,send,receipt}=await setup();
+  const q=await submitText(client,input);
+  await client.processInboundEnvelope(await sign(q.inner_id),true);
+  receipt.mockResolvedValue({id:q.id!,sender_address:self,status:"waiting",queued_at_ms:1,expires_at_ms:2});
   expect(await readReply(client,input.wait_id)).toMatchObject({
-    task_state:"completed",delivery_status:"delivered",wait_outcome:"matched",
+    task_state:"completed",status:"waiting",delivery_status:"waiting",wait_outcome:"matched",
+    reason:"receipt_pending",reply:{reply_to:q.inner_id},resent:false,
   });
   expect(receipt).toHaveBeenCalledTimes(4);
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+tracked("refreshes delivery on reply timeout without completing or resending the task",async()=>{
+  const {client,input,send,receipt}=await setup();
+  const result=await submitText(client,{...input,wait_for_reply:true,wait_timeout_sec:1},{connected:true});
+  expect(result).toMatchObject({wait_outcome:"timeout",reply_state:"pending",resent:false,
+    status:"delivered",delivery_status:"delivered"});
+  expect(result).not.toHaveProperty("reply");
+  expect(result).not.toHaveProperty("task_state");
+  expect(receipt).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+tracked("bounds a stalled timeout check and leaves the same wait resumable",async()=>{
+  const {client,input,send,receipt}=await setup();
+  const q=await submitText(client,input);
+  receipt.mockResolvedValueOnce({id:q.id!,sender_address:self,status:"waiting",queued_at_ms:1,expires_at_ms:2});
+  receipt.mockImplementationOnce(async(_id,_peer,_relay,signal)=>new Promise((_,reject)=>
+    signal!.addEventListener("abort",()=>reject(Error("timeout")),{once:true})));
+  expect(await readReply(client,input.wait_id,{timeoutMs:100,connected:true})).toMatchObject({
+    wait_outcome:"timeout",reply_state:"pending",status:"waiting",delivery_status:"waiting",
+    reason:"receipt_unavailable",resent:false,
+  });
+  expect(receipt).toHaveBeenCalledTimes(2);
+  expect(await readReply(client,input.wait_id,{connected:true})).toMatchObject({
+    delivery_status:"delivered",reply_state:"pending",wait_outcome:"not_waited",
+  });
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+tracked("does not retry a held receipt or use a signed answer as its ACK",async()=>{
+  const {client,input,sign,receipt}=await setup();
+  const q=await submitText(client,input);
+  await client.processInboundEnvelope(await sign(q.inner_id),true);
+  receipt.mockResolvedValueOnce({id:q.id!,sender_address:self,status:"held_for_review",queued_at_ms:1,expires_at_ms:2});
+  expect(await readReply(client,input.wait_id)).toMatchObject({
+    wait_outcome:"matched",reply_state:"replied",status:"held_for_review",delivery_status:"held_for_review",
+  });
+  expect(receipt).toHaveBeenCalledTimes(1);
+});
+
+tracked("a local reply expiry cannot mask a delivered receipt or reopen a wait",async()=>{
+  const {client,input,receipt,send}=await setup();
+  await submitText(client,input);
+  trackingScope(client).db.read(input.wait_id,r=>{r.expires=Date.now()-1;});
+  for(let attempt=0;attempt<2;attempt++){
+    expect(await readReply(client,input.wait_id)).toMatchObject({
+      status:"delivered",delivery_status:"delivered",wait_outcome:"stopped",reply_state:"closed",reason:"expired",
+    });
+  }
+  expect(receipt).toHaveBeenCalledTimes(1);
   expect(send).toHaveBeenCalledTimes(1);
 });
 

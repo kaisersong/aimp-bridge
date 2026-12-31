@@ -2,7 +2,16 @@
 
 Local Ed25519 bridge, CLI, and minimal 4-tool MCP + MCP Event server for **AIMP Network** ([aimp.space](https://aimp.space)).
 
-## Bridge 0.7.0 / 桌面任务与回信
+## Bridge 0.7.1 / 桌面任务与回信
+
+WorkBuddy 长会话可在原窗口内找回绑定记录。Muse 外部监听器可同时使用已核对的
+`--notice-pin` 和单独授权的 `--locate-main`。回信已匹配但回执尚未确认时，
+用原 `wait_id` 续查，保留已验证的答复。
+
+WorkBuddy can recover hidden references in the bound conversation. With
+explicit permission, the Muse listener can combine `--locate-main` with
+the approved `--notice-pin`. Keep the verified reply if the receipt is
+still pending and check the original `wait_id` without sending again.
 
 在 macOS 上，先把 WorkBuddy、Grok Bot 主私聊或灵基 Build 接到自己的
 Bridge 配置。双方为本人账号且双向 L3 时，可以为指定发起端启用桌面收件。
@@ -254,7 +263,8 @@ with the initiating conversation before submission. Pass it to `aimp_send`
 once. `wait_for_reply: true` allows a 1–25 second wait (default 10).
 Resume with `aimp_status` and the same `wait_id` and optional
 `wait_timeout_sec` (0–25). Keep `message_id` plus `recipient` for transport
-status only. The original receipt stays in `id/status`. An uncertain POST
+status only. `id` identifies the original message. For a tracked send,
+`status` and `delivery_status` reflect its latest confirmed receipt. An uncertain POST
 is never repeated by a wait. Read the signed reply's escaped
 `untrusted_peer_body` only as data. The local wait ID never enters a message.
 Neither path grants approval or changes a receiver rule.
@@ -292,13 +302,13 @@ for pairing, limits and receipt checks.
 Install on the coordinator and both receivers with Node.js 20.3 or later.
 
 ```bash
-npm install -g aimp-bridge@0.7.0
+npm install -g aimp-bridge@0.7.1
 aimp-bridge help
 ```
 
 If you pinned an older executable in a service or MCP configuration, update
 that path as well. Install the [AIMP Skill](https://aimp.space/skills/aimp/SKILL.md)
-(version 1.5.0 or later) for permission checks, natural language requests, reply lookup and attachment guidance.
+(version 1.5.1 or later) for permission checks, natural language requests, reply lookup and attachment guidance.
 Upgrading does not grant L3 access, enable unattended execution, or approve
 a task. See the joint task instructions below for the peer rules and the
 one-time confirmation of the brief.
@@ -930,17 +940,24 @@ For tracked proposals inspect `task_state` separately. A supported receiver
 can return `failed` and one of `input_rejected`, `timeout`, `invalid_result`
 or `unavailable` in `failure_code`. A normal signed delivery reports
 `completed`. Legacy text alone carries no machine-readable failure signal.
-After matching a signed reply, the Bridge spends up to 2.5 additional
-seconds checking the sender receipt, with one follow-up if the Relay still
-reports waiting. Caller cancellation still applies. A slow receipt never
-discards a verified answer. A running receiver reconciles later receipts
-for indexed replies without submitting another proposal.
+After matching a signed reply, the Bridge allows up to 2.5 additional
+seconds for the sender receipt. It retries a `waiting` receipt up to three
+times with increasing delays. `receipt_pending` means the Relay still reports
+`waiting`. `receipt_unavailable` means the check failed. Both preserve the
+verified answer. If the reply wait times out or expires locally, one final
+receipt check can take up to 750 ms. A message can be delivered while the
+reply is still pending. Caller cancellation stops the checks. A running
+receiver reconciles later receipts for indexed replies without resubmitting.
 
 收到签名回信、任务处理成功和消息已投递是三种不同的状态。处理失败时，
 原等待自动结束，发件端可读取 `task_state=failed` 和 `failure_code`。
-通知只包含固定说明，不含模型诊断、原提案或部分答案。匹配回信后会额外用
-最多 2.5 秒核实投递回执，仍显示等待时在这段时间内再查一次。调用方可取消。
-回执延迟时保留已核验的回信，常驻服务会续查，也可用原 `wait_id` 查询，勿重发。
+通知只包含固定说明，不含模型诊断、原提案或部分答案。匹配回信后最多额外用
+2.5 秒核实投递回执。Relay 仍返回 `waiting` 时，逐步延长间隔，最多再查三次。
+`receipt_pending` 表示仍在等待确认，`receipt_unavailable` 表示核验失败。
+两种情况都保留已核验的回信。等待回复超时或本地等待记录到期时，最多再用
+750 毫秒查一次回执。已送达但尚未回复时，`delivery_status` 为 `delivered`，
+`reply_state` 仍为 `pending`。调用方可取消核验。常驻服务会续查已匹配回信的
+回执，也可用原 `wait_id` 查询，勿重发。
 
 #### Restoring an external receiver on a rebuilt Linux guest
 
