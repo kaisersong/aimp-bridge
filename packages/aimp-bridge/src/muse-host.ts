@@ -102,21 +102,22 @@ function requireIdle(rows:AX[],input:AX){
 
 // Never count assistant quotes, substrings, descendants of the composer,
 // repeated copies, or two fragments of the same message as identity.
-function pinnedNotices(rows:AX[],input:AX,pair:NoticePair){
+function pinnedNotices(rows:AX[],input:AX,pair:NoticePair):"verified"|"missing"|"invalid"{
   const [first,second]=pair.events;
   const composer=input.element_index;
   if(first===second || composer===undefined || input.parent_index===undefined ||
     rows.filter(r=>r.role==="AXWebArea" && r.element_index===input.parent_index).length!==1 ||
-    !mainButton(rows))return false;
-  const indexes=pair.events.map(id=>{
+    !mainButton(rows))return "invalid";
+  let previous=-1,missing=false;
+  for(const id of pair.events){
     const matches=rows.filter(r=>r.role==="AXStaticText" && r.value==="用户消息："+notice(id));
-    if(matches.length!==1)return;
+    if(!matches.length){missing=true;continue;}
     const entry=matches[0]!;
-    if(entry.parent_index!==input.parent_index ||
-       entry.element_index===undefined || entry.element_index>=composer)return;
-    return entry.element_index;
-  });
-  return indexes[0]!==undefined && indexes[1]!==undefined && indexes[0]<indexes[1];
+    if(matches.length!==1 || entry.parent_index!==input.parent_index || entry.element_index===undefined ||
+       entry.element_index<=previous || entry.element_index>=composer)return "invalid";
+    previous=entry.element_index;
+  }
+  return missing?"missing":"verified";
 }
 
 export function checkComposer(snapshot:Snapshot,target:Target,binding:MuseBinding,expected?:string,pair?:NoticePair){
@@ -125,7 +126,7 @@ export function checkComposer(snapshot:Snapshot,target:Target,binding:MuseBindin
   if(!pair && new Set(binding.anchors.filter(x=>anchors.includes(x))).size<2)throw Error("host_conversation_changed");
   const input=singleComposer(rows);
   if(!matches(input,/^(消息|Message|Message Muse)$/i)) throw Error("host_composer_unavailable");
-  if(pair && !pinnedNotices(rows,input,pair))throw Error("host_conversation_changed");
+  if(pair && pinnedNotices(rows,input,pair)!=="verified")throw Error("host_conversation_changed");
   if(expected===undefined)requireIdle(rows,input);
   else if(input.value!==expected)throw Error("host_text_unconfirmed");
   return input.element_token!;
@@ -163,7 +164,8 @@ export async function bindMuse(sender:string,recipient:string,names:string[],hos
   return binding;
 }
 
-type Host=Pick<MuseHost,"verify"|"presence"|"window"|"read"|"steps">;
+type Host=Pick<MuseHost,"verify"|"presence"|"window"|"read"|"steps">&
+  Partial<Pick<MuseHost,"idle"|"undisturbed"|"inBackground">>;
 async function pinnedPresence(binding:MuseBinding,host:Host){
   const presence=await host.presence(binding.nodes.map(n=>n.name));
   if(digest(presence.nodes)!==digest(binding.nodes))throw Error("host_identity_changed");
@@ -201,15 +203,97 @@ async function confirmedPresence(binding:MuseBinding,host:Host,event:HostNotific
   return stable;
 }
 
+function historyView(snapshot:Snapshot,target:Target,pair:NoticePair){
+  const rows=checkWindow(snapshot,target),input=singleComposer(rows),main=mainButton(rows)!;
+  requireIdle(rows,input);
+  if(!matches(input,/^(消息|Message|Message Muse)$/i) ||
+     rows.some(r=>r.role==="AXMenu" || r.role==="AXProgressIndicator"))
+    throw Error("host_history_unavailable");
+  const state=pinnedNotices(rows,input,pair);
+  if(state==="invalid")throw Error("host_conversation_changed");
+  return {rows,input,main,state};
+}
+
+// A missing row permits looking further up in an idle main chat. It never
+// proves the destination. Both complete originals must coexist in one frame.
+function historyTarget(snapshot:Snapshot,target:Target,pair:NoticePair){
+  const {rows,input,main,state}=historyView(snapshot,target,pair);
+  if(state==="verified")return;
+  const root=rows[0],w=root?.frame,top=main.element_index,bottom=input.element_index;
+  if(root?.role!=="AXWindow" || !w || !main.enabled || main.parent_index!==input.parent_index ||
+     top===undefined || bottom===undefined || top>=bottom)throw Error("host_history_unavailable");
+  // Use only visible text in this web area's message column. Never scroll
+  // coordinates, buttons, the sidebar, a nested quote or the editor.
+  const column=rows.filter(r=>{
+    const f=r.frame;
+    return r.role==="AXStaticText" && r.parent_index===input.parent_index && r.element_token &&
+      r.element_index!==undefined && top<r.element_index && r.element_index<bottom &&
+      f && f.w>80 && f.h>=8 && f.x>w.x+360 && f.x+f.w/2<w.x+w.w &&
+      f.y>w.y+110 && f.y+f.h/2<w.y+w.h-146;
+  });
+  const distance=(r:AX)=>Math.abs(r.frame!.y-(w.y+w.h*.43));
+  const token=column.sort((a,b)=>distance(a)-distance(b))[0]?.element_token;
+  if(!token)throw Error("host_history_unavailable");
+  return {token,position:digest(column.map(r=>[r.frame,text(r)]))};
+}
+
+async function requireQuietBackground(host:Host,target:Target,finished:bigint){
+  if(!await host.inBackground?.(target) || !await host.undisturbed?.(finished))
+    throw Error("host_console_busy");
+}
+
+// No titles or chat text are kept. Do not combine matches from different
+// pages. Each scroll uses the latest snapshot token and the original lease.
+async function findHistory(host:Host,target:Target,proof:()=>NoticePair,valid:()=>boolean,
+    confirmOffline:()=>Promise<Probe>,expires:number){
+  const positions=new Set<string>();
+  let finished:bigint|undefined,waitingAt:string|undefined,waits=0;
+  for(;;){
+    await confirmOffline();
+    const view=await host.read(target);
+    const row=historyTarget(view,target,proof());
+    if(!valid())throw Error("host_state_changed");
+    if(waitingAt && row?.position!==waitingAt)throw Error("host_history_changed");
+    if(!row)return {view,finished,scrolls:positions.size};
+    if(positions.has(row.position))throw Error("host_history_stalled");
+    if(positions.size>=16)throw Error("host_history_exhausted");
+    if(finished===undefined){
+      // A normal request typed on this Mac resets the idle timer. Wait
+      // without touching the UI while this same event and view are live.
+      if(!host.idle || !await host.inBackground?.(target))throw Error("host_console_busy");
+      if(!await host.idle()){
+        if(++waits>32 || expires-Date.now()<35_000)throw Error("host_console_busy");
+        waitingAt=row.position;
+        await delay(2000);
+        continue;
+      }
+      waitingAt=undefined;
+    }else await requireQuietBackground(host,target,finished);
+    positions.add(row.position);
+    proof();
+    if(!valid())throw Error("host_state_changed");
+    const after=await host.steps(target,[{scroll:{element_token:row.token,direction:"up",amount:10}}]);
+    finished=process.hrtime.bigint();
+    if(!valid())throw Error("host_state_changed");
+    historyView(after,target,proof());
+    await delay(1200);
+  }
+}
+
 // Only one click on the unique main-chat control. Re-read during rendering
 // without clicking again. No text until the pinned conversation is verified.
 async function selectMain(host:Host,target:Target,binding:MuseBinding,control:string,valid:()=>boolean,
-    proof?:()=>NoticePair){
+    proof?:()=>NoticePair,findPinnedHistory=false){
   let snapshot=await host.steps(target,[{click:{element_token:control}}]);
   for(let attempt=0; ; attempt++){
     if(!valid())throw Error("host_state_changed");
     try{return checkComposer(snapshot,target,binding,undefined,proof?.());}
     catch(error){
+      if(findPinnedHistory && proof && error instanceof Error && error.message==="host_conversation_changed"){
+        // A malformed or duplicate pin is not a reason to scroll.
+        historyView(snapshot,target,proof());
+        if(attempt>=2)return;
+      }
       if(attempt>=12 || !(error instanceof Error) ||
         !["host_conversation_changed","host_composer_unavailable"].includes(error.message))throw error;
       await delay(500);
@@ -221,9 +305,18 @@ async function selectMain(host:Host,target:Target,binding:MuseBinding,control:st
 // No general send-text operation. Only an issued host event can reach this
 // provider. The delivery button is used once, without foreground fallback.
 export async function notifyMuse(binding:MuseBinding,event:HostNotification,log:Log,host:Host=new MuseHost(),
-  live?:AbortSignal,locateMain=false,proof?:()=>NoticePair){
+  live?:AbortSignal,locateMain=false,verifyPair?:()=>NoticePair,options:{findPinnedHistory?:boolean}={}){
   const valid=()=>!live?.aborted && validHostEvent(event,binding.recipient,binding.sender);
   if(!valid())throw Error("invalid_host_event");
+  const search=options.findPinnedHistory===true;
+  if(search && (!locateMain || !verifyPair))throw Error("host_history_requires_pinned_navigation");
+  let expectedPin:string|undefined;
+  const proof=verifyPair && (()=>{
+    const pair=verifyPair();
+    expectedPin??=digest(pair);
+    if(digest(pair)!==expectedPin)throw Error("host_notice_proof_unavailable");
+    return pair;
+  });
   await host.verify();
   if(!valid())throw Error("host_state_changed");
   const confirmed=await confirmedPresence(binding,host,event,valid);
@@ -242,20 +335,30 @@ export async function notifyMuse(binding:MuseBinding,event:HostNotification,log:
   const main=locateMain?mainControl(snapshot,target):undefined;
   if(!valid())throw Error("host_state_changed");
   const body=notice(event.event);
-  let token:string;
+  let scrolls=0,finished:bigint|undefined;
+  if(search && proof && !main)historyView(snapshot,target,proof());
   if(main){
     // Re-read the approved lease and both local records before touching
     // the topic. Never fall back to the original anchors in pinned mode.
     proof?.();
     if(!valid())throw Error("host_state_changed");
     log("locating_main");
-    await selectMain(host,target,binding,main,valid,proof);
+    await selectMain(host,target,binding,main,valid,proof,search);
+  }
+  let view=snapshot;
+  if(search && proof){
+    ({view,finished,scrolls}=await findHistory(host,target,proof,valid,confirmOffline,event.expires));
+    if(finished!==undefined)await requireQuietBackground(host,target,finished);
+  }else if(main){
     await confirmOffline();
-    token=checkComposer(await host.read(target),target,binding,undefined,proof?.());
-    log("main_verified");
-  }else token=checkComposer(snapshot,target,binding,undefined,proof?.());
+    view=await host.read(target);
+  }
+  const token=checkComposer(view,target,binding,undefined,proof?.());
+  const history=scrolls?{history_scrolls:scrolls}:undefined;
+  if(main)log("main_verified",history);
   if(!valid())throw Error("host_state_changed");
   const typed=await host.steps(target,[{click:{element_token:token}},{type_text:{element_token:token,text:body}}]);
+  const typedAt=process.hrtime.bigint();
   // Web composers can commit their AX value one render after insertion.
   // Recheck without typing or submitting again.
   try { checkComposer(typed,target,binding,body,proof?.()); }
@@ -264,6 +367,10 @@ export async function notifyMuse(binding:MuseBinding,event:HostNotification,log:
     await delay(350);
   }
   await confirmOffline();
+  if(finished!==undefined){
+    await delay(350);
+    await requireQuietBackground(host,target,typedAt);
+  }
   // Checking both nodes can take time. Never submit a stale draft or a
   // send control captured before the last window / presence check.
   const currentView=await host.read(target);
@@ -275,7 +382,7 @@ export async function notifyMuse(binding:MuseBinding,event:HostNotification,log:
   // delivery is ambiguous, including timeout after the commit below.
   const button=buttons[0]?.element_token;
   if(!valid())throw Error("host_state_changed");
-  log("committing");
+  log("committing",history);
   const sent=await host.steps(target,[button?{click:{element_token:button}}:
     {press_key:{element_token:composer,key:"return"}}]);
   const shown=(s:Snapshot)=>{

@@ -66,6 +66,13 @@ export class MacWindow {
     const result=JSON.parse(await command(driver,["call",action,JSON.stringify({...args,session:this.session})],15000));
     return result.structuredContent??result.structured_content??result;
   }
+  async inBackground(target:Target):Promise<boolean>{
+    const {apps}=await this.call("list_apps",{});
+    if(!Array.isArray(apps))return false;
+    const active=apps.filter(app=>app?.active===true);
+    return active.length===1 && Number.isSafeInteger(active[0].pid) && active[0].pid!==target.pid &&
+      apps.filter(app=>app?.pid===target.pid && app.name===this.name && !app.active).length===1;
+  }
   async window(){
     const list=await this.call("list_windows",{app:this.appId});
     const wins=list.windows.filter((w:{app_name:string;title:string;layer:number;is_on_screen:boolean})=>
