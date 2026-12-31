@@ -61,7 +61,10 @@ export async function wakeCli(client:AimpBridgeClient,args:string[],flags:Record
   })();
   const pin=flags["notice-pin"];
   const locate=flags["locate-main"]==="true";
-  if((action==="notice-pin" || pin!==undefined) && (!lease || locate) ||
+  // Creating a pin still requires the owner to open the main chat.
+  // Only check/listen accept navigation with a previously approved pin.
+  if((action==="notice-pin" || pin!==undefined) && !lease ||
+     pin!==undefined && !/^[0-9a-f]{64}$/.test(pin) ||
      action==="check" && lease && pin===undefined)throw Error(usage);
   const proof=()=>{
     if(!leasePath || !lease)throw Error("invalid_host_lease");

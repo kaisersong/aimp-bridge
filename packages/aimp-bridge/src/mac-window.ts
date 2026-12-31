@@ -35,10 +35,13 @@ export async function meshStatus(){
 
 // IOHIDSystem reports elapsed nanoseconds, not the keys pressed. Require a
 // single measurement. Do not infer idleness from a quiet target application.
-export function quietConsole(status:string){
+function idleFor(status:string,minimum:number){
   const samples=[...status.matchAll(/^\s*"HIDIdleTime"\s*=\s*(\d+)\s*$/gm)];
   const ns=Number(samples[0]?.[1]);
-  return samples.length===1 && Number.isSafeInteger(ns) && ns>=60_000_000_000;
+  return samples.length===1 && Number.isSafeInteger(ns) && ns>=minimum;
+}
+export function quietConsole(status:string){
+  return idleFor(status,60_000_000_000);
 }
 export async function canFocusDesktop(){
   try{
@@ -50,6 +53,15 @@ export class MacWindow {
   private readonly session="aimp-host-"+randomHex(6);
   constructor(private readonly appId:string,private readonly name:string,private readonly executable:string){}
   idle(){return canFocusDesktop();}
+  // A driver gesture resets HIDIdleTime. Following the initial 60-second
+  // idle gate, reject activity since completion of our last verified gesture.
+  async undisturbed(since:bigint){
+    try{
+      const elapsed=Number(process.hrtime.bigint()-since);
+      if(!Number.isSafeInteger(elapsed) || elapsed<300_000_000)return false;
+      return idleFor(await command("/usr/sbin/ioreg",["-r","-c","IOHIDSystem","-d","1"],2000),elapsed);
+    }catch{return false;}
+  }
   private async call(action:string,args:object){
     const result=JSON.parse(await command(driver,["call",action,JSON.stringify({...args,session:this.session})],15000));
     return result.structuredContent??result.structured_content??result;

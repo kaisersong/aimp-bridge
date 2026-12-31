@@ -58,12 +58,26 @@ function anchorRows(rows:AX[],sender:string,recipient:string){
     text(r).includes(sender)).map(r=>digest(text(r))))];
 }
 
+// Muse changes the accessible name on unread updates. Accept only the
+// observed badge in the dedicated sidebar slot, never a topic by prefix.
+function mainButton(rows:AX[]){
+  const buttons=rows.filter(r=>r.role==="AXButton" && matches(r,/^(主聊天(?: 未读更新)?|Main chat)$/i));
+  const main=buttons[0];
+  if(buttons.length!==1 || !main)return;
+  if(main.label==="主聊天 未读更新"){
+    const area=main.parent_index,index=rows.indexOf(main),options=rows[index-1];
+    if(area===undefined || rows.filter(r=>r.role==="AXWebArea" && r.element_index===area).length!==1 ||
+       options?.role!=="AXPopUpButton" || options.parent_index!==area || options.label!=="旁聊选项")return;
+  }
+  return main;
+}
+
 function checkWindow(snapshot:Snapshot,target:Target){
   const rows=snapshot?.elements;
   if(!snapshot || snapshot.app_name!=="Muse" || snapshot.window_title!=="Muse" ||
      snapshot.pid!==target.pid || snapshot.window_id!==target.window_id || snapshot.truncated!==false ||
      !Array.isArray(rows) || rows.length!==snapshot.total_element_count || rows.length!==snapshot.returned_element_count ||
-     !rows.some(r=>r.role==="AXButton" && matches(r,/^(主聊天|Main chat)$/i)) ||
+     !mainButton(rows) ||
      rows.some(r=>["AXSheet","AXDialog","AXAlert"].includes(r.role??"") ||
        r.role==="AXButton" && matches(r,/^(移除附件|删除附件|移除文件|删除文件|移除图片|取消上传|取消编辑|取消回复|停止生成|Remove (?:attachment|file|image|photo)|Cancel (?:upload|edit|reply)|Stop generating)/i)))
     throw Error("host_window_changed");
@@ -93,7 +107,7 @@ function pinnedNotices(rows:AX[],input:AX,pair:NoticePair){
   const composer=input.element_index;
   if(first===second || composer===undefined || input.parent_index===undefined ||
     rows.filter(r=>r.role==="AXWebArea" && r.element_index===input.parent_index).length!==1 ||
-    rows.filter(r=>r.role==="AXButton" && matches(r,/^(主聊天|Main chat)$/i)).length!==1)return false;
+    !mainButton(rows))return false;
   const indexes=pair.events.map(id=>{
     const matches=rows.filter(r=>r.role==="AXStaticText" && r.value==="用户消息："+notice(id));
     if(matches.length!==1)return;
@@ -124,9 +138,8 @@ function mainControl(snapshot:Snapshot,target:Target){
   const input=singleComposer(rows);
   if(!matches(input,/^(?:Message in .+|在.+中发送消息|发消息到.+)$/i))return;
   requireIdle(rows,input);
-  const buttons=rows.filter(r=>r.role==="AXButton" && matches(r,/^(主聊天|Main chat)$/i));
-  const main=buttons[0];
-  if(buttons.length!==1 || !main?.enabled || main.selected || !main.element_token)
+  const main=mainButton(rows);
+  if(!main?.enabled || main.selected || !main.element_token)
     throw Error("host_main_chat_unavailable");
   return main.element_token;
 }
@@ -158,7 +171,6 @@ async function pinnedPresence(binding:MuseBinding,host:Host){
 }
 
 export async function probeMuse(binding:MuseBinding,host:Host=new MuseHost(),locateMain=false,pair?:NoticePair){
-  if(pair && locateMain)throw Error("host_notice_navigation_forbidden");
   await host.verify();
   const presence=await pinnedPresence(binding,host);
   const target=await host.window();
@@ -191,11 +203,12 @@ async function confirmedPresence(binding:MuseBinding,host:Host,event:HostNotific
 
 // Only one click on the unique main-chat control. Re-read during rendering
 // without clicking again. No text until the pinned conversation is verified.
-async function selectMain(host:Host,target:Target,binding:MuseBinding,control:string,valid:()=>boolean){
+async function selectMain(host:Host,target:Target,binding:MuseBinding,control:string,valid:()=>boolean,
+    proof?:()=>NoticePair){
   let snapshot=await host.steps(target,[{click:{element_token:control}}]);
   for(let attempt=0; ; attempt++){
     if(!valid())throw Error("host_state_changed");
-    try{return checkComposer(snapshot,target,binding);}
+    try{return checkComposer(snapshot,target,binding,undefined,proof?.());}
     catch(error){
       if(attempt>=12 || !(error instanceof Error) ||
         !["host_conversation_changed","host_composer_unavailable"].includes(error.message))throw error;
@@ -209,7 +222,6 @@ async function selectMain(host:Host,target:Target,binding:MuseBinding,control:st
 // provider. The delivery button is used once, without foreground fallback.
 export async function notifyMuse(binding:MuseBinding,event:HostNotification,log:Log,host:Host=new MuseHost(),
   live?:AbortSignal,locateMain=false,proof?:()=>NoticePair){
-  if(proof && locateMain)throw Error("host_notice_navigation_forbidden");
   const valid=()=>!live?.aborted && validHostEvent(event,binding.recipient,binding.sender);
   if(!valid())throw Error("invalid_host_event");
   await host.verify();
@@ -232,10 +244,14 @@ export async function notifyMuse(binding:MuseBinding,event:HostNotification,log:
   const body=notice(event.event);
   let token:string;
   if(main){
+    // Re-read the approved lease and both local records before touching
+    // the topic. Never fall back to the original anchors in pinned mode.
+    proof?.();
+    if(!valid())throw Error("host_state_changed");
     log("locating_main");
-    await selectMain(host,target,binding,main,valid);
+    await selectMain(host,target,binding,main,valid,proof);
     await confirmOffline();
-    token=checkComposer(await host.read(target),target,binding);
+    token=checkComposer(await host.read(target),target,binding,undefined,proof?.());
     log("main_verified");
   }else token=checkComposer(snapshot,target,binding,undefined,proof?.());
   if(!valid())throw Error("host_state_changed");

@@ -662,3 +662,63 @@ it("does not dispatch a scheduled task or imply a running process for externally
   await service(client,"remove",{});
   expect(existsSync(file)).toBe(false);
 });
+
+it("requires two visible and answered hooks under the same WorkBuddy rule and sender",async({onTestFinished})=>{
+  const h=await hooked(onTestFinished);
+  const rule=await h.book.edit(peer,async old=>({...old!,desktop:{
+    app:"workbuddy" as const,anchors:["a".repeat(64),"c".repeat(64)],foreground:true as const,
+  }}));
+  const enqueue=async(suffix:string,forRule=rule)=>{
+    const e=await h.sign(suffix);
+    await h.client.processInboundEnvelope(e,true);
+    expect(enqueueHook(h.client,e,forRule,Date.now()+3600000)).toBe(true);
+    return e;
+  };
+  const offer=async(suffix:string)=>{
+    const envelope=await enqueue(suffix);
+    let id="";
+    await offerDesktop(h.client,envelope,rule,async()=>true,()=>true,async(_b,ticket,_grant,commit)=>{
+      id=ticket;
+      expect(commit()).toBe(true);
+    },async()=>true);
+    expect(id).not.toBe("");
+    return {id,envelope};
+  };
+  const inspect=async(suffix:string,forRule=rule,invalid?:"absent"|"mismatched"|"duplicate")=>{
+    const envelope=await enqueue(suffix,forRule);
+    let checked=false,previous:string[]|undefined;
+    await offerDesktop(h.client,envelope,forRule,async()=>true,()=>true,async(_b,_t,_g,_commit,_host,history)=>{
+      if(invalid){
+        const rows=h.store.loadInbox();
+        const original=rows[0]!;
+        const altered={...original,outer:{...original.outer,payload_hash:"0".repeat(64)}};
+        vi.spyOn(h.store,"loadInbox").mockReturnValueOnce(invalid==="absent"?rows.slice(1):
+          invalid==="duplicate"?[original,...rows]:[altered,...rows.slice(1)]);
+      }
+      previous=history?.();
+      checked=true;
+      throw Error("no interaction");
+    },async()=>true);
+    expect(checked).toBe(true);
+    return previous;
+  };
+  const a=await offer("a");
+  await desktopTask(h.client,"workbuddy","aimp_inbox",{task_id:a.id});
+  await desktopTask(h.client,"workbuddy","aimp_send",{task_id:a.id,to:peer,act:"deliver",body:"first"});
+  await h.worker().process(a.envelope);
+  expect(await inspect("b")).toBeUndefined();
+  const c=await offer("c");
+  await desktopTask(h.client,"workbuddy","aimp_inbox",{task_id:c.id});
+  expect(await inspect("d")).toBeUndefined();
+  await desktopTask(h.client,"workbuddy","aimp_send",{task_id:c.id,to:peer,act:"deliver",body:"second"});
+  expect(await inspect("1")).toBeUndefined();
+  await h.worker().process(c.envelope);
+  expect(await inspect("e")).toEqual([a.id,c.id]);
+  expect(await inspect("2",rule,"absent")).toBeUndefined();
+  expect(await inspect("3",rule,"mismatched")).toBeUndefined();
+  expect(await inspect("4",rule,"duplicate")).toBeUndefined();
+  const changed=await h.book.edit(peer,async old=>({...old!,desktop:{
+    ...old!.desktop!,anchors:["9".repeat(64),"b".repeat(64)],
+  }}));
+  expect(await inspect("f",changed)).toBeUndefined();
+});

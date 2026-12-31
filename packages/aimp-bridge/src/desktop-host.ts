@@ -40,7 +40,7 @@ function hostFor(key:DesktopApp){
   });
 }
 
-type Host=Pick<MacWindow,"read"|"steps"|"window">&{verify():Promise<void>;idle?():Promise<boolean>};
+type Host=Pick<MacWindow,"read"|"steps"|"window">&Partial<Pick<MacWindow,"idle"|"undisturbed">>&{verify():Promise<void>};
 async function pinnedWindow(key:DesktopApp,custom?:Host){
   for(const host of custom?[custom]:hostFor(key)){
     try {
@@ -86,17 +86,40 @@ function rowsFor(snapshot:Snapshot,target:Target,binding:DesktopBinding){
         (["AXButton","AXPopUpButton","AXLink"].includes(r.role??"") &&
           (conflict.test(label(r)) || pendingControl.test(label(r))))))
     throw Error("desktop_window_changed");
+  return rows;
+}
+
+// An editor can expose its current value a second time as a static child.
+// Never treat that echo, the input placeholder or a sidebar button as history.
+function paired(rows:AX[],binding:DesktopBinding) {
+  const nodes=new Map<number,AX>();
+  for(const row of rows)if(row.element_index!==undefined){
+    if(nodes.has(row.element_index))return false;
+    nodes.set(row.element_index,row);
+  }
   const anchors=new Set<string>();
   for(const row of rows){
     if(row.role!=="AXStaticText")continue;
+    if(!/(?:evt_r1_|msg_)/.test(body(row)))continue;
+    let item:AX|undefined=row,depth=0;
+    while(item?.parent_index!==undefined && depth++<64){
+      item=nodes.get(item.parent_index);
+      if(!item || ["AXButton","AXTextArea","AXTextField","AXComboBox","AXMenuItem"].includes(item.role??""))break;
+      if(item.role==="AXWebArea")break;
+    }
+    if(row.parent_index!==undefined && item?.role!=="AXWebArea")continue;
     for(const value of body(row).match(/\b(?:evt_r1_[a-f0-9]{32}|msg_[a-zA-Z0-9_-]{12,100})\b/g)??[])anchors.add(digest(value));
   }
-  if(!binding.anchors.every(a=>anchors.has(a)))throw Error("desktop_chat_changed");
-  return rows;
+  return binding.anchors.every(a=>anchors.has(a));
 }
 
 export function checkDesktop(snapshot:Snapshot,target:Target,binding:DesktopBinding,expected?:string){
   const rows=rowsFor(snapshot,target,binding);
+  if(!paired(rows,binding))throw Error("desktop_chat_changed");
+  return checkEditor(rows,binding,expected);
+}
+
+function checkEditor(rows:AX[],binding:DesktopBinding,expected?:string){
   const inputs=rows.filter(r=>r.role==="AXTextArea"),input=inputs[0];
   if(inputs.length!==1 || !input?.enabled || !input.element_token ||
      (input.value!=null && typeof input.value!=="string"))throw Error("desktop_composer_unavailable");
@@ -132,6 +155,89 @@ export function checkDesktop(snapshot:Snapshot,target:Target,binding:DesktopBind
       buttons.length>1 || button?.enabled || (app!=="grokbot" && !button))
     throw Error("desktop_composer_busy");
   return input.element_token;
+}
+
+// A task title is not a binding. It only identifies the history pane that
+// belonged to a previously verified WorkBuddy editor. Never click a sidebar
+// entry or use a title in place of the two signed references.
+function workPane(rows:AX[]) {
+  const [root]=rows, w=root?.frame;
+  const areas=rows.filter(r=>r.role==="AXWebArea" && r.label==="WorkBuddy");
+  const area=areas[0]?.element_index;
+  if(root?.role!=="AXWindow" || !w || areas.length!==1 || area===undefined)return;
+  const dividers=rows.filter(r=>r.role==="AXSplitter" && r.parent_index===area);
+  const divider=dividers[0]?.frame;
+  if(dividers.length!==1 || !divider || divider.x<=w.x || divider.x>=w.x+w.w/2)return;
+  const heads=rows.filter(r=>r.role==="AXStaticText" && r.parent_index===area && r.frame &&
+    r.frame.x>divider.x && r.frame.h>=12 && r.frame.y>=w.y && r.frame.y+r.frame.h<=w.y+60 && body(r).trim());
+  const title=heads[0] && body(heads[0]);
+  if(heads.length!==1 || !title || title.length>512)return;
+  const items=rows.filter(r=>r.role==="AXButton" && r.parent_index===area && r.enabled && r.frame &&
+    r.frame.x<divider.x && r.frame.x+r.frame.w<=divider.x && label(r).startsWith(title+" "));
+  const item=items[0]?.element_index;
+  if(items.length!==1 || item===undefined || rows.filter(r=>r.parent_index===item &&
+      r.role==="AXStaticText" && body(r)===title).length!==1)return;
+  const editor=rows.find(r=>r.role==="AXTextArea");
+  const f=editor?.frame;
+  if(!f || f.x<=divider.x || f.y<=w.y+w.h/2 || f.x+f.w>w.x+w.w || f.y+f.h>w.y+w.h)return;
+  const pin=digest([title,w,divider.x,heads[0]!.frame,f.x,f.w]);
+  return {pin,top:w.y+88,bottom:f.y-24,left:f.x,right:f.x+f.w};
+}
+
+function historyRow(rows:AX[],pane:NonNullable<ReturnType<typeof workPane>>){
+  const middle=(pane.top+pane.bottom)/2;
+  const lines=rows.filter(row=>{
+    const f=row.frame;
+    return row.role==="AXStaticText" && row.element_token && f && f.w>=32 && f.h>=10 &&
+      f.x>=pane.left && f.x+f.w<=pane.right && f.y>pane.top && f.y+f.h<pane.bottom;
+  });
+  return lines.sort((a,b)=>Math.abs(a.frame!.y-middle)-Math.abs(b.frame!.y-middle))[0]?.element_token;
+}
+
+// A full, ordered pair of independently answered notifications from the
+// same rule may authorize looking for history, never typing or sending.
+function hasNotices(rows:AX[],tickets:string[],current:string){
+  const area=rows.find(r=>r.role==="AXWebArea")?.element_index;
+  const composer=rows.find(r=>r.role==="AXTextArea")?.element_index;
+  if(area===undefined || composer===undefined || tickets.length!==2 ||
+     new Set(tickets).size!==2 || tickets.includes(current) || !tickets.every(validTicket))return false;
+  let position=-1;
+  for(const ticket of tickets){
+    const notice=desktopNotice(ticket);
+    const lines=rows.filter(r=>r.role==="AXStaticText" && body(r)===notice);
+    const line=lines[0];
+    if(lines.length!==1 || line?.parent_index!==area || line.element_index===undefined ||
+       line.element_index>=composer || line.element_index<=position)return false;
+    position=line.element_index;
+  }
+  return true;
+}
+
+type Pane=NonNullable<ReturnType<typeof workPane>>;
+type ReadFrame=(measure?:boolean)=>Promise<Snapshot>;
+
+// WorkBuddy virtualizes earlier messages on input. Follow the same, validated
+// pane for a bounded number of scrolls. No navigation, text or submission.
+// Every gesture checks a fresh frame and activity since the previous one.
+async function findPair(host:Host,target:Target,binding:DesktopBinding,pane:Pane,
+    current:ReadFrame,frame:Snapshot,expected?:string,finished?:bigint){
+  for(let n=0;;n++){
+    const rows=rowsFor(frame,target,binding);
+    const view=workPane(rows);
+    if(view?.pin!==pane.pin)throw Error("desktop_chat_changed");
+    checkEditor(rows,binding,expected);
+    if(expected && rows.find(r=>r.role==="AXTextArea")?.value!==expected)
+      throw Error("desktop_unconfirmed_draft");
+    if(paired(rows,binding))return {frame,finished};
+    const token=historyRow(rows,view);
+    if(n>=3 || !token)throw Error("desktop_chat_changed");
+    if(!(finished===undefined ? await host.idle?.() : await host.undisturbed?.(finished)))
+      throw Error("desktop_console_busy");
+    await host.steps(target,[{scroll:{element_token:token,direction:"up",amount:7}}],true);
+    finished=process.hrtime.bigint();
+    await delay(750);
+    frame=await current(!expected);
+  }
 }
 
 // Both references come from an authenticated, already-matched pair on this device.
@@ -174,7 +280,7 @@ function typeInEditor(snapshot:Snapshot,token:string,message:string,binding:Desk
 }
 
 export async function notifyDesktop(binding:DesktopBinding,ticket:string,valid:()=>Promise<boolean>,
-    commit:()=>boolean,custom?:Host){
+    commit:()=>boolean,custom?:Host,previous?:()=>string[]|undefined){
   const message=desktopNotice(ticket);
   const {host,target}=await pinnedWindow(binding.app,custom);
   const current=async(measure=false)=>{
@@ -184,16 +290,31 @@ export async function notifyDesktop(binding:DesktopBinding,ticket:string,valid:(
     return host.read(target,measure);
   };
   const direct=binding.app==="grokbot";
-  const initial=await current(!direct);
+  let initial=await current(!direct);
+  const rows=rowsFor(initial,target,binding);
+  const pane=binding.app==="workbuddy" && binding.foreground ? workPane(rows) : undefined;
+  let scrolled:bigint|undefined;
+  if(!paired(rows,binding)){
+    const prior=pane && previous?.();
+    if(!pane || !prior || !hasNotices(rows,prior,ticket))
+      throw Error("desktop_chat_changed");
+    if(rows.some(r=>body(r).includes(ticket)))throw Error("desktop_duplicate_notice");
+    const found=await findPair(host,target,binding,pane,current,initial);
+    scrolled=found.finished;
+    initial=found.frame;
+  }
   const token=checkDesktop(initial,target,binding);
   if(initial.elements.some(r=>body(r).includes(ticket)))throw Error("desktop_duplicate_notice");
-  // In the main private chat an AX value edit reaches the composer. Synthetic
-  // background typing is rejected. Verify both the draft and Send in a new read.
   const edit=direct ? [{set_value:{element_token:token,value:message}}] : typeInEditor(initial,token,message,binding);
-  if(binding.foreground && !await host.idle?.())throw Error("desktop_console_busy");
+  if(binding.foreground && !(scrolled===undefined ? await host.idle?.() : await host.undisturbed?.(scrolled)))
+    throw Error("desktop_console_busy");
   await host.steps(target,edit,!direct && binding.foreground===true);
+  const finished=process.hrtime.bigint();
   await delay(400);
-  const button=checkDesktop(await current(),target,binding,message);
+  const frame=await current();
+  const found=pane ? await findPair(host,target,binding,pane,current,frame,message,finished) : {frame,finished};
+  const button=checkDesktop(found.frame,target,binding,message);
+  if(found.finished!==finished && !await host.undisturbed?.(found.finished!))throw Error("desktop_console_busy");
   // Durable before the only click. An ambiguous result never causes another send.
   if(!commit())throw Error("desktop_grant_changed");
   await host.steps(target,[{click:{element_token:button}}]);

@@ -78,6 +78,30 @@ for(const app of Object.keys(clients) as DesktopApp[]){
     expect(steps).toHaveBeenCalledTimes(2);
   });
 }
+it("rejects reference text from the editor, a conversation list or a malformed accessibility tree",()=>{
+  for(const parent of ["AXTextArea","AXButton","AXTextField","AXComboBox","AXMenuItem","missing","cycle","duplicate"]){
+    const s=view("workbuddy");
+    const binding={app:"workbuddy",anchors} as const;
+    const a=s.elements[2]!,b=s.elements[3]!;
+    Object.assign(a,{element_index:14,parent_index:1});
+    Object.assign(b,{element_index:15,parent_index:1});
+    expect(checkDesktop(s,target,binding)).toBe("input");
+    b.parent_index=12;
+    const rows:AX[]=[{role:"AXGroup",element_index:12,parent_index:11}];
+    if(parent==="cycle")rows[0]!.parent_index=12;
+    else if(parent==="duplicate")rows.push({role:"AXGroup",element_index:14,parent_index:1},
+      {role:"AXGroup",element_index:11,parent_index:1});
+    else if(parent!=="missing"){
+      const existing=s.elements.find(r=>r.role===parent);
+      if(existing)Object.assign(existing,{element_index:11,parent_index:1});
+      else rows.push({role:parent,element_index:11,parent_index:1});
+    }
+    s.elements.push(...rows);
+    s.total_element_count=s.returned_element_count=s.elements.length;
+    expect(()=>checkDesktop(s,target,binding)).toThrow("desktop_chat_changed");
+  }
+});
+
 it("recognizes the unread badge on the unique main Bot and requires an idle, unambiguous private chat",()=>{
   const screen=view("grokbot"),binding={app:"grokbot",anchors} as const;
   const marker=screen.elements.find(v=>v.label==="Grok Bot, 主 Bot")!;
@@ -187,4 +211,139 @@ it("requires explicit opt-in for a foreground edit and never retries a failed ed
     expect(steps).toHaveBeenCalledTimes(1);
     expect(steps.mock.calls[0]?.[2]).toBe(false);
   }
+});
+
+function taskHistory(value="",present=true,title="Fixture task",extra:AX[]=[]){
+  const labels:AX[]=[
+    {role:"AXButton",label:title+" 1小时前",enabled:true,element_index:11,parent_index:1,
+      frame:{x:1410,y:120,w:200,h:38}},
+    {role:"AXStaticText",value:title,element_index:12,parent_index:11},
+    {role:"AXSplitter",element_index:13,parent_index:1,frame:{x:1640,y:30,w:3,h:900}},
+    {role:"AXStaticText",value:title,element_index:14,parent_index:1,frame:{x:1650,y:38,w:200,h:28}},
+    {role:"AXStaticText",value:"Older message",element_token:"history",element_index:15,parent_index:1,
+      frame:{x:1770,y:440,w:340,h:25}},
+  ];
+  const v=view("workbuddy",value,[...labels,...extra]);
+  if(!present)v.elements.splice(2,2);
+  v.total_element_count=v.returned_element_count=v.elements.length;
+  return v;
+}
+
+it("reacquires both original references after WorkBuddy auto-scrolls, with one edit and one click",async()=>{
+  const message=desktopNotice(ticket);
+  let v=taskHistory(),committed=false;
+  const steps=vi.fn(async(_w:typeof target,ops:object[],front=false)=>{
+    if("click"in ops[0]! && ops.length===2){
+      expect(front).toBe(true);
+      v=taskHistory(message,false);
+    }else if("scroll"in ops[0]!){
+      expect(ops).toEqual([{scroll:{element_token:"history",direction:"up",amount:7}}]);
+      expect(front).toBe(true);
+      expect(committed).toBe(false);
+      v=taskHistory(message);
+      v.elements.find(r=>r.role==="AXButton" && r.label==="发送")!.element_token="fresh";
+    }else{
+      expect(committed).toBe(true);
+      expect(front).toBe(false);
+      expect(ops).toEqual([{click:{element_token:"fresh"}}]);
+      v=taskHistory("",false,"Fixture task",[{role:"AXStaticText",value:message}]);
+    }
+    return v;
+  });
+  const host={window:async()=>target,verify:async()=>{},read:async()=>v,steps,
+    idle:async()=>true,undisturbed:async()=>true};
+  const valid=vi.fn(async()=>true);
+  await notifyDesktop({app:"workbuddy",anchors,foreground:true},ticket,valid,()=>committed=true,host);
+  expect(steps).toHaveBeenCalledTimes(3);
+  expect(valid).toHaveBeenCalledTimes(3);
+});
+
+it.each(["switched","busy","partial","approval","reference missing","revoked","reused input","resized","background"])(
+ "stops before submit when history verification fails (%s)", async fail=>{
+  const message=desktopNotice(ticket);
+  let v=taskHistory(), live=true;
+  const commit=vi.fn(()=>true);
+  const steps=vi.fn(async(_w:typeof target,ops:object[])=>{
+    if("scroll"in ops[0]!){
+      if(fail==="revoked")live=false;
+      if(fail==="reused input")v=taskHistory(message+" + unsent text");
+      return v;
+    }
+    v=taskHistory(message+(fail==="partial"?" extra":""),false,
+      fail==="switched"?"Unrelated task":"Fixture task",
+      fail==="approval"?[{role:"AXButton",label:"允许一次"}]:[]);
+    if(fail==="resized")v.elements[0]!.frame!.w+=30;
+    return v;
+  });
+  const host={window:async()=>target,verify:async()=>{},read:async()=>v,steps,
+    idle:async()=>true,undisturbed:async()=>fail!=="busy"};
+  await expect(notifyDesktop({app:"workbuddy",anchors,foreground:fail==="background"?undefined:true},ticket,
+    async()=>live,commit,host)).rejects.toThrow(/desktop_/);
+  expect(commit).not.toHaveBeenCalled();
+  expect(steps).toHaveBeenCalledTimes(fail==="reference missing"?4:fail==="revoked"||fail==="reused input"?2:1);
+});
+
+it("reacquires both references before entry and again after the editor scrolls away",async()=>{
+  const prior="d_"+"7b".repeat(12),second="d_"+"8c".repeat(12);
+  function recent(){
+    const v=taskHistory("",false,"Fixture task",
+      [{role:"AXStaticText",element_index:21,parent_index:1,value:desktopNotice(prior)},
+       {role:"AXStaticText",element_index:22,parent_index:1,value:desktopNotice(second)}]);
+    v.elements.find(r=>r.role==="AXTextArea")!.element_index=30;
+    return v;
+  }
+  let v=recent();
+  const steps=vi.fn(async(_w:typeof target,ops:object[],front=false)=>{
+    if("scroll"in ops[0]!){
+      expect(front).toBe(true);
+      const edited=v.elements.some(r=>r.role==="AXTextArea" && r.value===desktopNotice(ticket));
+      v=taskHistory(edited?desktopNotice(ticket):"");
+    }else if(ops.length===2){
+      expect(front).toBe(true);
+      v=taskHistory(desktopNotice(ticket),false);
+    }else{
+      expect(front).toBe(false);
+      v=taskHistory("",false,"Fixture task",[{role:"AXStaticText",value:desktopNotice(ticket)}]);
+    }
+    return v;
+  });
+  const b={app:"workbuddy",anchors,foreground:true} as const;
+  const host={window:async()=>target,verify:async()=>{},read:async()=>v,steps,
+    idle:async()=>true,undisturbed:async()=>true};
+  const priorRecord=vi.fn(()=>[prior,second]);
+  const commit=vi.fn(()=>true);
+  for(const changed of ["draft","missing","partial","quoted","wrong","same","duplicate","after input","blocked","busy",
+    "only one","reversed","repeat","missing second","modified","title missing","duplicate sidebar"]){
+    v=recent();
+    const line=v.elements.find(r=>r.element_index===21)!;
+    const editor=v.elements.find(r=>r.role==="AXTextArea")!;
+    if(changed==="draft")editor.value="unsent";
+    if(changed==="partial")line.value=desktopNotice(prior).slice(0,-1);
+    if(changed==="quoted")line.parent_index=11;
+    if(changed==="duplicate"){
+      v.elements.push({...line,element_index:23});
+      v.total_element_count=v.returned_element_count=v.elements.length;
+    }
+    if(changed==="after input")line.element_index=31;
+    const saved=changed==="wrong"?"d_"+"44".repeat(12):changed==="same"?ticket:prior;
+    if(changed==="modified")line.value=">"+desktopNotice(prior);
+    if(changed==="missing second")v.elements.find(r=>r.element_index===22)!.value="";
+    if(changed==="title missing")v.elements.find(r=>r.element_index===14)!.value="";
+    if(changed==="duplicate sidebar"){
+      v.elements.push({...v.elements.find(r=>r.element_index===11)!,element_index:24});
+      v.total_element_count=v.returned_element_count=v.elements.length;
+    }
+    const proof=changed==="missing"?undefined:()=>changed==="only one"?[prior]:
+      changed==="reversed"?[second,prior]:changed==="repeat"?[prior,prior]:[saved,second];
+    await expect(notifyDesktop(b,ticket,async()=>changed!=="blocked",commit,
+      {...host,idle:async()=>changed!=="busy"},proof)).rejects.toThrow(/desktop_/);
+  }
+  expect(steps).not.toHaveBeenCalled();
+  expect(commit).not.toHaveBeenCalled();
+  v=recent();
+  await notifyDesktop(b,ticket,async()=>true,commit,host,priorRecord);
+  expect(steps.mock.calls.map(([,ops])=>"scroll"in ops[0]!?"scroll":ops.length===2?"edit":"submit"))
+    .toEqual(["scroll","edit","scroll","submit"]);
+  expect(priorRecord).toHaveBeenCalledTimes(1);
+  expect(commit).toHaveBeenCalledTimes(1);
 });

@@ -149,11 +149,23 @@ aimp-bridge wake check --data-dir "$HOST" --lease-file "$HOST/authorized.json" -
 aimp-bridge wake listen --data-dir "$HOST" --lease-file "$HOST/authorized.json" --notice-pin "$PIN"
 ```
 
-This mode excludes `--locate-main`. It never scrolls, changes chats or sends
-probe messages. Both records must still exist and both messages must still
-match before sending. Missing evidence (including a pruned reservation),
-an edited lease or changed device requires a new owner review. The lease's
-`not_before` restriction on incoming tasks remains in force.
+A notice pin alone keeps the current chat in place. If the owner also
+permits selection of the main chat, combine the **existing** pin with
+`--locate-main` on the same Mac.
+
+```sh
+aimp-bridge wake check --data-dir "$HOST" --lease-file "$HOST/authorized.json" --notice-pin "$PIN" --locate-main
+aimp-bridge wake listen --data-dir "$HOST" --lease-file "$HOST/authorized.json" --notice-pin "$PIN" --locate-main
+```
+
+A read-only check can report `needs_main`. It cannot verify the destination
+until the listener receives an eligible event and confirms both nodes are
+offline. The listener rechecks the lease and both local reservations before
+one main-chat selection. It verifies both complete user notices in order
+after selection and again before sending. There is no scrolling, probe
+message, automatic pin replacement or fallback to other conversation
+markers. Missing evidence, a changed device or an edited lease requires a
+new owner review. The lease's `not_before` restriction remains in force.
 
 To disable the route, run the following on the receiver. Revoke the old
 route before changing the host key or pairing. Disabling the inbox rule
@@ -169,6 +181,13 @@ aimp-bridge wake revoke --data-dir "$BRIDGE_DATA_DIR" --from desk@alice.aimp.spa
 均停止。带该参数的 `wake check` 只检查，返回 `needs_main` 表示还需要定位主聊天。
 若最后在线时间过于接近现在或略晚于本机，必须连续观察 30 秒，两节点均无活动且
 时间戳保持不变。时间戳缺失或超前超过 10 分钟时停止。
+
+若已在主聊天中核对并固定两条历史通知，经本人同意后，
+可以将原有的 `--notice-pin` 与 `--locate-main` 一起使用。只读检查返回
+`needs_main` 时，目标会话仍待核对。监听器收到符合授权的新任务并确认离线后，
+会先核对原授权和本机两条发送记录，最多点击一次同一窗口中唯一的主聊天。
+进入主聊天后与发送前均须按原顺序逐字核对两条用户通知。缺少任一条即停止，
+不会自行更换记录，也不会改用其他标记。生成新指纹仍须本人先打开主聊天。
 
 外部主机只收到事件编号、投递编号、双方地址与时间。两节点均离线且可确认身份、
 原聊天仍可核对、输入框为空时，桌面适配器才会后台发送一条固定通知，请对方回显
@@ -851,6 +870,15 @@ the composer bounds. The receiver rechecks the exact text, conversation,
 permission and enabled button before one background click. A failed edit
 never triggers a second edit or a fallback to another window.
 
+With foreground access enabled, WorkBuddy may scroll within the current
+conversation to find both original references when earlier messages are hidden.
+Before typing, a search requires two complete, ordered notifications for distinct
+answered tasks under the same sender and rule. After typing, it requires the
+exact unsent notification. Bridge rechecks the same pane and stops after three
+upward scrolls per search. The original references are mandatory both before
+typing and before sending. If verification fails, check the original task before
+clearing any unsent text.
+
 The notification contains a random task number and fixed instructions.
 The client uses `aimp_inbox` with only `task_id` to claim the fenced text
 once, then `aimp_send` with exactly `task_id`, `to` equal to the returned
@@ -870,12 +898,16 @@ Only enable this for a trusted account and a dedicated text-only conversation.
 在指定私聊完成一条可追踪提案后，使用该会话的等待编号绑定桌面规则。
 收件服务只向已打开并核对过的会话发一次编号通知。客户端通过本机 MCP
 领取纯文本任务并填写结果。请保持客户端登录、目标会话可见且输入框为空。
-若界面切换、旧记录已滚出可读范围、正在生成或需要用户批准，自动处理会停止。
+若界面切换、无法核对原绑定记录、正在生成或需要用户批准，自动处理会停止。
 任务正文将交给选定的客户端和模型服务，请仅在可信的专用会话中启用。
 默认只在后台输入。若 WorkBuddy 或灵基 Build 拒绝后台输入，可在设置规则时
 加上 `--desktop-foreground` 并单独确认。输入编号时会短暂切换到核对过的
 窗口。键鼠连续空闲一分钟后才会尝试，任务原有的截止时间不变。
 发送前会再次核对会话、权限、完整草稿和发送按钮。
+开启前台输入后，若 WorkBuddy 隐藏旧消息，Bridge 可在原会话内向上滚动查找，
+每次最多三次。输入前查找需要按顺序核对同一发送方、同一规则下两条不同任务的完整通知，
+且这两条任务都已答复。输入后查找需要逐字核对本次未发送的通知。
+输入前和发送前都必须看到两条原绑定记录。核对失败时自动停止，请先核对原任务再清理草稿。
 需要关闭此选项时，省略该参数重新绑定原会话。
 
 更新 Bridge 后，在客户端里核对 `aimp_send` 的说明是否已经出现“小K”。
