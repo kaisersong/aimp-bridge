@@ -189,10 +189,33 @@ export async function offerDesktop(client:AimpBridgeClient,e:RelayEnvelope,rule:
   const update=(from:string,to:string)=>journal(dir,db=>
     (to!=="committed" || (active(db) && current())) && db.prepare(`UPDATE desktop_notices SET state=?,updated=?
      WHERE id=? AND scope=? AND ticket=? AND state=?`).run(to,Date.now(),id,scope,ticket,from).changes===1);
+  // These records may only identify the history pane for scrolling. They
+  // never authorize typing or sending. The local scope pins the device,
+  // Relay, sender, enrollment, owner link and exact original desktop binding.
+  const previous=()=>{
+    if(desktop.app!=="workbuddy" || !desktop.foreground)return;
+    const records=journal(dir,db=>db.prepare(`SELECT n.ticket,n.id,h.proof FROM desktop_notices n
+      JOIN hook_events h ON n.id=h.id AND n.scope=h.scope
+      WHERE n.scope=? AND n.app='workbuddy' AND n.sender=? AND n.id<>?
+        AND n.state='visible' AND h.state='closed' AND h.queued<=h.taken
+        AND h.taken<=h.answered AND h.answered<h.deadline
+      ORDER BY n.updated DESC,n.id DESC LIMIT 2`).all(scope,e.from,id));
+    if(records.length!==2)return;
+    const inbox=client.store.loadInbox();
+    const tickets:string[]=[];
+    for(const record of records.reverse()){
+      if(!validTicket(record.ticket))return;
+      const matches=inbox.filter(({outer:p})=>p.from===e.from && p.to===e.to &&
+        p.sender_key_id===e.sender_key_id && taskId(p)===record.id && stamp(p)===record.proof);
+      if(matches.length!==1)return;
+      tickets.push(record.ticket);
+    }
+    return tickets;
+  };
   let committed=false;
   try{
     await notify(desktop,ticket,async()=>await allowed() && journal(dir,active),
-      ()=>committed=update("reserved","committed"));
+      ()=>committed=update("reserved","committed"),undefined,previous);
     if(!committed)throw Error("desktop_not_committed");
     update("committed","visible");
     return {state:"visible"} as const;
