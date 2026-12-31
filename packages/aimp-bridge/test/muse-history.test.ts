@@ -214,12 +214,88 @@ it("cancels the pending submit if the user takes over after text entry",async()=
 it("waits for the sender to finish using the same Mac without a second event or click",async()=>{
   const {run,state,calls,host,proof}=fixture(true);
   state.next=n=>snapshot(n,originals);
-  host.idle.mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+  // Selecting the main chat itself resets the physical idle timer. Only
+  // request a full idle interval while the original topic is still open.
+  let attempts=0;
+  host.idle.mockImplementation(async()=>{
+    expect(calls).toEqual([]);
+    return ++attempts===3;
+  });
   await run();
   expect(host.idle).toHaveBeenCalledTimes(3);
   expect(proof.mock.calls.length).toBeGreaterThan(4);
   expect(calls).toHaveLength(4);
   expect(calls.filter(c=>"scroll" in c[0]!)).toHaveLength(1);
+});
+
+it.each(["topic","main","title","window","active","draft","attachment","menu","busy","online","revoked","expired","cancelled"])(
+  "makes no navigation gesture if %s changes during the idle wait",async fault=>{
+    const {run,host,calls,signal,proof,presence,e,log}=fixture(true);
+    host.idle.mockImplementationOnce(async()=>{
+      const next=snapshot(0,[],fault==="draft"?"in progress":"",fault!=="main");
+      if(fault==="topic")next.elements.at(-1)!.label="在另一话题中发送消息";
+      if(fault==="title")next.window_title="other";
+      if(fault==="attachment")next.elements[4]={role:"AXButton",label:"移除附件"};
+      if(fault==="menu")next.elements[4]={role:"AXMenu"};
+      if(fault==="busy")next.elements[4]={role:"AXProgressIndicator"};
+      if(fault==="window")host.window.mockResolvedValue({...target,window_id:62});
+      if(fault==="active")host.inBackground.mockResolvedValue(false);
+      if(fault==="online")host.presence.mockResolvedValue({...presence,offline:false});
+      if(fault==="revoked")proof.mockImplementation(()=>{throw Error("host_notice_proof_unavailable");});
+      if(fault==="expired")e.expires=Date.now()-1;
+      if(fault==="cancelled")signal.abort();
+      host.read=async()=>next;
+      return false;
+    });
+    await expect(run()).rejects.toThrow(/host_/);
+    expect(calls).toEqual([]);
+    expect(log.mock.calls.map(([name])=>name)).toEqual(["offline"]);
+  });
+
+it("does not click a topic when the remaining event budget cannot cover waiting",async()=>{
+  const {run,calls,host,e}=fixture(true);
+  e.expires=Date.now()+20_000;
+  host.idle.mockResolvedValue(false);
+  await expect(run()).rejects.toThrow("host_console_busy");
+  expect(calls).toEqual([]);
+});
+
+it("selects once using the current token after waiting and lets the main pane finish loading",async()=>{
+  const {run,calls,host,state}=fixture(true);
+  const read=host.read,steps=host.steps;
+  let frames=0;
+  host.idle.mockResolvedValueOnce(false);
+  host.read=async()=>{
+    const s=await read();
+    if(!calls.length && host.idle.mock.calls.length)s.elements[2]!.element_token="fresh";
+    if(calls.length===1 && ++frames<4)return snapshot(frames,[]);
+    return s;
+  };
+  host.steps=async(t,ops)=>{
+    if(!calls.length){
+      expect(ops).toEqual([{click:{element_token:"fresh"}}]);
+      return steps(t,[{click:{element_token:"main"}}]);
+    }
+    if("scroll" in ops[0]!)expect(frames).toBeGreaterThanOrEqual(5);
+    return steps(t,ops);
+  };
+  state.next=n=>snapshot(n,originals);
+  await run();
+  expect(calls).toHaveLength(4);
+  expect(host.idle).toHaveBeenCalledTimes(2);
+});
+
+it.each(["activity","draft","unstable"])("stops on %s just after selecting the main chat",async fault=>{
+  const {run,calls,host}=fixture(true);
+  const read=host.read;
+  let page=0;
+  host.read=async()=>{
+    if(!calls.length)return read();
+    if(fault==="activity")host.undisturbed.mockResolvedValue(false);
+    return snapshot(++page,[],fault==="draft"?"a draft":"",fault==="draft");
+  };
+  await expect(run()).rejects.toThrow(/host_/);
+  expect(calls).toEqual([[{click:{element_token:"main"}}]]);
 });
 
 it("does not resume a changed main view or an expired event after waiting for the Mac",async()=>{

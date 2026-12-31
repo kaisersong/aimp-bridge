@@ -242,33 +242,61 @@ async function requireQuietBackground(host:Host,target:Target,finished:bigint){
     throw Error("host_console_busy");
 }
 
+// A sender on this Mac can reset the idle timer. Wait on the *original*
+// screen before any navigation, never on a newly opening conversation.
+function startingView(view:Snapshot,target:Target,pair:NoticePair){
+  if(!mainControl(view,target)){
+    const row=historyTarget(view,target,pair);
+    return row && digest(["main",row.position]);
+  }
+  const rows=view.elements,input=singleComposer(rows),main=mainButton(rows)!;
+  if(rows.some(r=>r.role==="AXMenu" || r.role==="AXProgressIndicator"))
+    throw Error("host_history_unavailable");
+  return digest(["topic",rows[0]?.frame,input.label,input.parent_index,main.label,main.parent_index]);
+}
+
+async function waitBeforeLookup(host:Host,target:Target,view:Snapshot,proof:()=>NoticePair,
+    valid:()=>boolean,confirmOffline:()=>Promise<Probe>,expires:number){
+  const origin=startingView(view,target,proof());
+  if(!origin){
+    // Already visible: preserve the separate offline and composer checks.
+    await confirmOffline();
+    const current=await host.read(target);
+    if(historyView(current,target,proof()).state!=="verified")throw Error("host_conversation_changed");
+    return current;
+  }
+  for(let waits=0; ;waits++){
+    if(!valid())throw Error("host_state_changed");
+    if(!host.idle || !await host.inBackground?.(target))throw Error("host_console_busy");
+    if(await host.idle()){
+      if(!valid())throw Error("host_state_changed");
+      proof();
+      return view;
+    }
+    if(waits>=32 || expires-Date.now()<35_000)throw Error("host_console_busy");
+    await delay(2000);
+    await confirmOffline();
+    view=await host.read(target);
+    if(startingView(view,target,proof())!==origin)throw Error("host_history_changed");
+  }
+}
+
 // No titles or chat text are kept. Do not combine matches from different
 // pages. Each scroll uses the latest snapshot token and the original lease.
 async function findHistory(host:Host,target:Target,proof:()=>NoticePair,valid:()=>boolean,
-    confirmOffline:()=>Promise<Probe>,expires:number){
+    confirmOffline:()=>Promise<Probe>,view:Snapshot,finished?:bigint){
   const positions=new Set<string>();
-  let finished:bigint|undefined,waitingAt:string|undefined,waits=0;
   for(;;){
-    await confirmOffline();
-    const view=await host.read(target);
+    if(finished!==undefined){
+      await confirmOffline();
+      view=await host.read(target);
+      await requireQuietBackground(host,target,finished);
+    }
     const row=historyTarget(view,target,proof());
     if(!valid())throw Error("host_state_changed");
-    if(waitingAt && row?.position!==waitingAt)throw Error("host_history_changed");
     if(!row)return {view,finished,scrolls:positions.size};
     if(positions.has(row.position))throw Error("host_history_stalled");
     if(positions.size>=16)throw Error("host_history_exhausted");
-    if(finished===undefined){
-      // A normal request typed on this Mac resets the idle timer. Wait
-      // without touching the UI while this same event and view are live.
-      if(!host.idle || !await host.inBackground?.(target))throw Error("host_console_busy");
-      if(!await host.idle()){
-        if(++waits>32 || expires-Date.now()<35_000)throw Error("host_console_busy");
-        waitingAt=row.position;
-        await delay(2000);
-        continue;
-      }
-      waitingAt=undefined;
-    }else await requireQuietBackground(host,target,finished);
     positions.add(row.position);
     proof();
     if(!valid())throw Error("host_state_changed");
@@ -285,18 +313,36 @@ async function findHistory(host:Host,target:Target,proof:()=>NoticePair,valid:()
 async function selectMain(host:Host,target:Target,binding:MuseBinding,control:string,valid:()=>boolean,
     proof?:()=>NoticePair,findPinnedHistory=false){
   let snapshot=await host.steps(target,[{click:{element_token:control}}]);
+  const selectedAt=process.hrtime.bigint();
+  let previous:string|undefined;
   for(let attempt=0; ; attempt++){
     if(!valid())throw Error("host_state_changed");
-    try{return checkComposer(snapshot,target,binding,undefined,proof?.());}
+    if(findPinnedHistory){
+      const rows=checkWindow(snapshot,target);
+      if(rows.some(r=>r.role==="AXTextArea"))requireIdle(rows,singleComposer(rows));
+    }
+    try{
+      checkComposer(snapshot,target,binding,undefined,proof?.());
+      if(findPinnedHistory && !attempt)await delay(350);
+      return selectedAt;
+    }
     catch(error){
       if(findPinnedHistory && proof && error instanceof Error && error.message==="host_conversation_changed"){
-        // A malformed or duplicate pin is not a reason to scroll.
+        // A new view can reflow as it mounts. Reject invalid pins and
+        // drafts immediately. Require two stable reads before scrolling.
         historyView(snapshot,target,proof());
-        if(attempt>=2)return;
+        if(attempt>=2){
+          const row=historyTarget(snapshot,target,proof());
+          if(row && row.position===previous)return selectedAt;
+          previous=row?.position;
+        }
+      }else{
+        previous=undefined;
       }
       if(attempt>=12 || !(error instanceof Error) ||
         !["host_conversation_changed","host_composer_unavailable"].includes(error.message))throw error;
       await delay(500);
+      if(findPinnedHistory)await requireQuietBackground(host,target,selectedAt);
       snapshot=await host.read(target);
     }
   }
@@ -331,23 +377,25 @@ export async function notifyMuse(binding:MuseBinding,event:HostNotification,log:
   };
   const current=await confirmOffline();
   log("offline",{lastSeen:Math.max(...current.seen),localObservation:!current.offline});
-  const snapshot=await host.read(target);
+  let snapshot=await host.read(target);
+  if(search && proof)
+    snapshot=await waitBeforeLookup(host,target,snapshot,proof,valid,confirmOffline,event.expires);
   const main=locateMain?mainControl(snapshot,target):undefined;
   if(!valid())throw Error("host_state_changed");
   const body=notice(event.event);
   let scrolls=0,finished:bigint|undefined;
-  if(search && proof && !main)historyView(snapshot,target,proof());
   if(main){
     // Re-read the approved lease and both local records before touching
     // the topic. Never fall back to the original anchors in pinned mode.
     proof?.();
     if(!valid())throw Error("host_state_changed");
     log("locating_main");
-    await selectMain(host,target,binding,main,valid,proof,search);
+    const clicked=await selectMain(host,target,binding,main,valid,proof,search);
+    if(search)finished=clicked;
   }
   let view=snapshot;
   if(search && proof){
-    ({view,finished,scrolls}=await findHistory(host,target,proof,valid,confirmOffline,event.expires));
+    ({view,finished,scrolls}=await findHistory(host,target,proof,valid,confirmOffline,snapshot,finished));
     if(finished!==undefined)await requireQuietBackground(host,target,finished);
   }else if(main){
     await confirmOffline();

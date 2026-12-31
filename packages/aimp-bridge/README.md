@@ -179,10 +179,12 @@ If the owner separately permits the listener to look up hidden notices,
 append `--find-pinned-history` to the last `wake listen` command. It requires
 the existing lease, pin and `--locate-main`. A qualifying offline event can
 then scroll up at most 16 times in the open main chat, in the background
-only. Before the first scroll, the listener can wait for 60 seconds of Mac
-inactivity within the original event window. It never extends the event.
-The listener stops on user activity, a draft, an attachment, a changed
-window, lost authorization or a stalled search. Both notices must match
+only. Before switching from a topic or searching in the main chat, the
+listener waits for 60 seconds of Mac inactivity on the original screen.
+It never extends the event. After switching once it waits for the message
+area to settle before scrolling. User input during the lookup, a draft,
+an attachment, a changed window, lost authorization or a stalled search
+will stop the lookup. Both notices must match
 in order in **one** view. Typing never triggers further scrolling.
 When the search succeeds, the audit records the count as `history_scrolls`.
 Remove this option to disable the lookup. `wake check` never scrolls.
@@ -212,9 +214,10 @@ aimp-bridge wake revoke --data-dir "$BRIDGE_DATA_DIR" --from desk@alice.aimp.spa
 默认不滚动会话。如果本人另外允许后台查找被隐藏的原通知，可在上面的
 `wake listen` 命令末尾增加 `--find-pinned-history`。该选项要求同时指定
 `--lease-file`、`--notice-pin` 和 `--locate-main`。两节点离线且收到符合授权的
-新任务时，监听器可在本次事件有效期内等待 Mac 空闲满 60 秒，不延长事件有效期。
-之后只能在后台的主聊天中向上查找，最多 16 次。
-出现键鼠活动、草稿或附件，窗口或授权改变，或页面不再移动时即停止。
+新任务时，监听器先在原页面等 Mac 空闲满 60 秒，不延长事件有效期。
+如需从其他话题切回主聊天，只能在后台切换一次，等消息区稳定后再向上查找，
+最多滚动 16 次。查找时出现键鼠活动、草稿或附件，窗口或授权改变，
+或页面不再移动时即停止。
 两条通知必须在同一次读取中按顺序完整匹配，输入后不再滚动。查找成功时，
 审计记录中的 `history_scrolls` 表示滚动次数。去掉该选项可关闭查找。
 `wake check` 始终只读。
