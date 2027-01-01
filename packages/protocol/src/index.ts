@@ -7,3 +7,4 @@ export * from "./approval.ts";
 export * from "./trust.ts";
 export * from "./permissions.ts";
 export * from "./host-wake.ts";
+export * from "./group.ts";

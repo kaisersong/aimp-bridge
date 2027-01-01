@@ -779,6 +779,7 @@ export class AimpBridgeClient {
     relayUrlOverride?: string;
     onAuthOk?: () => void;
     onMessage?: (msg: DowngradedInboundMessage, replay: boolean) => void;
+    onGroupFrame?: (frame: { type: string; [key: string]: unknown }) => Promise<void> | void;
     onError?: (err: Error) => void;
     onClose?: (code: number, reason: string) => void;
   }): { close: () => void; ws: WebSocket } {
@@ -816,6 +817,12 @@ export class AimpBridgeClient {
           replay?: boolean;
           delivery_status?: DeliveryStatus;
           envelope?: RelayEnvelope;
+          group_id?: string;
+          membership_id?: string;
+          reason?: string;
+          delivery?: unknown;
+          group_seq?: number;
+          receipt?: unknown;
         };
         if (frame.type === "auth.ok") {
           handlers.onAuthOk?.();
@@ -831,6 +838,10 @@ export class AimpBridgeClient {
           );
           ws.send(JSON.stringify({ type: "message.ack", id: frame.id }));
           handlers.onMessage?.(downgraded, Boolean(frame.replay));
+          return;
+        }
+        if (frame.type === "group.message" || frame.type === "group.purge") {
+          await handlers.onGroupFrame?.(frame as { type: string; [key: string]: unknown });
         }
       } catch (err) {
         handlers.onError?.(err instanceof Error ? err : new Error(String(err)));

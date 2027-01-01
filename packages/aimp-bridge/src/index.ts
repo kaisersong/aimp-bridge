@@ -19,3 +19,13 @@ export { submitText, type SendInput } from "./reply-send.ts";
 export { readReply, type WaitOptions } from "./reply-reader.ts";
 export { trackingAvailable } from "./reply-store.ts";
 export { watchHostEvents, type HostNotification, type HostWatch, type HostWakeLease } from "./host-wake.ts";
+export { GroupService } from "./group-service.ts";
+export { GroupStore } from "./group-store.ts";
+export { GroupRelayClient } from "./group-relay.ts";
+export {
+  GROUP_RELAY_PATHS,
+  GROUP_RELAY_PATH_ALIASES,
+  GROUP_NAME_CACHE_TTL_MS,
+} from "./group-contract.ts";
+export { resolveExactRoute, GroupNameCache } from "./group-route.ts";
+export { formatGroupInboxEntry, formatGroupHeader } from "./group-format.ts";

@@ -245,8 +245,8 @@ it("MCP distinguishes L3/L1, previews a bilateral upgrade without sending or aut
     expect((await call("aimp_status",{...args,...payload})).error?.code).toBe(-32602);
   const denied=await call("aimp_send",{act:"propose",to:target,body:"Review"});
   expect(denied.error?.message).toContain("proposal_return_unavailable");
-  expect(request).toHaveBeenCalledTimes(3);
-  expect(request.mock.calls.every(([url,o])=>o?.method==="GET"&&String(url).endsWith("/friends"))).toBe(true);
+  expect(request.mock.calls.filter(([url])=>String(url).endsWith("/friends")).length).toBe(3);
+  expect(request.mock.calls.every(([url,o])=>o?.method==="GET"&&(String(url).endsWith("/friends")||String(url).includes("/groups")))).toBe(true);
   expect(store.loadInbox()).toEqual([]);
 });
 
