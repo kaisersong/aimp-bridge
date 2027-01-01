@@ -1,0 +1,170 @@
+namespace aimp
+
+priv fn own(agents: std.json.DocNode, endpoint: Endpoint) -> bool {
+    let matches: u64 = 0
+    let it = agents.elems()
+    loop {
+        let .Some(row) = it.next(agents) else { break }
+        if field(row,"address") == endpoint.address && field(row,"agent_id") == endpoint.name && field(row,"tier") == "L3" {
+            matches += 1
+        }
+    }
+    matches == 1
+}
+
+priv fn tier_number(s: str) -> Option<u32> {
+    if s == "L1" { return .Some(1) }
+    if s == "L2" { return .Some(2) }
+    if s == "L3" { return .Some(3) }
+    .None
+}
+
+priv fn exposure(friend: std.json.DocNode, key: str, endpoint: Endpoint, peer: bool) -> Option<u32> {
+    let agents = friend.get(key) ?? return .None
+    if !agents.is_array() { return .None }
+    let found: u32 = 0
+    let seen = Set.new<str>()
+    let it = agents.elems()
+    loop {
+        let .Some(row) = it.next(agents) else { break }
+        let address = parse_address(field(row,"address")) ?? return .None
+        if address.handle != endpoint.handle || address.domain != endpoint.domain ||
+            field(row,"agent_id") != address.name || !seen.insert(address.address.clone()) { return .None }
+        if peer || row.get("owner_handle") is .Some(_) {
+            if field(row,"owner_handle") != address.handle { return .None }
+        }
+        let tier = tier_number(field(row,"tier")) ?? return .None
+        if address.address == endpoint.address { found = tier }
+    }
+    .Some(found)
+}
+
+priv fn relevant(r: std.json.DocNode, me: Endpoint, other: Endpoint) -> bool {
+    field(r,"requester_handle") == me.handle && field(r,"recipient_handle") == other.handle &&
+        (field(r,"requester_agent") == me.name || field(r,"recipient_agent") == other.name)
+}
+
+priv fn pending(friend: std.json.DocNode, key: str, me: Endpoint, peer: Endpoint, now: u64) -> Option<bool> {
+    let rows = friend.get(key) ?? return .Some(false)
+    if !rows.is_array() { return .None }
+    let it = rows.elems()
+    loop {
+        let .Some(r) = it.next(rows) else { break }
+        if field(r,"status") != "pending" { continue }
+        let expires = r.get("expires_at") ?? return .None
+        let until = expires.as_u64() ?? return .None
+        if until <= now { continue }
+        if key == "bilateral_requests" {
+            if relevant(r,me,peer) || relevant(r,peer,me) { return .Some(true) }
+        } else if (field(r,"owner_handle") == me.handle && field(r,"agent_id") == me.name) ||
+                (field(r,"owner_handle") == peer.handle && field(r,"agent_id") == peer.name) {
+            return .Some(true)
+        }
+    }
+    .Some(false)
+}
+
+priv fn link_code(friend: std.json.DocNode) -> u32 {
+    let link = friend.get("owner_link") ?? return 0
+    if field(link,"status") != "active" { return 0 }
+    let id = field(link,"id")
+    if id.len() != 32 { return 2 }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if (c < 97 || c > 102) && (c < 48 || c > 57) { return 2 }
+    }
+    1
+}
+
+priv fn yn(flag: bool) -> u32 {
+    if flag { return 1 }
+    0
+}
+
+priv const UNKNOWN: str = "{\"outbound\":\"unknown\",\"next\":\"check_enrollment\",\"proposal_round_trip\":false}"
+priv const UNAVAILABLE: str = "{\"outbound\":\"unavailable\",\"next\":\"check_contact\",\"proposal_round_trip\":false}"
+priv const UNSUPPORTED: str = "{\"outbound\":\"unsupported\",\"next\":\"check_usage\",\"proposal_round_trip\":false}"
+priv const SAME: str = "{\"outbound\":\"tier_matched\",\"return\":\"tier_matched\",\"next\":\"local_review\",\"outbound_tier\":\"L3\",\"return_tier\":\"L3\",\"proposal_round_trip\":true,\"relationship\":\"same_account\"}"
+
+priv fn minimum(current: u32, required: u32) -> u32 {
+    if current > required { return current }
+    required
+}
+
+// All interpolated address components have already passed the restricted ASCII
+// grammar. No note, rationale, proof, request ID or other network text is echoed.
+priv fn preview(me: Endpoint, peer: Endpoint, outward: u32, back: u32, required: u32) -> str {
+    let me_handle = me.handle.clone()
+    let me_address = me.address.clone()
+    let peer_handle = peer.handle.clone()
+    let peer_name = peer.name.clone()
+    let peer_address = peer.address.clone()
+    let f = minimum(outward,required)
+    let b = minimum(back,required)
+    ",\"outbound\":{\"from\":\"$me_handle\",\"to\":\"$peer_address\",\"current\":\"L$outward\",\"after\":\"L$f\"},\"return\":{\"from\":\"$peer_handle\",\"to\":\"$me_address\",\"current\":\"L$back\",\"after\":\"L$b\"},\"owner_action\":[\"permissions\",\"request-both\",\"$peer_handle\",\"$peer_name\",\"L$required\"],\"requires_reason\":true,\"requires_both_owners\":true"
+}
+
+priv fn proposal(input: std.json.DocNode) -> Option<str> {
+    let me = parse_address(field(input,"self")) ?? return .None
+    let peer = parse_address(field(input,"peer")) ?? return .Some(UNSUPPORTED)
+    if me.domain != peer.domain || me.address == peer.address { return .Some(UNSUPPORTED) }
+    let data = input.get("data") ?? return .None
+    if me.handle == peer.handle {
+        let agents = data.get("own_agents") ?? return .None
+        if !agents.is_array() { return .None }
+        if own(agents,me) && own(agents,peer) { return .Some(SAME) }
+        return .Some(UNAVAILABLE)
+    }
+    let friends = data.get("friends") ?? return .None
+    if !friends.is_array() { return .None }
+    let found: Option<std.json.DocNode> = .None
+    let it = friends.elems()
+    loop {
+        let .Some(row) = it.next(friends) else { break }
+        let handle = row.get("handle") ?? return .None
+        let text = handle.as_str() ?? return .None
+        if std.text.ascii_lower_str(text) == peer.handle {
+            if found is .Some(_) || text != peer.handle { return .None }
+            found = .Some(row)
+        }
+    }
+    let friend = found ?? return .Some(UNAVAILABLE)
+    let status = field(friend,"status")
+    if status == "pending_inviter_confirm" || status == "removed" { return .Some(UNAVAILABLE) }
+    if status != "active" { return .None }
+    let outward = exposure(friend,"peer_exposed_agents",peer,true) ?? return .None
+    if outward == 0 { return .Some(UNAVAILABLE) }
+    let back = exposure(friend,"my_exposed_agents",me,false) ?? return .None
+    let link = link_code(friend)
+    let decision = decide_diagnose(outward,back,link)
+    if decision < 2 { return .None }
+    let clock = input.get("now") ?? return .None
+    let now = clock.as_u64() ?? return .None
+    let wants = tier_number(field(input,"requested")) ?? return .None
+    if wants < 2 { return .None }
+    let pair = pending(friend,"bilateral_requests",me,peer,now) ?? return .None
+    let single = pending(friend,"permission_requests",me,peer,now) ?? return .None
+    let enabled = if data.get("bilateral_v1") is .Some(v) { v.as_bool() == .Some(true) } else { false }
+    let plan = decide_bilateral(outward,back,yn(wants == 3),yn(enabled && link == 0),yn(pair || single))
+    if plan < 1 || plan > 5 { return .None }
+    let matched = if decision < 5 { "tier_insufficient" } else { "tier_matched" }
+    let returning = if decision == 2 || decision == 5 { "return_not_shared" }
+        else if decision == 3 || decision == 6 { "tier_insufficient" } else { "tier_matched" }
+    let advice = if decision == 7 { "local_review" } else if plan == 4 { "await_decision" }
+        else if plan == 5 { "request_bilateral" } else if decision < 5 { "request_access_to_peer_agent" }
+        else if decision == 5 { "review_my_sharing" } else { "peer_requests_access_to_my_agent" }
+    let states: Vec<str> = ["","return_not_shared","already_sufficient","not_supported","pending","local_confirmation_required"]
+    let state = states[plan.to_u64()].clone()
+    let relationship = if link == 1 { "linked_owner" } else { "friend" }
+    let check = if decision == 7 { "true" } else { "false" }
+    let reverse = if back == 0 { "null" } else { "\"L$back\"" }
+    let extra = if plan == 5 { preview(me,peer,outward,back,wants) } else { "" }
+    .Some("{\"outbound\":\"$matched\",\"return\":\"$returning\",\"next\":\"$advice\",\"outbound_tier\":\"L$outward\",\"return_tier\":$reverse,\"proposal_round_trip\":$check,\"relationship\":\"$relationship\",\"bilateral\":{\"status\":\"$state\",\"requested_minimum\":\"L$wants\",\"scope\":\"account_to_exposed_agent\",\"applied\":false$extra}}")
+}
+
+// 0 indicates a malformed boundary or insufficient output space. Never act on it.
+@export("aimp_plan") pub fn aimp_plan(input: [u8], mut dst: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let report = proposal(doc.root()) ?? UNKNOWN
+    write_output(report,mut dst)
+}

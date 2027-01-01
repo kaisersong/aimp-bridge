@@ -160,6 +160,39 @@ describe("AIMP Group G1 Bridge (PR-G1-3)", () => {
     }
     expect(new GroupStore(dir).countMessages(groupId)).toBe(1);
     expect(wakes).toBe(1);
+    // A replay is still verified, including the signed body and recipient generation.
+    await expect(service.ingestDelivery({ ...delivery, envelope: { ...env, body: "modified" } }))
+      .rejects.toThrow(/envelope_verify_failed/);
+    await expect(service.ingestDelivery({ ...delivery, membership_id: "stale" }))
+      .rejects.toThrow(/stale_membership_generation/);
+    expect(service.store.countMessages(groupId)).toBe(1);
+  });
+
+  it("a delayed purge cannot erase a new generation or revive an old one", async () => {
+    const service = svc();
+    await service.refreshDirectory(true);
+    const before = service.store.loadMeta(groupId)!;
+    const after = { ...before, membership_id: "rejoined", membership_version: before.membership_version + 1, joined_seq: 4 };
+    service.store.upsertMeta(after);
+    service.applyPurge({ group_id: groupId, membership_id: before.membership_id, reason: "left" });
+    expect(service.store.loadMeta(groupId)).toMatchObject(after);
+    expect(service.store.loadAckedSeq(groupId, after.membership_id, 0)).toBe(4);
+    expect(() => service.store.upsertMeta(before)).toThrow(/purged/);
+    expect(() => service.store.saveAckedSeq(groupId, before.membership_id, 100)).toThrow(/purged/);
+  });
+
+  it("roster replay does not lower a pin version or commit a partial roster", async () => {
+    const service = svc();
+    await service.refreshDirectory(true);
+    if (!service.store.sqliteAvailable) return;
+    const roster = await service.loadVerifiedRoster(groupId);
+    const first = { ...roster.members[0]!, membership_id: "new-peer" };
+    const last = { ...roster.members[1]!, key_fingerprint: "tampered" };
+    expect(() => service.store.pinRoster({ ...roster, members: [first, last] })).toThrow(/roster_tamper/);
+    expect(service.store.loadRosterPin(groupId, first.membership_id)).toBeNull();
+    expect(() => service.store.pinRoster({ ...roster, membership_version: roster.membership_version - 1 }))
+      .toThrow(/roster_tamper/);
+    expect(service.store.loadRosterPin(groupId, last.membership_id)?.membership_version).toBe(roster.membership_version);
   });
 
   it("GRL-10: seq 43 before 42 never skips the hole or advances the contiguous cursor", async () => {

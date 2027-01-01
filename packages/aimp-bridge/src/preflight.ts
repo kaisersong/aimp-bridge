@@ -1,6 +1,7 @@
+import { checkedPlan } from "./blood-engine.ts";
 import { parseArgs } from "node:util";
 import {
-  evaluatePermissionGate, parseFederatedAddress,
+  bloodBilateral, bloodDiagnose, parseFederatedAddress,
   type FederatedAddress, type PermissionTier,
 } from "@aimp-relay/protocol";
 import { AimpBridgeClient, resolveRelayUrl, type FriendDirectory } from "./client.ts";
@@ -60,10 +61,8 @@ function tierFor(
   return tier;
 }
 
-function checkTier(tier: PermissionTier, act: "propose" | "deliver"): TierCheck {
-  const gate = evaluatePermissionGate(tier, { act }, { isSameOwner: false });
-  return gate.allowed && !gate.deliveryStatusOverride && !gate.requiresLocalApproval
-    ? "tier_matched" : "tier_insufficient";
+function tierNumber(tier?: PermissionTier | null) {
+  return tier ? ["L1","L2","L3"].indexOf(tier) + 1 : 0;
 }
 
 export function diagnose(friends: Friends, self: FederatedAddress, peer: FederatedAddress): Diagnosis {
@@ -76,21 +75,26 @@ export function diagnose(friends: Friends, self: FederatedAddress, peer: Federat
   const forward = tierFor(friend, "peer_exposed_agents", peer);
   if (!forward) return unavailable;
   const reverse = tierFor(friend, "my_exposed_agents", self);
-  const outbound = checkTier(forward, "propose");
-  const back = reverse ? checkTier(reverse, "deliver") : "return_not_shared";
-  let next: Diagnosis["next"] = "local_review";
-  if (outbound === "tier_insufficient") next = "request_access_to_peer_agent";
-  else if (back === "return_not_shared") next = "review_my_sharing";
-  else if (back === "tier_insufficient") next = "peer_requests_access_to_my_agent";
-  if (friend.owner_link?.status==="active" &&
-      (!/^[a-f0-9]{32}$/.test(friend.owner_link.id) || forward!=="L3" || (reverse && reverse!=="L3"))) return unknown;
+  const link = friend.owner_link?.status !== "active" ? 0 : /^[a-f0-9]{32}$/.test(friend.owner_link.id) ? 1 : 2;
+  const decision = bloodDiagnose(tierNumber(forward), tierNumber(reverse), link);
+  if (decision === 0) return unknown;
+  if (decision === 1) return unavailable;
+  const outbound = decision < 5 ? "tier_insufficient" : "tier_matched";
+  const back = decision === 2 || decision === 5 ? "return_not_shared" :
+    decision === 3 || decision === 6 ? "tier_insufficient" : "tier_matched";
+  const next: Diagnosis["next"] = decision < 5 ? "request_access_to_peer_agent" :
+    decision === 5 ? "review_my_sharing" : decision === 6 ? "peer_requests_access_to_my_agent" : "local_review";
   return { outbound, return:back, next, outbound_tier:forward, return_tier:reverse??null,
-    proposal_round_trip:outbound==="tier_matched" && back==="tier_matched" };
+    proposal_round_trip:decision===7 };
 }
 
 // A read-only plan for the authenticated device. Only a local owner can submit
 // the request. No free-form reason, credential or pairing code goes into it.
 export function proposalRoute(data:FriendDirectory, from:string, to:string, requested?:"L2"|"L3") {
+  return portableRoute(data,from,to,requested,Date.now());
+}
+
+function portableRoute(data:FriendDirectory, from:string, to:string, requested:"L2"|"L3"|undefined, now:number) {
   const self=parseFederatedAddress(from), peer=parseFederatedAddress(to);
   if (self.domain!==peer.domain || self.normalized===peer.normalized) return {...unsupported,proposal_round_trip:false};
   if (self.handle===peer.handle) {
@@ -106,18 +110,20 @@ export function proposalRoute(data:FriendDirectory, from:string, to:string, requ
   if (!d.outbound_tier) return {...d,proposal_round_trip:false};
   const f=data.friends.find(row=>row.handle===peer.handle)!;
   const linked=f.owner_link?.status==="active";
-  const pending=(f.bilateral_requests??[]).filter(r=>r.status==="pending" && r.expires_at>Date.now() &&
+  const pending=(f.bilateral_requests??[]).filter(r=>r.status==="pending" && r.expires_at>now &&
     ((r.requester_handle===self.handle && r.recipient_handle===peer.handle &&
       (r.requester_agent===self.agentName || r.recipient_agent===peer.agentName)) ||
      (r.recipient_handle===self.handle && r.requester_handle===peer.handle &&
       (r.recipient_agent===self.agentName || r.requester_agent===peer.agentName))));
-  const single=f.permission_requests?.some(r=>r.status==="pending" && r.expires_at>Date.now() &&
+  const single=f.permission_requests?.some(r=>r.status==="pending" && r.expires_at>now &&
     ((r.owner_handle===self.handle && r.agent_id===self.agentName) ||
      (r.owner_handle===peer.handle && r.agent_id===peer.agentName)));
   const tier=requested??"L2";
-  const state=!d.return_tier ? "return_not_shared" : d.outbound_tier>=tier && d.return_tier>=tier ?
-    "already_sufficient" : data.bilateral_v1!==true || linked ? "not_supported" :
-    pending.length || single ? "pending" : "local_confirmation_required";
+  const state = (["not_supported","return_not_shared","already_sufficient","not_supported",
+    "pending","local_confirmation_required"] as const)[bloodBilateral(
+      tierNumber(d.outbound_tier),tierNumber(d.return_tier),Number(tier==="L3"),
+      Number(data.bilateral_v1===true && !linked),Number(!!(pending.length || single)),
+    )] ?? "not_supported";
   const next:Diagnosis["next"]=d.proposal_round_trip?d.next:state==="pending"?"await_decision":
     state==="local_confirmation_required"?"request_bilateral":d.next;
   return {...d, next, relationship:linked?"linked_owner":"friend", bilateral:{
@@ -145,7 +151,9 @@ export function taskGate(client:AimpBridgeClient, target:string, relay?:string, 
     if (self.domain!==peer.domain || self.normalized===peer.normalized) return {...unsupported,proposal_round_trip:false};
     const data=await client.listFriends(cfg.relayUrl,check,signal);
     current();
-    return proposalRoute(data,self.normalized,peer.normalized,requested);
+    const now = Date.now();
+    const portable = portableRoute(data,self.normalized,peer.normalized,requested,now);
+    return checkedPlan(data,self.normalized,peer.normalized,requested ?? "L2",now,portable);
   };
   return {inspect,check,current,relay:cfg.relayUrl};
 }

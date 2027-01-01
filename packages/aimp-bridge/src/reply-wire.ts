@@ -1,4 +1,4 @@
-import { toAimpAgentUri, type AimpEnvelope, type RelayEnvelope } from "@aimp-relay/protocol";
+import { bloodResponse, toAimpAgentUri, type AimpEnvelope, type RelayEnvelope } from "@aimp-relay/protocol";
 import { redactOutboundSecrets } from "./security.ts";
 import { readFailure } from "./task-failure.ts";
 
@@ -18,8 +18,8 @@ export function textThread(thread: unknown, body: string) {
 }
 
 export function responseAct(question: string, answer: string) {
-  return question === "propose" ? answer === "deliver" :
-    (question === "chat" || question === "inform") && (answer === "chat" || answer === "inform");
+  const acts = ["chat", "inform", "propose", "deliver"];
+  return bloodResponse(acts.indexOf(question) + 1, acts.indexOf(answer) + 1) === 1;
 }
 
 const keys = ["act","aimp","body","from","id","source_level","thread_id","to","ts"];

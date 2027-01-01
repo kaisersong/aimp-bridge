@@ -1,3 +1,4 @@
+import { bloodTrust } from "./blood.generated.ts";
 import {
   MAX_ENVELOPE_BYTES,
   type DowngradedInboundMessage,
@@ -42,16 +43,10 @@ export function downgradeInboundMessage(
   const toNorm = normalizeFederatedAddress(ctx.recipientAddress);
   const sameOwner = isSameOwner(fromNorm, toNorm);
 
-  let trust: TrustLabel;
-  if (!ctx.signatureVerified || !ctx.keyPinned) {
-    trust = "untrusted";
-  } else if (sameOwner) {
-    trust = "same-owner";
-  } else if (ctx.isFriend) {
-    trust = "external";
-  } else {
-    trust = "untrusted";
-  }
+  const trust: TrustLabel = (["untrusted", "untrusted", "same-owner", "external"] as const)[
+    bloodTrust(Number(ctx.signatureVerified === true), Number(ctx.keyPinned === true),
+      Number(sameOwner), Number(ctx.isFriend === true))
+  ] ?? "untrusted";
 
   const claimedSourceLevel = envelope.payload.source_level;
   const downgradedFromPrincipal = claimedSourceLevel === "principal";

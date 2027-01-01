@@ -2,6 +2,11 @@
 
 Local Ed25519 bridge, CLI, and minimal 4-tool MCP + MCP Event server for **AIMP Network** ([aimp.space](https://aimp.space)).
 
+## Bridge 0.9.0 / Blood runtime
+
+[0.9.0 的运行方式与原生入口](packages/aimp-bridge/README.md#bridge-090--blood-runtime)。
+[Build and verification](packages/aimp-bridge/blood/README.md).
+
 ## Bridge 0.8.0 / Group G1 群组协作
 
 0.8.0 在原有四个 MCP 工具上加入 Group G1。用 `aimp_send` 的 `to` 指向一个群，
@@ -168,7 +173,7 @@ for pairing, limits and receipt checks.
 Install on the coordinator and both receivers with Node.js 20.3 or later.
 
 ```bash
-npm install -g aimp-bridge@0.8.0
+npm install -g aimp-bridge@0.9.0
 aimp-bridge help
 ```
 

@@ -1,0 +1,11 @@
+{
+  "compilerVersion": "blood 0.0.30 (#76630ce8, store vintage #0a10e4f8)",
+  "sources": {
+    "decisions.blood": "ff05c2eefc5f840dda2d774f00df467575b863ee23f3c9eb4a9416fca795bb49",
+    "control.blood": "5e6b00b86011311432a4ffeb3754d9a6290824c28529ba142e531ee409185e72",
+    "directory.blood": "ff64161d58af2e68862ae6061a1d2f8f43c922459c27b52dbed67a52ebe46b97",
+    "package.blood": "581b098face44336de65da5563d59c441e3d9dbeb3527a99571ab09ac4d03dfb",
+    "plan.blood": "762d5e824f7afa7dad02b7cede0ba75d244dfc2c2b84f92c13f983cc80a97f1a"
+  },
+  "sha256": "c18af5e9e441472d9faee01e01863bb3f76779c701fb24d83b17cb4108f644a1"
+}

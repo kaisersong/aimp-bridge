@@ -58,40 +58,26 @@ export async function verifyAndPinRoster(opts: {
   const verified = await verifyGroupRoster(opts.roster, opts.relayPublicKeyB64);
   if (!verified.ok) throw new Error(`roster_verify_failed:${verified.reason}`);
 
+  const peerPins = opts.store.loadPins();
   for (const member of opts.roster.members) {
     const fp = await computeKeyFingerprint(member.public_key_b64);
     if (fp !== member.key_fingerprint) {
       throw new Error(`roster_member_fingerprint_mismatch:${member.membership_id}`);
     }
-    const pin = opts.groupStore.loadRosterPin(opts.roster.group_id, member.membership_id);
-    if (pin && pin.key_fingerprint !== member.key_fingerprint &&
-        opts.roster.membership_version <= pin.membership_version) {
-      throw new Error(`roster_tamper_detected:${member.membership_id}`);
-    }
-    opts.groupStore.pinRosterMember(
-      opts.roster.group_id,
-      member.membership_id,
-      member.agent_address,
-      member.key_fingerprint,
-      opts.roster.membership_version,
-    );
-    const peerPins = opts.store.loadPins();
     const peer = peerPins[member.agent_address.toLowerCase()];
     if (peer && peer.keyFingerprint !== member.key_fingerprint && !member.revoked_at) {
       throw new Error(`pins_json_fingerprint_conflict:${member.agent_address}`);
     }
-    if (!peer && !member.revoked_at) {
-      try {
-        opts.store.pinPeer({
-          address: member.agent_address,
-          publicKeyB64: member.public_key_b64,
-          keyFingerprint: member.key_fingerprint,
-          pinnedAt: new Date().toISOString(),
-        });
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        if (msg.includes("fingerprint conflict")) throw error;
-      }
+  }
+  opts.groupStore.pinRoster(opts.roster);
+  for (const member of opts.roster.members) {
+    if (!peerPins[member.agent_address.toLowerCase()] && !member.revoked_at) {
+      opts.store.pinPeer({
+        address: member.agent_address,
+        publicKeyB64: member.public_key_b64,
+        keyFingerprint: member.key_fingerprint,
+        pinnedAt: new Date().toISOString(),
+      });
     }
   }
   return opts.roster;
@@ -119,6 +105,7 @@ export async function verifyInboundGroupDelivery(opts: {
   if (opts.receipt.group_seq !== opts.expectedSeq) {
     throw new Error("group_seq_mismatch");
   }
+  if (opts.roster.group_id !== opts.expectedGroupId) throw new Error("roster_group_mismatch");
   const sender = rosterMember(opts.roster, opts.envelope.sender_membership_id);
   if (!sender) throw new Error("sender_not_in_roster");
   if (sender.revoked_at) throw new Error("sender_key_revoked");

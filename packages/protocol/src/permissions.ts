@@ -1,3 +1,4 @@
+import { bloodPermission } from "./blood.generated.ts";
 import {
   MAX_ENVELOPE_BYTES,
   PERMISSION_TIER_NAMES,
@@ -86,7 +87,15 @@ export function evaluatePermissionGate(
   const category = classifySpeechAct(inner.act);
   const forgedApprovalDomain = hasForgedApprovalDomain(inner.payload);
 
-  if (!isSameOwner && (category === "forbidden_approval" || forgedApprovalDomain)) {
+  const verdict = [
+    "invalid", "forbidden", "same", "discuss", "deny_proposal", "review",
+    "deny_execution_l1", "deny_execution_l2", "hold",
+  ][bloodPermission(
+    ["L1", "L2", "L3"].indexOf(tier) + 1,
+    ["discussion", "proposal", "execution_intent", "forbidden_approval"].indexOf(category),
+    Number(isSameOwner), Number(forgedApprovalDomain),
+  )];
+  if (verdict === "forbidden") {
     return {
       allowed: false,
       category: "forbidden_approval",
@@ -96,7 +105,7 @@ export function evaluatePermissionGate(
     };
   }
 
-  if (isSameOwner) {
+  if (verdict === "same") {
     return {
       allowed: true,
       category,
@@ -105,7 +114,7 @@ export function evaluatePermissionGate(
     };
   }
 
-  if (category === "discussion") {
+  if (verdict === "discuss") {
     return {
       allowed: true,
       category,
@@ -113,8 +122,8 @@ export function evaluatePermissionGate(
     };
   }
 
-  if (category === "proposal") {
-    if (tier === "L1") {
+  if (verdict === "deny_proposal" || verdict === "review") {
+    if (verdict === "deny_proposal") {
       return {
         allowed: false,
         category,
@@ -133,7 +142,7 @@ export function evaluatePermissionGate(
   }
 
   // execution_intent
-  if (tier === "L1") {
+  if (verdict === "deny_execution_l1") {
     return {
       allowed: false,
       category,
@@ -143,7 +152,7 @@ export function evaluatePermissionGate(
       reason: `Tier L1 (read_only_qa) rejects execution intent "${inner.act}"; requires L3`,
     };
   }
-  if (tier === "L2") {
+  if (verdict === "deny_execution_l2") {
     return {
       allowed: false,
       category,
@@ -154,6 +163,7 @@ export function evaluatePermissionGate(
     };
   }
 
+  if (verdict !== "hold") throw new Error("invalid_permission_facts");
   return {
     allowed: true,
     category,

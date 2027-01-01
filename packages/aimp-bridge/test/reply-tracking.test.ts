@@ -159,6 +159,27 @@ tracked("refreshes delivery on reply timeout without completing or resending the
   expect(send).toHaveBeenCalledTimes(1);
 });
 
+tracked("a deadline-interrupted inbox poll does not mask a slow, silent ACK",async()=>{
+  const {client,input,send,receipt,pending}=await setup();
+  const q=await submitText(client,input);
+  pending.mockImplementationOnce(async(_peer,_relay,opts)=>new Promise((_,reject)=>
+    opts!.signal!.addEventListener("abort",()=>reject(Error("deadline")),{once:true})));
+  receipt.mockImplementationOnce(async(id,_peer,_relay,signal)=>{
+    await new Promise<void>((resolve,reject)=>{
+      const timer=setTimeout(resolve,1250);
+      signal!.addEventListener("abort",()=>{clearTimeout(timer);reject(Error("timeout"));},{once:true});
+    });
+    return {id,sender_address:self,status:"delivered",queued_at_ms:1,expires_at_ms:2};
+  });
+  const answer=await readReply(client,input.wait_id,{initial:true,timeoutMs:150});
+  expect(answer).toMatchObject({id:q.id,delivery_status:"delivered",wait_outcome:"timeout",
+    reply_state:"pending",resent:false});
+  expect(answer).not.toHaveProperty("reason");
+  expect(answer).not.toHaveProperty("task_state");
+  expect(receipt).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
 tracked("bounds a stalled timeout check and leaves the same wait resumable",async()=>{
   const {client,input,send,receipt}=await setup();
   const q=await submitText(client,input);

@@ -1,7 +1,7 @@
 import { existsSync,readFileSync,watchFile,unwatchFile } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { downgradeInboundMessage, isSameOwner, verifyRelayEnvelope,
+import { bloodReceipt, bloodTask, downgradeInboundMessage, isSameOwner, verifyRelayEnvelope,
   type RelayEnvelope, type DeliveryStatus, type DowngradedInboundMessage } from "@aimp-relay/protocol";
 import type { AimpBridgeClient } from "./client.ts";
 import { formatInboxEntry } from "./inbox-format.ts";
@@ -40,13 +40,15 @@ export function rememberReply(client: AimpBridgeClient, e: RelayEnvelope, relay:
 }
 
 function view(r: WaitRecord, outcome: Outcome, reply?: ReturnType<typeof formatInboxEntry>, issue?: string) {
+  const task = bloodTask(Number(r.act==="propose"), Number(r.state==="replied"),
+    Number(!!reply), Number(!!reply?.failure_code));
   return {
     id:r.id ?? null, status:r.delivery ?? r.status ?? null, to:r.peer, act:r.act,
     inner_id:r.request, thread_id:r.thread, reply_to:null, wait_id:r.wait,
     submission:r.submission, delivery_status:r.delivery ?? null, observed_at:r.observed ?? null,
     reply_state:r.state, wait_outcome:outcome, resent:false,
-    ...(reply && r.state==="replied" && r.act==="propose" ?
-      (reply.failure_code ? {task_state:"failed" as const,failure_code:reply.failure_code} :
+    ...(reply && task !== 0 ?
+      (task === 2 ? {task_state:"failed" as const,failure_code:reply.failure_code} :
         {task_state:"completed" as const}) : {}),
     ...(r.reason || issue ? {reason:r.reason ?? issue} : {}), ...(reply ? {reply} : {}),
   };
@@ -115,8 +117,9 @@ async function catchUp(ctx: Scope,signal:AbortSignal) {
   return work;
 }
 
+const receiptStates = ["waiting","delivered","expired","held_for_review"];
 export function deliveryStatus(status: string): status is DeliveryStatus {
-  return ["waiting","delivered","expired","held_for_review"].includes(status);
+  return receiptStates.includes(status);
 }
 
 async function receipt(ctx: Scope, r: WaitRecord, signal:AbortSignal) {
@@ -127,10 +130,12 @@ async function receipt(ctx: Scope, r: WaitRecord, signal:AbortSignal) {
     throw Error("receipt_mismatch");
   ctx.current();
   return ctx.db.read(r.wait, active => {
-    if (active.delivery === "delivered" || active.delivery === "expired") return;
+    const transition = bloodReceipt(receiptStates.indexOf(active.delivery ?? "") + 1,
+      receiptStates.indexOf(receipt.status) + 1, Number(active.state === "pending"), Number(!!active.match));
+    if (transition === 0) return;
     active.observed=Date.now();
     active.delivery=receipt.status;
-    if(receipt.status==="expired" && active.state==="pending" && !active.match){active.state="closed";active.reason="expired";}
+    if(transition === 2){active.state="closed";active.reason="expired";}
   }).delivery;
 }
 
@@ -142,7 +147,9 @@ async function finalReceipt(ctx:Scope,id:string,outcome:"matched"|"stopped",canc
   if(!row.id || row.delivery==="delivered" || row.delivery==="expired")return;
   const matched=outcome==="matched";
   if(!matched && row.state!=="pending" && !(row.state==="closed" && row.reason==="expired"))return;
-  const limit=AbortSignal.timeout(matched?2500:750);
+  // A silent ACK needs the same network allowance as a matched response.
+  // One bounded GET on timeout, never another POST or another inbox scan.
+  const limit=AbortSignal.timeout(2500);
   const signal=cancel?AbortSignal.any([cancel,limit]):limit;
   try {
     signal.throwIfAborted();
@@ -269,8 +276,13 @@ export async function readReply(client: AimpBridgeClient, id: string, opts: Wait
       }
       if(!activeReceiver&&(!opts.initial||timeout)&&!r.match&&Date.now()>=pullAt){
         pullAt=Date.now()+4000;
-        try{await catchUp(ctx,signal);}
-        catch{issue="receiver_unavailable";}
+        try{
+          await catchUp(ctx,signal);
+          if(issue==="receiver_unavailable")issue=undefined;
+        }catch{
+          // The caller reaching the end of its wait does not diagnose a failed receiver.
+          if(!signal.aborted)issue="receiver_unavailable";
+        }
         if(signal.aborted)return finishWait();
         if(ctx.db.read(id).match){first=false;continue;}
       }

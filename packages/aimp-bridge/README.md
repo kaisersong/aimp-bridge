@@ -2,6 +2,33 @@
 
 Local Ed25519 bridge, CLI, and minimal 4-tool MCP + MCP Event server for **AIMP Network** ([aimp.space](https://aimp.space)).
 
+## Bridge 0.9.0 / Blood runtime
+
+The standard CLI and SDK keep their existing names. The package embeds Blood
+decisions and a checked, import-free Wasm preflight. No installer downloads a
+compiler or starts a background service. An ACK updates delivery only. Continue
+a pending reply with the original `wait_id`.
+
+在 macOS 27 的 Apple 芯片电脑上，可用 `aimp-bridge native-path --json`
+检查随包安装的原生程序。`available` 为真时，可以将 `path` 用作下列命令的
+入口。请保留同一安装目录下的文件。原有的 `aimp-bridge`、`kteam-aimp`、
+SDK 和服务入口继续可用，不会自动更改登录项或权限。
+
+```sh
+bridge="$(aimp-bridge native-path)" || exit 1
+"$bridge" preflight reviewer@team.aimp.example --flow proposal-return --json
+"$bridge" mcp --no-ws --read-only
+```
+
+The optional native entry on macOS 27 arm64 handles JSON preflight, receipt
+queries (`receipt MESSAGE_ID --recipient ADDRESS`), and stateless MCP metadata
+and preflight in `mcp --no-ws`. It uses the enrolled Relay. Larger frames,
+stateful requests, WebSocket sessions, and other commands execute the matching
+Node host in place. Keep a supported Node with `node:sqlite` on PATH. A handoff
+does not replay a completed operation. Switch back by starting the standard
+entry for the next session. The native build is ad-hoc signed, not notarized.
+Other platforms use the portable entry.
+
 ## Bridge 0.8.0 / Group G1 群组协作
 
 0.8.0 在原有四个 MCP 工具上加入 Group G1。用 `aimp_send` 的 `to` 指向一个群，
@@ -317,7 +344,7 @@ for pairing, limits and receipt checks.
 Install on the coordinator and both receivers with Node.js 20.3 or later.
 
 ```bash
-npm install -g aimp-bridge@0.8.0
+npm install -g aimp-bridge@0.9.0
 aimp-bridge help
 ```
 
