@@ -45,6 +45,8 @@ Use Node 24 with SQLite for a complete test run.
 pnpm install --frozen-lockfile
 pnpm --filter @aimp-relay/protocol blood:reproduce
 pnpm --filter aimp-bridge blood:reproduce
+# The stdio integration tests execute the packaged CLI.
+pnpm --filter aimp-bridge build
 pnpm --filter @aimp-relay/protocol test
 pnpm --filter aimp-bridge typecheck
 pnpm --filter aimp-bridge test
