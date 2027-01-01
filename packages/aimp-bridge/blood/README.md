@@ -23,7 +23,9 @@ Worker. The protocol package specializes finite decisions into static tables.
   signing input. The optional macOS adapter owns process I/O, device identity,
   CryptoKit and URLSession. It checks enrollment before and after the GET and
   disallows redirects. It supports a root HTTPS origin or loopback HTTP for
-  test profiles. An unreadable profile or oversized result fails closed.
+  test profiles. Owner-controlled legacy `0644` enrollment metadata is
+  supported. Device key files must be accessible only by their owner. The
+  reader rejects file symlinks, shared write access and oversized responses.
 * Mutable operations, WS, HTTP, files, subscriptions and reply storage remain
   in the existing host. A native stdio session hands over exactly once before
   such an operation, using an anonymous pipe for up to 4096 buffered bytes
