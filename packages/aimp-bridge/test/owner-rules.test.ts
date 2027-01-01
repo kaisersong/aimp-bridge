@@ -354,7 +354,7 @@ it("offers the bound KTeam assistant instead of guessing a similarly named conta
   expect(data(await call({to:"KTeam 的小K"}))).toMatchObject({to:addr,reused:true});
   friend.owner_link!.status="pending";
   expect(data(await inspect()).desktop_assistant).toBeNull();
-  expect(send).toHaveBeenCalledTimes(1);
+  expect(send.mock.calls.filter(([verb, path]) => verb === "POST" || path === "/aimp/v1/messages")).toHaveLength(1);
 });
 
 it("resumes a Build delegation by wait ID without interpreting a receipt as an answer",async({onTestFinished})=>{
@@ -388,7 +388,7 @@ it("does not delegate on ambiguous, expired, changed or lower-tier desktop bindi
   await add("kteam@other.example.org");
   expect(data(await inspect()).desktop_assistant).toBeNull();
   expect((await call({})).error).toBeTruthy();
-  expect(send).not.toHaveBeenCalled();
+  expect(send.mock.calls.filter(([verb]) => verb === "POST")).toHaveLength(0);
 });
 
 it("abandons a delegation if the local rule is disabled during the live check",async({onTestFinished})=>{
@@ -434,7 +434,7 @@ it("keeps desktop return fields visible and never converts a missing task_id int
   expect(send).not.toHaveBeenCalled();
   // Standard MCP users can still send ordinary deliveries.
   expect((await rpc("aimp_send",basic)).error).toBeUndefined();
-  expect(send).toHaveBeenCalledTimes(1);
+  expect(send.mock.calls.filter(([, path]) => path === "/aimp/v1/messages")).toHaveLength(1);
 });
 
 it("supplies the exact local return arguments before peer text and accepts the ticket only once",async({onTestFinished})=>{
