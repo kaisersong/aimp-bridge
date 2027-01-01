@@ -215,6 +215,12 @@ private func run() throws {
 
 do {
     try run()
+} catch Failure.permissions {
+    FileHandle.standardError.write(Data("aimp-bridge: unsafe_profile_permissions\n".utf8))
+    exit(1)
+} catch Failure.network {
+    FileHandle.standardError.write(Data("aimp-bridge: receipt_lookup_unavailable\n".utf8))
+    exit(1)
 } catch {
     FileHandle.standardError.write(Data("aimp-bridge: native_operation_failed\n".utf8))
     exit(1)

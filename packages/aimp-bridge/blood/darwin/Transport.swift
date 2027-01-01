@@ -5,7 +5,7 @@ import Darwin
 import Foundation
 
 typealias Object = [String: Any]
-enum Failure: Error { case rejected, network, runtime }
+enum Failure: Error { case rejected, network, runtime, permissions }
 
 func require(_ condition: Bool) throws {
     guard condition else { throw Failure.rejected }
@@ -31,13 +31,20 @@ func validate(_ data: Data) throws {
     })
 }
 
-private func document(_ file: URL) throws -> Data {
+private enum ProfileFile { case identity, deviceKey }
+
+private func document(_ file: URL, _ kind: ProfileFile) throws -> Data {
     let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
     guard fd >= 0 else { throw Failure.rejected }
     defer { close(fd) }
     var info = stat()
     try require(fstat(fd, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG &&
-        info.st_uid == getuid() && info.st_mode & 0o077 == 0 && info.st_size > 0 && info.st_size <= 65536)
+        info.st_size > 0 && info.st_size <= 65536)
+    // Older Bridge installs created config.json with 0644. It contains only
+    // enrollment metadata. It must still be owner-controlled. Device keys
+    // remain owner-only, and neither file may be executable.
+    let forbidden: mode_t = kind == .deviceKey ? 0o7177 : 0o7133
+    guard info.st_uid == getuid(), info.st_mode & forbidden == 0 else { throw Failure.permissions }
     var bytes = Data(count: Int(info.st_size))
     let size = bytes.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
     try require(size == bytes.count)
@@ -66,8 +73,8 @@ struct Enrollment {
     let snapshot: Data
 
     init(_ directory: URL) throws {
-        let config = try document(directory.appendingPathComponent("config.json"))
-        let keyData = try document(directory.appendingPathComponent("keys/device.key.json"))
+        let config = try document(directory.appendingPathComponent("config.json"), .identity)
+        let keyData = try document(directory.appendingPathComponent("keys/device.key.json"), .deviceKey)
         let cfg = try object(config)
         let keys = try object(keyData)
         address = try string(cfg, "address")

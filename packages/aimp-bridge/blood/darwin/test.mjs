@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { appendFileSync, copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { execFile, spawnSync } from "node:child_process";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { createServer } from "node:http";
+import { promisify } from "node:util";
+import { appendFileSync, chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -22,7 +25,53 @@ function replies(result) {
   return result.stdout.trim().split("\n").map(line=>JSON.parse(line));
 }
 
+// Existing machines can have owner-controlled 0644 metadata. No fixture
+// relies on an enrolled device, a real Relay or an existing user profile.
+async function checkProfile() {
+  const {publicKey,privateKey}=generateKeyPairSync("ed25519");
+  const pub=publicKey.export({format:"der",type:"spki"}).subarray(-32);
+  const key={privateKeyPkcs8B64:privateKey.export({format:"der",type:"pkcs8"}).toString("base64"),
+    publicKeyB64:pub.toString("base64"),keyFingerprint:"SHA256:"+createHash("sha256").update(pub).digest("base64")};
+  const address="desk@sender.aimp.example", peer="desk@reader.aimp.example";
+  const profile=join(temp,"fixture"), config=join(profile,"config.json"), secret=join(profile,"keys/device.key.json");
+  mkdirSync(join(profile,"keys"),{recursive:true,mode:0o700});
+  let requests=0;
+  const server=createServer((req,res)=>{
+    requests++;
+    assert.equal(req.method,"GET");
+    assert.equal(req.url,"/aimp/v1/messages/msg_01/status?recipient=desk%40reader.aimp.example");
+    assert.ok(req.headers["x-aimp-signature"]);
+    res.end(JSON.stringify({id:"msg_01",sender_address:address,status:"delivered"}));
+  });
+  await new Promise((ok,fail)=>server.once("error",fail).listen(0,"127.0.0.1",ok));
+  try {
+    const relayUrl="http://127.0.0.1:"+server.address().port;
+    writeFileSync(config,JSON.stringify({address,handle:"sender",deviceId:"fixture",relayUrl}),{mode:0o600});
+    writeFileSync(secret,JSON.stringify(key),{mode:0o600});
+    const receipt=()=>promisify(execFile)(native,["receipt","msg_01","--recipient",peer,"--data-dir",profile],
+      {cwd:temp,timeout:10000,env:{HOME:temp,PATH:""}});
+    for(const permission of [0o600,0o640,0o644]){
+      chmodSync(config,permission);
+      assert.equal(JSON.parse((await receipt()).stdout).delivery_status,"delivered");
+    }
+    for(const [metadata,privateMode] of [[0o664,0o600],[0o646,0o600],[0o644,0o640],[0o600,0o604]]){
+      chmodSync(config,metadata);
+      chmodSync(secret,privateMode);
+      await assert.rejects(receipt(), /unsafe_profile_permissions/);
+    }
+    chmodSync(secret,0o600);
+    copyFileSync(config,config+".copy");
+    rmSync(config);
+    symlinkSync(config+".copy",config);
+    await assert.rejects(receipt(), /native_operation_failed/);
+    assert.equal(requests,3);
+  } finally {
+    await new Promise(ok=>server.close(ok));
+  }
+}
+
 try {
+  await checkProfile();
   for(const flags of [[],["--read-only"]]) {
     const expected = replies(execute(process.execPath,[join(dist,"cli.js"),...args,...flags],packets));
     const actual = replies(execute(native,[...args,...flags],packets,true));
