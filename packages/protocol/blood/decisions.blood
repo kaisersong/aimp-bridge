@@ -1,0 +1,132 @@
+namespace aimp
+
+// Bounded, total functions over normalized facts. Zero is never permission to act.
+@export("aimp_abi") pub fn aimp_abi() -> u32 { 1 }
+
+// Category: discussion / proposal / execution / approval. Tier 0 = invalid.
+// Denied approval, same owner, discussion, low proposal, review, low execution (L1/L2), hold.
+@export("aimp_permission") pub fn aimp_permission(tier: u32, category: u32, owner: u32, forged: u32) -> u32 {
+    if tier >= 4 || category >= 4 || owner >= 2 || forged >= 2 { return 0 }
+    if tier == 0 { return 0 }
+    if owner == 1 { return 2 }
+    if category == 3 || forged == 1 { return 1 }
+    if category == 0 { return 3 }
+    if category == 1 {
+        if tier == 1 { return 4 }
+        return 5
+    }
+    if tier == 1 { return 6 }
+    if tier == 2 { return 7 }
+    8
+}
+
+// Untrusted / same account / external. No input grants principal status.
+@export("aimp_trust") pub fn aimp_trust(verified: u32, pinned: u32, same: u32, friend: u32) -> u32 {
+    if verified >= 2 || pinned >= 2 || same >= 2 || friend >= 2 { return 0 }
+    if verified == 0 || pinned == 0 { return 1 }
+    if same == 1 { return 2 }
+    if friend == 1 { return 3 }
+    1
+}
+
+// Tiers 0..3; link absent, valid, invalid. Keep unknown (0) distinct from unavailable.
+@export("aimp_diagnose") pub fn aimp_diagnose(outward: u32, back: u32, link: u32) -> u32 {
+    decide_diagnose(outward,back,link)
+}
+
+priv fn decide_diagnose(outward: u32, back: u32, link: u32) -> u32 {
+    if outward >= 4 || back >= 4 || link >= 3 { return 0 }
+    if outward == 0 { return 1 }
+    if link != 0 && (link != 1 || outward != 3 || (back != 0 && back != 3)) { return 0 }
+    if outward == 1 {
+        if back == 0 { return 2 }
+        if back == 1 { return 3 }
+        return 4
+    }
+    if back == 0 { return 5 }
+    if back == 1 { return 6 }
+    7
+}
+
+// Not shared / already sufficient / unsupported / pending / owner confirmation.
+@export("aimp_bilateral") pub fn aimp_bilateral(outward: u32, back: u32, want_l3: u32, enabled: u32, pending: u32) -> u32 {
+    decide_bilateral(outward,back,want_l3,enabled,pending)
+}
+
+priv fn decide_bilateral(outward: u32, back: u32, want_l3: u32, enabled: u32, pending: u32) -> u32 {
+    if outward >= 4 || back >= 4 || want_l3 >= 2 || enabled >= 2 || pending >= 2 { return 0 }
+    if outward == 0 { return 0 }
+    if back == 0 { return 1 }
+    let required = 2 + want_l3
+    if outward >= required && back >= required { return 2 }
+    if enabled == 0 { return 3 }
+    if pending == 1 { return 4 }
+    5
+}
+
+// Unknown / chat / inform / propose / deliver. A discussion reply never closes a task.
+@export("aimp_response") pub fn aimp_response(question: u32, answer: u32) -> u32 {
+    if question >= 5 || answer >= 5 { return 0 }
+    if question == 3 && answer == 4 { return 1 }
+    if (question == 1 || question == 2) && (answer == 1 || answer == 2) { return 1 }
+    0
+}
+
+// None / waiting / delivered / expired / held. 0 ignore, 1 observe, 2 observe and close.
+@export("aimp_receipt") pub fn aimp_receipt(previous: u32, observed: u32, pending: u32, matched: u32) -> u32 {
+    if previous >= 5 || observed >= 5 || pending >= 2 || matched >= 2 { return 0 }
+    if previous == 2 || previous == 3 || observed == 0 { return 0 }
+    if observed == 3 && pending == 1 && matched == 0 { return 2 }
+    1
+}
+
+// Unknown / completed / failed. No delivery field can complete a task.
+@export("aimp_task") pub fn aimp_task(proposal: u32, replied: u32, has_reply: u32, failure: u32) -> u32 {
+    if proposal >= 2 || replied >= 2 || has_reply >= 2 || failure >= 2 { return 0 }
+    if proposal == 0 || replied == 0 || has_reply == 0 { return 0 }
+    if failure == 1 { return 2 }
+    1
+}
+
+// auto, private-only, lan-only, cloud-only, disabled. Local, LAN, Tailscale, R2.
+@export("aimp_path") pub fn aimp_path(policy: u32, route: u32) -> u32 {
+    if policy >= 5 || route >= 4 { return 0 }
+    if policy == 0 { return 1 }
+    if policy == 1 && route < 3 { return 1 }
+    if policy == 2 && route < 2 { return 1 }
+    if policy == 3 && route == 3 { return 1 }
+    0
+}
+
+// 0 denies fallback. 1 not local, 2 no LAN peer, 3..5 Tailnet, 6..10 connectivity.
+@export("aimp_retry") pub fn aimp_retry(route: u32, fault: u32) -> u32 {
+    if route >= 4 || fault >= 11 { return 0 }
+    if fault >= 6 { return 1 }
+    if route == 0 && fault == 1 { return 1 }
+    if route == 1 && fault == 2 { return 1 }
+    if route == 2 && fault >= 3 { return 1 }
+    0
+}
+
+// operation: wake, automatic send, explicit send. Evidence = mention or unconsumed grant.
+@export("aimp_brake") pub fn aimp_brake(operation: u32, status: u32, silent: u32, paused: u32, exhausted: u32, evidence: u32) -> u32 {
+    if operation >= 3 || status >= 3 || silent >= 2 || paused >= 2 || exhausted >= 2 || evidence >= 2 { return 0 }
+    if status == 2 { return 2 }
+    if status == 1 { return 3 }
+    if operation == 2 { return 1 }
+    if silent == 1 { return 4 }
+    if paused == 1 { return 5 }
+    if exhausted == 1 { return 6 }
+    if evidence == 1 { return 1 }
+    if operation == 0 { return 7 }
+    8
+}
+
+// Codes 1..7 follow the website language registry. Zero denotes no recognized preference.
+@export("aimp_language") pub fn aimp_language(query: u32, cookie: u32, browser: u32) -> u32 {
+    if query >= 8 || cookie >= 8 || browser >= 8 { return 0 }
+    if query != 0 { return query }
+    if cookie != 0 { return cookie }
+    if browser != 0 { return browser }
+    1
+}

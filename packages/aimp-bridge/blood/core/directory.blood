@@ -1,0 +1,90 @@
+namespace aimp
+
+// No keys, clocks, environment, file paths or transport in this module.
+priv fn unique(n: std.json.DocNode) -> bool {
+    if n.is_object() {
+        let names = Set.new<str>()
+        let it = n.fields()
+        loop {
+            let .Some(f) = it.next(n) else { break }
+            if !names.insert(f.key_str()) || !unique(f.value) { return false }
+        }
+    } else if n.is_array() {
+        let it = n.elems()
+        loop {
+            let .Some(v) = it.next(n) else { break }
+            if !unique(v) { return false }
+        }
+    }
+    true
+}
+
+priv fn strict(input: [u8]) -> Option<std.json.Doc> {
+    if input.is_empty() || input.len() > 1_048_576 { return .None }
+    let doc = std.json.Doc.parse_bytes_with(input, std.json.ParseOptions {
+        max_depth: 32, surrogates: .Reject
+    }) ?? return .None
+    if !doc.root().is_object() || !unique(doc.root()) { return .None }
+    .Some(doc)
+}
+
+@export("aimp_valid") pub fn aimp_valid(input: [u8]) -> u32 {
+    if strict(input) is .Some(_) { return 1 }
+    0
+}
+
+priv fn field(n: std.json.DocNode, key: str) -> str {
+    let value = n.get(key) ?? return ""
+    value.as_str() ?? ""
+}
+
+struct Endpoint {
+    name: str,
+    handle: str,
+    domain: str,
+    address: str
+}
+
+priv fn reserved(token: str) -> bool {
+    token == "admin" || token == "relay" || token == "system" || token == "support" ||
+        token == "abuse" || token == "postmaster" || token == "security" || token == "www" || token == "api"
+}
+
+priv fn label(s: str, agent: bool) -> bool {
+    if s.is_empty() || s.len() > 63 || (!agent && s.ends_with("-")) { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { continue }
+        if i == 0 || (c != 45 && (!agent || c != 95)) { return false }
+    }
+    true
+}
+
+priv fn parse_address(raw: str) -> Option<Endpoint> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s.is_empty() || s.len() > 254 { return .None }
+    let at = std.bytes.find_byte(s, 0, s.len(), 64)
+    if at == s.len() { return .None }
+    let name = s[0..at].clone()
+    if !label(name,true) || reserved(name) { return .None }
+    let dot = std.bytes.find_byte(s, at+1, s.len(), 46)
+    if dot == s.len() { return .None }
+    let handle = s[at+1..dot].clone()
+    let domain = s[dot+1..s.len()].clone()
+    if !label(handle,false) || reserved(handle) || !domain.contains(".") { return .None }
+    for part in domain.split(".") { if !label(part,false) { return .None } }
+    .Some(Endpoint { name, handle, domain, address: s })
+}
+
+@export("aimp_address") pub fn aimp_address(input: [u8]) -> u32 {
+    if input.len() > 1024 { return 0 }
+    let raw = std.text.from_utf8_slice(input) ?? return 0
+    if parse_address(raw) is .Some(_) { return 1 }
+    0
+}
+
+priv fn write_output(data: str, mut dst: [u8]) -> u32 {
+    if data.len() == 0 || data.len() > dst.len() { return 0 }
+    for i in 0..data.len() { dst[i] = data.byte(i) }
+    data.len().to_u32()
+}

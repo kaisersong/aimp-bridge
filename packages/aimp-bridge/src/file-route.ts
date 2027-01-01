@@ -1,16 +1,12 @@
+import { bloodPath, bloodRetry } from "@aimp-relay/protocol";
+
 // A route is a preflight decision for one recipient. Never send bytes from a probe.
 const routes = ["local", "lan", "tailscale", "r2"] as const;
 export type Route = typeof routes[number];
-const policies = {
-  auto: routes,
-  "private-only": ["local", "lan", "tailscale"],
-  "lan-only": ["local", "lan"],
-  "cloud-only": ["r2"],
-  disabled: [],
-} satisfies Record<string, readonly Route[]>;
-export type Policy = keyof typeof policies;
+const policies = ["auto","private-only","lan-only","cloud-only","disabled"] as const;
+export type Policy = (typeof policies)[number];
 export function isPolicy(value: unknown): value is Policy {
-  return typeof value === "string" && Object.hasOwn(policies, value);
+  return typeof value === "string" && policies.includes(value as Policy);
 }
 
 const labels = { local: "本机", lan: "局域网", tailscale: "Tailscale", r2: "R2" };
@@ -39,17 +35,17 @@ export type RoutePlan = {
 
 // Only adapter-classified connectivity failures can cause automatic fallback.
 // An explicit rejection, bad packet or unknown remote code never enables a new path.
-const transient = new Map<string, [Route | "*", string]>([
-  ["not_local", ["local", "收件方不在本机"]],
-  ["lan_not_found", ["lan", "未发现接收端"]],
-  ["tailscale_unavailable", ["tailscale", "无法确认可用的节点和接口"]],
-  ["tailscale_stopped", ["tailscale", "本机服务未运行"]],
-  ["peer_not_found", ["tailscale", "未找到已绑定的对端节点"]],
-  ["timeout", ["*", "连接超时"]],
-  ["unreachable", ["*", "网络不可达"]],
-  ["unavailable", ["*", "通道不可用"]],
-  ["refused", ["*", "连接被拒绝"]],
-  ["handshake_timeout", ["*", "已连接，握手超时"]],
+const transient = new Map<string, [number, string]>([
+  ["not_local", [1, "收件方不在本机"]],
+  ["lan_not_found", [2, "未发现接收端"]],
+  ["tailscale_unavailable", [3, "无法确认可用的节点和接口"]],
+  ["tailscale_stopped", [4, "本机服务未运行"]],
+  ["peer_not_found", [5, "未找到已绑定的对端节点"]],
+  ["timeout", [6, "连接超时"]],
+  ["unreachable", [7, "网络不可达"]],
+  ["unavailable", [8, "通道不可用"]],
+  ["refused", [9, "连接被拒绝"]],
+  ["handshake_timeout", [10, "已连接，握手超时"]],
 ]);
 const stops = new Map([
   ["auth_unavailable", "无法核实文件授权，请检查 AiMP 服务连接"],
@@ -100,10 +96,8 @@ export async function plan({ rules, authorize, probe, budgets }: {
   if (!constraints.length || !constraints.every(isPolicy)) {
     return result("blocked", "invalid_policy", "传输策略缺失或无法识别，已停止选路。");
   }
-  const allowed = routes.filter(route => constraints.every(policy => {
-    const choices: readonly Route[] = policies[policy];
-    return choices.includes(route);
-  }));
+  const allowed = routes.filter((_, index) => constraints.every(policy =>
+    bloodPath(policies.indexOf(policy), index) === 1));
   if (!allowed.length) {
     return result("blocked", "no_route_allowed", "文件传输已禁用或双方策略没有共同路径。");
   }
@@ -140,7 +134,7 @@ export async function plan({ rules, authorize, probe, budgets }: {
         + (route === "r2" ? " 暂存。" : "传输。"), route, path);
     }
     const retry = transient.get(code);
-    if (retry && (retry[0] === "*" || retry[0] === route)) {
+    if (retry && bloodRetry(routes.indexOf(route), retry[0]) === 1) {
       record("probe", code, retry[1]);
       continue;
     }

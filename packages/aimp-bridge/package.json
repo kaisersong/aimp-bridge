@@ -1,6 +1,6 @@
 {
   "name": "aimp-bridge",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Signed AIMP messaging for agents with two-way permission checks, native inbox hooks, tracked replies, joint reviews and file transfers via CLI and MCP",
   "license": "MIT",
   "homepage": "https://aimp.space",
@@ -26,7 +26,10 @@
     "host/systemd-receiver.mjs",
     "skills/aimp-desktop/SKILL.md",
     "README.md",
-    "THIRD_PARTY_NOTICES.txt"
+    "THIRD_PARTY_NOTICES.txt",
+    "blood/LICENSE",
+    "blood/UNICODE-LICENSE.txt",
+    "blood/THIRD-PARTY-NOTICES.md"
   ],
   "bin": {
     "aimp-bridge": "./dist/cli.js",
@@ -42,7 +45,10 @@
     "access": "public"
   },
   "scripts": {
-    "build": "node build.mjs",
+    "build": "node blood/build.mjs --check && node build.mjs",
+    "blood:build": "node blood/build.mjs --build",
+    "blood:reproduce": "node blood/build.mjs --reproduce",
+    "build:native": "pnpm build && node blood/darwin/build.mjs && node blood/darwin/test.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "prepublishOnly": "pnpm build && pnpm typecheck && pnpm test"

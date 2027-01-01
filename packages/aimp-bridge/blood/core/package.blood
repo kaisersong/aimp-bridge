@@ -1,0 +1,22 @@
+Package {
+    name: "aimp"
+    ffi: Ffi {
+        symbols: [
+            "aimp_abi",
+            "aimp_permission",
+            "aimp_trust",
+            "aimp_diagnose",
+            "aimp_bilateral",
+            "aimp_response",
+            "aimp_receipt",
+            "aimp_task",
+            "aimp_path",
+            "aimp_retry",
+            "aimp_brake",
+            "aimp_language",
+            "aimp_plan",
+            "aimp_valid",
+            "aimp_address", "aimp_method", "aimp_pair", "aimp_get"
+        ]
+    }
+}

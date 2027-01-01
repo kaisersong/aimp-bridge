@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { nativePath } from "./blood-native.ts";
 import metadata from "../package.json" with { type: "json" };
 import { randomHex } from "@aimp-relay/protocol";
 import { formatInboxEntry } from "./inbox-format.ts";
@@ -75,6 +76,15 @@ async function main(): Promise<void> {
         } else process.exit(1);
       } catch { process.send!({failure:true}); }
     });
+    return;
+  }
+  if (cmd==="native-path") {
+    if (positional.length || Object.keys(flags).some(key => key !== "json") ||
+        (flags.json !== undefined && flags.json !== "true")) throw Error("invalid_native_path_options");
+    const path = nativePath(trackingAvailable);
+    if (flags.json) console.log(JSON.stringify({version:metadata.version, available:!!path, path}));
+    else if (path) console.log(path);
+    else throw Error("native_unavailable");
     return;
   }
   if (cmd==="capabilities") {
@@ -371,7 +381,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.log("Commands: init | login | owner-register | owner-verify-email | device-email | owner-approve | enroll | friend-invite | friend-accept | friend-confirm | permissions | preflight | files | attachments | owner | rules | hook | wake | collab | joint | text-turn | service | auto-reply | --version | capabilities --json | send | wait | listen | draft-approval | approve | mcp");
+  console.log("Commands: init | login | owner-register | owner-verify-email | device-email | owner-approve | enroll | friend-invite | friend-accept | friend-confirm | permissions | preflight | files | attachments | owner | rules | hook | wake | collab | joint | text-turn | service | auto-reply | --version | capabilities --json | native-path [--json] | send | wait | listen | draft-approval | approve | mcp");
 }
 
 main().catch((err) => {

@@ -11,6 +11,8 @@
   "scripts": {
     "build": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "node blood/compile.mjs --check && vitest run",
+    "blood:build": "node blood/compile.mjs --build",
+    "blood:reproduce": "node blood/compile.mjs --reproduce"
   }
 }

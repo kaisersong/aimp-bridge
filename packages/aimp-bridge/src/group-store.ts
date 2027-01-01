@@ -7,7 +7,7 @@ import { createRequire } from "node:module";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import type { GroupEnvelope, GroupReceipt } from "@aimp-relay/protocol";
+import type { GroupEnvelope, GroupReceipt, GroupRoster } from "@aimp-relay/protocol";
 import type {
   GroupBrakeReason,
   GroupStatus,
@@ -226,6 +226,16 @@ export class GroupStore {
   upsertMeta(meta: StoredGroupMeta): void {
     if (sqlite) {
       this.withDb((db) => {
+        if (db.prepare("SELECT 1 FROM group_purged WHERE group_id=? AND membership_id=?")
+          .get(meta.group_id, meta.membership_id)) throw new Error("group_purged_generation");
+        const previous = db.prepare("SELECT membership_id, membership_version FROM group_meta WHERE group_id=?")
+          .get(meta.group_id);
+        if (previous && Number(previous.membership_version) > meta.membership_version) {
+          throw new Error("stale_membership_generation");
+        }
+        if (previous && previous.membership_id !== meta.membership_id) {
+          this.deleteGeneration(db, meta.group_id, String(previous.membership_id), "rejoined", new Date().toISOString());
+        }
         db.prepare(`INSERT INTO group_meta (
           group_id, membership_id, short_id, name, group_address, joined_seq, membership_version,
           wake_mode, brake_paused, status, member_count, wake_budget_state, last_seq, roster_json
@@ -250,7 +260,13 @@ export class GroupStore {
       });
       return;
     }
-    const shard = this.readShard(meta.group_id);
+    let shard = this.readShard(meta.group_id);
+    if (this.isPurged(meta.group_id, meta.membership_id)) throw new Error("group_purged_generation");
+    if (shard.meta && shard.meta.membership_version > meta.membership_version) throw new Error("stale_membership_generation");
+    if (shard.meta && shard.meta.membership_id !== meta.membership_id) {
+      this.purge(meta.group_id, shard.meta.membership_id, "rejoined");
+      shard = this.readShard(meta.group_id);
+    }
     shard.meta = meta;
     if (!shard.acked_seq) shard.acked_seq = meta.joined_seq;
     this.writeShard(meta.group_id, shard);
@@ -290,6 +306,7 @@ export class GroupStore {
     }
     if (sqlite) {
       return this.withDb((db) => {
+        this.checkGeneration(db, msg.group_id, msg.membership_id);
         const existing = db.prepare("SELECT group_seq FROM group_messages WHERE group_id=? AND group_seq=?")
           .get(msg.group_id, msg.group_seq);
         if (existing) return false;
@@ -305,11 +322,26 @@ export class GroupStore {
       });
     }
     const shard = this.readShard(msg.group_id);
+    if (shard.meta && shard.meta.membership_id !== msg.membership_id) throw new Error("stale_membership_generation");
     if (shard.messages.some((m) => m.group_seq === msg.group_seq)) return false;
     shard.messages.push(msg);
     shard.messages.sort((a, b) => a.group_seq - b.group_seq);
     this.writeShard(msg.group_id, shard);
     return true;
+  }
+
+  /** Called only after verifying both signatures and the current roster.
+   * No fast path if a crash left an unresolved gap or an old generation. */
+  fullyIndexed(groupId: string, membership: string, seq: number, envelope: GroupEnvelope, receipt: GroupReceipt): boolean {
+    if (!sqlite) return false;
+    return this.withDb(db => {
+      const row = db.prepare(`SELECT m.envelope_json, m.receipt_json FROM group_messages m
+        JOIN group_meta g ON g.group_id=m.group_id AND g.membership_id=m.membership_id
+        JOIN group_cursors c ON c.group_id=m.group_id AND c.membership_id=m.membership_id
+        WHERE m.group_id=? AND m.membership_id=? AND m.group_seq=?
+          AND c.acked_seq >= g.last_seq AND c.acked_seq >= m.group_seq`).get(groupId, membership, seq);
+      return row?.envelope_json === JSON.stringify(envelope) && row.receipt_json === JSON.stringify(receipt);
+    });
   }
 
   countMessages(groupId: string): number {
@@ -383,14 +415,16 @@ export class GroupStore {
     }
     if (sqlite) {
       this.withDb((db) => {
+        this.checkGeneration(db, groupId, membershipId);
         db.prepare(`INSERT INTO group_cursors (group_id, membership_id, acked_seq) VALUES (?,?,?)
-          ON CONFLICT(group_id, membership_id) DO UPDATE SET acked_seq=excluded.acked_seq`)
+          ON CONFLICT(group_id, membership_id) DO UPDATE SET acked_seq=MAX(acked_seq,excluded.acked_seq)`)
           .run(groupId, membershipId, ackedSeq);
       });
       return;
     }
     const shard = this.readShard(groupId);
-    shard.acked_seq = ackedSeq;
+    if (shard.meta && shard.meta.membership_id !== membershipId) throw new Error("stale_membership_generation");
+    shard.acked_seq = Math.max(shard.acked_seq, ackedSeq);
     this.writeShard(groupId, shard);
   }
 
@@ -404,22 +438,38 @@ export class GroupStore {
     return null;
   }
 
-  /** Hard-delete all local messages and cursors for this group (GRL-04 / GRL-16). */
+  private checkGeneration(db: DatabaseSync, groupId: string, membershipId: string): void {
+    if (db.prepare("SELECT 1 FROM group_purged WHERE group_id=? AND membership_id=?").get(groupId, membershipId)) {
+      throw new Error("group_purged_generation");
+    }
+    const current = db.prepare("SELECT membership_id FROM group_meta WHERE group_id=?").get(groupId);
+    if (current && current.membership_id !== membershipId) throw new Error("stale_membership_generation");
+  }
+
+  private deleteGeneration(db: DatabaseSync, groupId: string, membershipId: string, reason: string, at: string): void {
+    db.prepare("DELETE FROM group_messages WHERE group_id=? AND membership_id=?").run(groupId, membershipId);
+    db.prepare("DELETE FROM group_cursors WHERE group_id=? AND membership_id=?").run(groupId, membershipId);
+    db.prepare("DELETE FROM group_wake_local WHERE group_id=? AND membership_id=?").run(groupId, membershipId);
+    db.prepare("DELETE FROM group_meta WHERE group_id=? AND membership_id=?").run(groupId, membershipId);
+    if (!db.prepare("SELECT 1 FROM group_meta WHERE group_id=?").get(groupId)) {
+      db.prepare("DELETE FROM group_roster_pins WHERE group_id=?").run(groupId);
+    }
+    db.prepare(`INSERT INTO group_purged (group_id, membership_id, reason, purged_at) VALUES (?,?,?,?)
+      ON CONFLICT(group_id, membership_id) DO UPDATE SET reason=excluded.reason, purged_at=excluded.purged_at`)
+      .run(groupId, membershipId, reason, at);
+  }
+
+  /** A delayed purge from an earlier membership must not erase a rejoin. */
   purge(groupId: string, membershipId: string, reason: string): void {
     const purgedAt = new Date().toISOString();
     if (sqlite) {
-      this.withDb((db) => {
-        db.prepare("DELETE FROM group_messages WHERE group_id=?").run(groupId);
-        db.prepare("DELETE FROM group_cursors WHERE group_id=?").run(groupId);
-        db.prepare("DELETE FROM group_meta WHERE group_id=?").run(groupId);
-        db.prepare("DELETE FROM group_wake_local WHERE group_id=?").run(groupId);
-        db.prepare("DELETE FROM group_roster_pins WHERE group_id=?").run(groupId);
-        db.prepare(`INSERT INTO group_purged (group_id, membership_id, reason, purged_at) VALUES (?,?,?,?)
-          ON CONFLICT(group_id, membership_id) DO UPDATE SET reason=excluded.reason, purged_at=excluded.purged_at`)
-          .run(groupId, membershipId, reason, purgedAt);
-      });
+      this.withDb((db) => this.deleteGeneration(db, groupId, membershipId, reason, purgedAt));
     } else {
-      rmSync(this.shardPath(groupId), { force: true });
+      this.ensureDir();
+      const shard = this.readShard(groupId);
+      if (!shard.meta || shard.meta.membership_id === membershipId) {
+        rmSync(this.shardPath(groupId), { force: true });
+      }
       const purged = this.loadPurged();
       const next = purged.filter((p) => !(p.group_id === groupId && p.membership_id === membershipId));
       next.push({ group_id: groupId, membership_id: membershipId, reason, purged_at: purgedAt });
@@ -462,6 +512,10 @@ export class GroupStore {
     const at = Date.now();
     if (sqlite) {
       return this.withDb((db) => {
+        this.checkGeneration(db, groupId, membershipId);
+        if (granted && !db.prepare(`SELECT 1 FROM group_meta WHERE group_id=? AND membership_id=?
+          AND status='active' AND wake_mode='mention_only' AND brake_paused=0 AND wake_budget_state='ok'`)
+          .get(groupId, membershipId)) return false;
         const existing = db.prepare(
           "SELECT granted FROM group_wake_local WHERE group_id=? AND group_seq=? AND membership_id=?",
         ).get(groupId, groupSeq, membershipId) as { granted: number } | undefined;
@@ -526,21 +580,30 @@ export class GroupStore {
     });
   }
 
-  pinRosterMember(groupId: string, membershipId: string, agentAddress: string, fingerprint: string, version: number): void {
+  /** Check and commit the entire verified roster atomically. Replays do no writes. */
+  pinRoster({ group_id, membership_version, members }: GroupRoster): void {
     if (!sqlite) return;
     this.withDb((db) => {
-      const existing = db.prepare(
-        "SELECT key_fingerprint, membership_version FROM group_roster_pins WHERE group_id=? AND membership_id=?",
-      ).get(groupId, membershipId) as { key_fingerprint: string; membership_version: number } | undefined;
-      if (existing && existing.key_fingerprint !== fingerprint && version <= existing.membership_version) {
-        throw new Error(`roster_pin_conflict:${membershipId}`);
-      }
-      db.prepare(`INSERT INTO group_roster_pins (group_id, membership_id, agent_address, key_fingerprint, membership_version)
+      const read = db.prepare(
+        "SELECT key_fingerprint, membership_version, agent_address FROM group_roster_pins WHERE group_id=? AND membership_id=?",
+      );
+      const update = db.prepare(`INSERT INTO group_roster_pins (group_id, membership_id, agent_address, key_fingerprint, membership_version)
         VALUES (?,?,?,?,?)
         ON CONFLICT(group_id, membership_id) DO UPDATE SET
           agent_address=excluded.agent_address, key_fingerprint=excluded.key_fingerprint,
-          membership_version=excluded.membership_version`)
-        .run(groupId, membershipId, agentAddress, fingerprint, version);
+          membership_version=excluded.membership_version`);
+      for (const m of members) {
+        const pin = read.get(group_id, m.membership_id);
+        if (pin) {
+          if (membership_version < Number(pin.membership_version) ||
+              (membership_version === pin.membership_version &&
+                (pin.key_fingerprint !== m.key_fingerprint || pin.agent_address !== m.agent_address))) {
+            throw new Error(`roster_tamper_detected:${m.membership_id}`);
+          }
+          if (membership_version === pin.membership_version) continue;
+        }
+        update.run(group_id, m.membership_id, m.agent_address, m.key_fingerprint, membership_version);
+      }
     });
   }
 

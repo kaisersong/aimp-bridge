@@ -5,7 +5,7 @@
   "scripts": {
     "build": "pnpm --filter aimp-bridge build",
     "typecheck": "pnpm -r typecheck",
-    "test": "pnpm -r test"
+    "test": "pnpm build && pnpm -r test"
   },
   "devDependencies": {
     "tsx": "^4.23.16",
