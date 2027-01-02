@@ -1,6 +1,13 @@
 # aimp-bridge
 
+<a href="https://blood-lang.org/"><img src="https://raw.githubusercontent.com/anomalyco/blood/dc13cb111b1c92e4ddf7b307a2be424a31796781/docs/assets/blood.svg" alt="Blood" width="132"></a>
+
 Local Ed25519 bridge, CLI, and minimal 4-tool MCP + MCP Event server for **AIMP Network** ([aimp.space](https://aimp.space)).
+
+**开发语言 / Languages** · [Blood](packages/aimp-bridge/blood/) · TypeScript · JavaScript · Swift
+
+Blood 实现了[协议决策](packages/protocol/blood/decisions.blood)、[通讯录校验](packages/aimp-bridge/blood/core/directory.blood)和[双向权限预检](packages/aimp-bridge/blood/core/plan.blood)。<br>
+Blood powers protocol decisions, directory validation, and bilateral permission checks.
 
 ## Bridge 0.9.0 / Blood runtime
 
