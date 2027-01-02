@@ -1,52 +1,51 @@
-import {check,edges,formats,idOf,keys,routes,slots,type Edge,type Grid,type Route,type Slot} from "./contract.js";
+import {bloodNumber} from "@aimp-relay/protocol";
+import {check,edges,formats,pathBit,permittedEdges,routeMask,routes,slots,type Edge,type Grid,type Route,type Slot} from "./contract.js";
 
-// Send no bytes until everyone has independently agreed on the same plan.
-// Probe only endpoints authorized by both peers. Never fall through an error
-// other than an explicit "unreachable" decision from the transfer adapter.
+// The adapter only probes the next eligible edge. A thrown refusal or
+// ambiguous transport result propagates immediately. A negative probe alone
+// authorizes a transition to the next ranked transport.
 export async function selectPaths(g:Grid,me:Slot,probe:(edge:Edge)=>Promise<boolean>){
   const selected:Edge[]=[];
   if(!formats(g,me).length)return selected;
-  for(const to of slots.filter(s=>s!==me)){
-    for(const route of routes){
-      if(!g.routes.includes(route))continue;
+  const mask=permittedEdges(g);
+  for(const to of slots){
+    let tried=0,reachable=0;
+    for(;;){
+      const next=bloodNumber("attach_next",mask,slots.indexOf(me),slots.indexOf(to),tried,reachable,Number(g.mode!=="auto"));
+      if(next===4)break;
+      const route=routes[next-1];
+      check(route,"no_shared_route");
+      const bit=1<<(next-1);
+      check(!(tried & bit),"invalid_route_plan");
       const edge={from:me,to,route};
-      if(!await probe(edge))continue;
-      selected.push(edge);
-      if(g.mode==="auto")break;
+      tried|=bit;
+      if(await probe(edge)){
+        reachable|=bit;
+        selected.push(edge);
+      }
     }
-    check(selected.some(e=>e.to===to),"no_shared_route");
   }
   return selected;
 }
 
-// Verification covers each sender/recipient on the requested overlay and
-// relay. A LAN may span only a subset of the participants. If one direction
-// works there, report a missing return path without assuming a shared LAN
-// between every pair. User-supplied originals never require reverse copies.
 export function uncoveredPaths(g:Grid,paths?:Edge[]){
-  if(g.mode!=="verify"||!paths)return [];
-  const selected=new Set(paths.map(idOf));
-  return edges(g).filter(e=>!selected.has(idOf(e))&&(e.route!=="lan"||
-    selected.has(idOf({from:e.to,to:e.from,route:e.route}))));
+  if(!paths)return [];
+  const selected=paths.reduce((mask,e)=>mask|pathBit(e),0);
+  const gaps=bloodNumber("attach_gaps",permittedEdges(g),selected,Number(g.mode==="verify"));
+  return edges(g).filter(e=>(gaps & pathBit(e))!==0);
 }
 
 export function agreePaths(g:Grid,decisions:Partial<Record<Slot,Edge[]>>,me:Slot,permitted:Route[],hasCard:(edge:Edge)=>boolean){
-  const all=edges(g),selected=new Set<string>();
-  for(const s of slots){
-    const choices=decisions[s];
-    check(Array.isArray(choices)&&choices.length<=6,"invalid_route_plan");
-    for(const e of choices){
-      check(keys(e,"from,route,to")&&e.from===s&&slots.includes(e.to)&&routes.includes(e.route)&&
-        all.some(item=>item.from===s&&item.to===e.to&&item.route===e.route)&&!selected.has(idOf(e)),"invalid_route_plan");
-      if(e.from===me||e.to===me)check(permitted.includes(e.route)&&hasCard(e),"unauthorized_route");
-      selected.add(idOf(e));
-    }
-    for(const to of slots.filter(to=>s!==to&&formats(g,s).length)){
-      const n=choices.filter(e=>e.to===to).length;
-      check(n>0&&(g.mode==="verify"||n===1),"invalid_route_count");
-    }
+  const all=edges(g);
+  let cards=0;
+  for(const e of all){
+    if((e.from===me || e.to===me) && permitted.includes(e.route) && hasCard(e))cards|=pathBit(e);
   }
-  const plan=all.filter(e=>selected.has(idOf(e)));
-  if(g.mode==="verify")check(g.routes.every(route=>plan.some(e=>e.route===route)),"requested_route_unavailable");
-  return plan;
+  const input=JSON.stringify(decisions);
+  check(input && input.length<=8192,"invalid_route_plan");
+  const mask=bloodNumber("attach_agree",input,permittedEdges(g),slots.indexOf(me),routeMask(permitted),cards,
+    Number(g.mode==="verify"),routeMask(g.routes));
+  check(mask<0x10000000,["invalid_route_plan","unauthorized_route","invalid_route_count",
+    "requested_route_unavailable"][(mask>>>28)-1]??"invalid_route_plan");
+  return all.filter(e=>(mask & pathBit(e))!==0);
 }

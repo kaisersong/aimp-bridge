@@ -1,0 +1,111 @@
+namespace aimp
+
+// Apply ECMAScript trim semantics before counting UTF-16 units and rejecting
+// controls. A newline around a sentence and a newline within it differ.
+priv fn consent_reason(reason: str) -> bool {
+    let size: u32 = 0
+    let spaces: u32 = 0
+    let control = false
+    for c in reason.chars() {
+        if js_space(c) {
+            if size > 0 {
+                spaces += 1
+                if c < 32 { control = true }
+            }
+            continue
+        }
+        if control || c < 32 || (c >= 127 && c <= 159) || (c >= 0x202a && c <= 0x202e) ||
+            (c >= 0x2066 && c <= 0x2069) { return false }
+        size += spaces
+        spaces = 0
+        if c > 0xffff { size += 2 } else { size += 1 }
+        if size > 120 { return false }
+    }
+    size > 0
+}
+
+priv fn paired_consent(data: std.json.DocNode, action: str, actor: str, device: str) -> str {
+    let invalid = "invalid_bilateral_request"
+    if action == "request_both" {
+        let peer = field(data,"peer")
+        let local = field(data,"return_agent")
+        if object_size(data) != 8 || !label(peer,false) || peer == actor ||
+            !label(field(data,"agent"),true) || !label(local,true) ||
+            (!device.is_empty() && device != local) || !grant_tier(field(data,"tier")) ||
+            !snapshot_tier(field(data,"outbound_tier")) || !snapshot_tier(field(data,"return_tier")) ||
+            !consent_reason(field(data,"reason")) { return invalid }
+        return "request_both"
+    }
+    if object_size(data) != 2 || !decision_id(field(data,"id")) { return invalid }
+    if action == "accept_both" || action == "decline_both" || action == "withdraw_both" { return action.clone() }
+    invalid
+}
+
+priv fn directed_consent(data: std.json.DocNode, action: str, actor: str) -> str {
+    let invalid = "invalid_permission_request"
+    if data.get("return_agent") is .Some(_) { return invalid }
+    if data.get("bilateral") is .Some(_) { return invalid }
+    if action == "request" || action == "lower" {
+        let peer = field(data,"peer")
+        let tier = field(data,"tier")
+        let valid = label(peer,false) && peer != actor && label(field(data,"agent"),true)
+        if action == "lower" {
+            // Earlier clients included a reason when lowering an existing grant.
+            let size = object_size(data)
+            let fields = size == 4 || (size == 5 && data.get("reason") is .Some(_))
+            if valid && fields && (tier == "L1" || tier == "L2") { return "lower" }
+            return "invalid_downgrade"
+        }
+        if !valid || object_size(data) != 5 || !grant_tier(tier) || !consent_reason(field(data,"reason")) { return invalid }
+        return "request"
+    }
+    if object_size(data) != 2 || !decision_id(field(data,"id")) { return "invalid_decision" }
+    if action == "accept" || action == "decline" || action == "withdraw" { return action.clone() }
+    "invalid_decision"
+}
+
+priv fn owner_consent(data: std.json.DocNode, action: str, actor: str) -> str {
+    if action == "request" {
+        let peer = field(data,"peer")
+        if object_size(data) != 2 || !label(peer,false) || peer == actor { return "invalid_peer" }
+        return "request"
+    }
+    if !decision_id(field(data,"id")) { return "invalid_owner_link" }
+    if action == "accept" {
+        let code = field(data,"code")
+        if object_size(data) != 3 || code.len() != form_size(5) || !lower_hex(code) { return "owner_link_code_invalid" }
+        return "accept"
+    }
+    if object_size(data) == 2 && (action == "revoke" || action == "withdraw" || action == "decline") { return action.clone() }
+    "invalid_owner_link_action"
+}
+
+priv fn consent_plan(input: [u8], kind: u32, actor: str, device: str) -> str {
+    let invalid = "invalid_json"
+    if !label(actor,false) { return invalid }
+    let cap: u32 = if kind == 1 { 1024 } else { 2048 }
+    if input.len() > cap.to_u64()*3 || utf16_size(std.text.from_utf8_slice(input) ?? return invalid) > cap { return invalid }
+    let doc = std.json.Doc.parse_bytes_with(input, std.json.ParseOptions {
+        max_depth: 64, surrogates: .Reject
+    }) ?? return invalid
+    let data = doc.root()
+    if !unique(data) { return invalid }
+    if !data.is_object() {
+        if kind == 1 { return "invalid_owner_link" }
+        return "invalid_request"
+    }
+    let action = field(data,"action")
+    if kind == 1 { return owner_consent(data,action,actor) }
+    if kind != 0 { return invalid }
+    if action.ends_with("_both") { return paired_consent(data,action,actor,device) }
+    directed_consent(data,action,actor)
+}
+
+// Identity is supplied by the authenticated transport. A decision is a
+// conditional plan only. D1 checks the current epoch and both ACL rows in
+// the same batch as the change. The pairing secret never leaves this call.
+@export("aimp_consent") pub fn aimp_consent(kind: u32, input: [u8], actor: [u8], device: [u8], mut dst: [u8]) -> u32 {
+    let a = std.text.from_utf8_slice(actor) ?? return 0
+    let d = std.text.from_utf8_slice(device) ?? return 0
+    emit_text(consent_plan(input,kind,a,d),mut dst)
+}

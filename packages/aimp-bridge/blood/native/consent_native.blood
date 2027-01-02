@@ -1,0 +1,168 @@
+namespace aimp
+
+priv fn consent_choice(frame:str) -> u32 needs {std.sys.Clock} {
+    aimp_consent_prompt(patch(frame,["now","${now()}"]))
+}
+
+priv fn apply_consent(s:Session,owner:bool,body:str) -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let agent=if owner {""} else {nth(s.address.split("@"),0)}
+    let action=j(body,"action")
+    ensure(txt_consent(bit(owner),body,s.handle,agent,64)==action,if owner && action=="accept" {"配对码无效"} else {"invalid_consent"})?
+    let kind=if owner {"owner"} else {"permission"}
+    let path=api(if owner {"ownerLink"} else {"permissionRequest"})
+    let reply=signed(s,"POST",path,body,30000,16384)?
+    let payload=checked_json(reply.body) ?? ""
+    let account=header(reply.headers,"X-AIMP-Account")
+    let proof=aimp_consent_receipt(obj(["kind",q(kind),"action",q(action),"id",raw(body,"id"),"row",payload.clone(),"now","${now()}"]))
+    let result=aimp_consent_transport(bit(owner),reply.code,if account.is_empty() {0} else if account==s.handle {1} else {2},proof,j(payload,"error"))
+    if result==3 {fail .Issue {why:j(payload,"error")}}
+    ensure(result==1 || result==2,if owner {"无法确认关联结果，请用 owner list 核对"} else {"invalid_permission_receipt"})?
+    select_fields(payload,if result==2 {"id,status,code,expires_at"} else {"id,status"})
+}
+
+priv fn owner_link(o:Options,s:Session,data:str,action:str,verb:str) -> str needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let contacts:Vec<str>=[]
+    let visible:Vec<str>=[]
+    for f in items(raw(data,"friends")) {
+        if aimp_owner_contact(j(f,"status"),j(f,"handle"),bit(j(f,"handle")==s.handle))!=1 {continue}
+        contacts.push(select_fields(f,"handle,status,owner_link"))
+        visible.push(obj(["handle",raw(f,"handle"),"owner_link",raw(f,"owner_link"),
+            "incoming",raw(f,"my_exposed_agents"),"outgoing",raw(f,"peer_exposed_agents")]))
+    }
+    if verb=="list" {
+        let view=contact_view(s,data)?
+        return patch(select_fields(view,"own_candidates,linked_candidates,routes"),["self",q(s.handle),
+            "address",q(s.address),"own_agents",raw(data,"own_agents"),"contacts",arr(visible)])
+    }
+    let target=nth(o.args,1)
+    let query=obj(["kind",q("owner"),"actor",q(s.handle),"action",q(action),"target",q(target),"contacts",arr(contacts)])
+    let plan=consent_choice(query)
+    ensure(plan!=1,"请先确认双方为好友，再用 owner list 核对关联")?
+    ensure(plan!=2,"已有关联或申请，请用 owner list 核对")?
+    ensure(plan>=16 && plan.to_u64()-16<contacts.len(),"当前账号无法执行此关联操作")?
+    let other=j(contacts[plan.to_u64()-16],"handle")
+    let title="本人账号关联 $action  @${s.handle} ↔ @$other\n"
+    title.push(if action=="request" || action=="accept"
+        {"仅关联本人控制的账号。双方已共享的 Agent 默认双向 L3。执行请求仍需本机审批，自动处理需单独启用。配对码只能在本人另一账号输入。"}
+        else {"取消关联或申请后，按原有好友授权通信。"})
+    let code=confirm_action(o.opts,action,title,if action=="accept" {"请输入另一账号显示的 12 位配对码"} else {""})?
+    current(s)?
+    ensure(consent_choice(query)==plan,"owner_link_state_changed")?
+    let body=if action=="request" {obj(["action",q(action),"peer",q(other)])}
+        else {obj(["action",q(action),"id",q(target),"code",if action=="accept" {q(code)} else {""}])}
+    apply_consent(s,true,body)?
+}
+
+priv fn level_label(tier:str) -> str {
+    if tier=="L1" {"仅沟通"} else if tier=="L2" {"提案与交付"} else if tier=="L3" {"执行请求仍需本机审批"} else {"未知"}
+}
+
+priv fn tier_text(tier:str) -> str {"$tier ${level_label(tier)}"}
+
+priv fn permission_pair(row:str,domain:str) -> str {
+    let a=j(row,"requester_handle")
+    let b=j(row,"recipient_handle")
+    let to=j(row,"recipient_agent")
+    let from=j(row,"requester_agent")
+    let goal=j(row,"tier")
+    let out=j(row,"outbound_tier")
+    let back=j(row,"return_tier")
+    let s="双向协作 · 至少 $goal · ${level_label(goal)}\n"
+    s.push("@$a → $to@$b.$domain  $out → ${txt_consent_tier(out,goal,8)}\n")
+    s.push("@$b → $from@$a.$domain  $back → ${txt_consent_tier(back,goal,8)}\n")
+    s.push("用途 ${raw(row,"reason")}")
+    s
+}
+
+priv fn list_permissions(s:Session,data:str,domain:str) needs { Platform, std.sys.Stdio, std.sys.Clock } {
+    for a in items(raw(data,"own_agents")) {
+        if j(a,"address")!=s.address {print_line("同账号 ↔ ${j(a,"address")} ${tier_text(j(a,"tier"))}")}
+    }
+    for f in items(raw(data,"friends")) {
+        let owner=j(f,"handle")
+        let linked=if j(raw(f,"owner_link"),"status")=="active" {"本人关联"} else {""}
+        print_line("$owner ${j(f,"status")} $linked")
+        for a in items(raw(f,"my_exposed_agents")) {print_line("  $owner → ${j(a,"address")} ${tier_text(j(a,"tier"))}")}
+        for a in items(raw(f,"peer_exposed_agents")) {
+            let addr=j(a,"address")
+            let route=txt_plan(directory_frame(s,data,addr),4096)
+            print_line("  ${s.handle} → $addr ${tier_text(j(a,"tier"))}")
+            let back=or_text(j(route,"return_tier"),"未共享或未知")
+            let out=or_text(j(route,"outbound_tier"),"未知")
+            let status=if raw(route,"proposal_round_trip")=="true" {"往返权限满足，自动处理需另行启用"} else {"无法确认任务往返"}
+            print_line("  发任务 $out · 收结果 $back · $status")
+        }
+    }
+    for group in ["permission_requests","bilateral_requests"] {
+        for f in items(raw(data,"friends")) {
+            for r in items(raw(f,group)) {
+                let text=if group=="bilateral_requests" {permission_pair(r,domain)}
+                    else {"${j(r,"friend_handle")} → ${j(r,"agent_id")}@${j(r,"owner_handle")} ${j(r,"tier")} ${raw(r,"reason")}"}
+                print_line("${j(r,"status")} ${j(r,"id")} $text ${stamp(num(r,"expires_at"))}")
+            }
+        }
+    }
+}
+
+priv fn permission_consent(o:Options,s:Session,data:str,me:Endpoint,action:str,verb:str) -> str needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let target=nth(o.args,1)
+    let agent=nth(o.args,2)
+    let tier=nth(o.args,3)
+    let reason=j(o.opts,"reason")
+    let both=verb.ends_with("_both")
+    let request=verb=="request" || verb=="request_both"
+    let addr="$agent@$target.${me.domain}"
+    let route=if request && (tier=="L2" || tier=="L3") {txt_plan(directory_frame(s,data,addr,tier),4096)} else {""}
+    let rows:Vec<str>=[]
+    if !request {
+        for f in items(raw(data,"friends")) {
+            for row in items(raw(f,if both {"bilateral_requests"} else {"permission_requests"})) {rows.push(row.clone())}
+        }
+    }
+    let frame=obj(["kind",q("permission"),"actor",q(s.handle),"action",q(action),"target",q(target),
+        "agent",maybe_text(agent),"tier",maybe_text(tier),"reason",raw(o.opts,"reason"),"argc","${o.args.len()}",
+        "bilateral",q(if raw(data,"bilateral_v1")=="true" {"enabled"} else {""}),"rows",arr(rows),
+        "outbound",raw(route,"outbound_tier"),"back",raw(route,"return_tier"),"state",raw(raw(route,"bilateral"),"status")])
+    let choice=consent_choice(frame)
+    ensure(choice!=4,"Relay 未提供双向授权，未进行任何变更")?
+    ensure(choice!=5,"未申请。请核对双向共享、现有等级及待处理申请")?
+    ensure(choice!=6,"无需申请或对方尚未共享该 Agent")?
+    ensure(choice!=7,"无此待处理双向申请，请刷新 permissions")?
+    ensure(choice!=8,"无此待处理申请，请刷新 permissions")?
+    let body=obj(["action",q(verb),"peer",q(target),"agent",q(agent),"tier",q(tier),
+        "reason",if request {q(js_trim(reason))} else {""}])
+    let text=""
+    if choice>=16 {
+        let r=nth(rows,choice.to_u64()-16)
+        body=obj(["action",q(verb),"id",raw(r,"id")])
+        text=if both {permission_pair(r,me.domain)}
+            else {"${j(r,"friend_handle")} → ${j(r,"agent_id")}@${j(r,"owner_handle")} ${tier_text(j(r,"tier"))} ${raw(r,"reason")}"}
+    } else if choice==12 {
+        body=patch(body,["return_agent",q(me.name),"outbound_tier",raw(route,"outbound_tier"),"return_tier",raw(route,"return_tier")])
+        text=permission_pair(patch(body,["requester_handle",q(s.handle),"requester_agent",q(me.name),"recipient_handle",q(target),"recipient_agent",q(agent)]),me.domain)
+    } else if choice==11 {text="${s.handle} → $addr ${tier_text(tier)} ${raw(body,"reason")}"}
+    else if choice==10 {text="$target → $agent@${s.handle} ${tier_text(tier)}"}
+    else {fail .Issue {why:"invalid_permission_request"}}
+    ensure(txt_consent(0,body,s.handle,me.name,64)==verb,"invalid_permission_request")?
+    text.push(if both {"\n双方各自授权对方账号下所有设备访问上列 Agent。双方确认后生效，保留更高等级。"}
+        else {"\n仅此方向，适用于申请账号下所有设备。"})
+    text.push("不会自动执行任务。")
+    let _=confirm_action(o.opts,action,text)?
+    current(s)?
+    ensure(consent_choice(frame)==choice,"permission_state_changed")?
+    apply_consent(s,false,body)?
+}
+
+priv fn consent_command(o:Options) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let owner=o.cmd=="owner"
+    let action=or_text(nth(o.args,0),"list")
+    let verb=txt_consent_command(bit(owner),action,o.args.len().to_u32(),bit(has(o.opts,"reason")),48)
+    ensure(!verb.is_empty() && verb!="invalid","invalid_consent_command")?
+    let s=session(o.dir)?
+    let me=parse_address(s.address) ?? fail .Issue {why:"invalid_enrollment"}
+    let data=friends(s)?
+    if owner {print_line(owner_link(o,s,data,action,verb)?)}
+    else if verb=="list" {list_permissions(s,data,me.domain)}
+    else {print_line(permission_consent(o,s,data,me,action,verb)?)}
+    0
+}

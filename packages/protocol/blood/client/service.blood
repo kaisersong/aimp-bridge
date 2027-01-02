@@ -1,0 +1,219 @@
+namespace aimp
+
+// Older bridge directories expose only address and tier. Never infer a
+// device ID or owner link from those fields, and reject ambiguous matches.
+priv fn service_level(record: std.json.DocNode, key: str, address: str) -> u32 {
+    let agents = record.get(key) ?? return 0
+    if !agents.is_array() { return 0 }
+    let result: u32 = 0
+    let it = agents.elems()
+    loop {
+        let .Some(row) = it.next(agents) else { break }
+        if field(row,"address") != address { continue }
+        if result != 0 { return 0 }
+        result = tier_number(field(row,"tier")) ?? return 0
+    }
+    result
+}
+
+// Re-evaluated at rule creation, execution and answer submission.
+@export("aimp_service_access") pub fn aimp_service_access(input: [u8], self_id: [u8], peer_id: [u8], mut dst: [u8]) -> u32 {
+    let deny = "denied"
+    let doc = strict(input) ?? return emit_text(deny,mut dst)
+    let data = doc.root()
+    let me = std.text.from_utf8_slice(self_id) ?? return emit_text(deny,mut dst)
+    let from = std.text.from_utf8_slice(peer_id) ?? return emit_text(deny,mut dst)
+    let local = parse_address(me) ?? return emit_text(deny,mut dst)
+    let peer = parse_address(from) ?? return emit_text(deny,mut dst)
+    if from == me || local.address != me || peer.address != from || local.domain != peer.domain {
+        return emit_text(deny,mut dst)
+    }
+    if local.handle == peer.handle {
+        if service_level(data,"own_agents",me) == 3 && service_level(data,"own_agents",from) == 3 {
+            return emit_text("same-account",mut dst)
+        }
+        return emit_text(deny,mut dst)
+    }
+    let rows = data.get("friends") ?? return emit_text(deny,mut dst)
+    if !rows.is_array() { return emit_text(deny,mut dst) }
+    let it = rows.elems()
+    let result = "denied"
+    loop {
+        let .Some(row) = it.next(rows) else { break }
+        if field(row,"handle") != peer.handle { continue }
+        if result != "denied" || field(row,"status") != "active" { return emit_text(deny,mut dst) }
+        let inbound = service_level(row,"my_exposed_agents",me)
+        let outbound = service_level(row,"peer_exposed_agents",from)
+        if inbound < 2 || outbound < 2 { return emit_text(deny,mut dst) }
+        result = "friend"
+        if row.get("owner_link") is .Some(link) && field(link,"status") == "active" {
+            let id = field(link,"id")
+            if inbound != 3 || outbound != 3 || !decision_id(id) { return emit_text(deny,mut dst) }
+            result = id
+        }
+    }
+    emit_text(result,mut dst)
+}
+
+priv fn service_desktop(row: std.json.DocNode) -> bool {
+    let app = field(row,"app")
+    if !cli_in(app,"workbuddy,grokbot,lingeebuild") { return false }
+    if row.get("foreground") is .Some(v) && (v.as_bool() != .Some(true) || app == "grokbot") { return false }
+    let pins = row.get("anchors") ?? return false
+    if !pins.is_array() { return false }
+    let it = pins.elems()
+    let first = it.next(pins) ?? return false
+    let second = it.next(pins) ?? return false
+    if it.next(pins) is .Some(_) { return false }
+    let a = first.as_str() ?? return false
+    let b = second.as_str() ?? return false
+    a != b && a.len() == 64 && b.len() == 64 && lower_hex(a) && lower_hex(b)
+}
+
+@export("aimp_service_desktop") pub fn aimp_service_desktop(input: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    if service_desktop(doc.root()) { return 1 }
+    0
+}
+
+// The host strips webhook URLs and secrets, validates their local transport,
+// and handles credential storage. 1 ordinary, 2 webhook, 3 stray HTTP fields.
+@export("aimp_service_rule") pub fn aimp_service_rule(input: [u8], self_id: [u8], web: u32) -> u32 {
+    let doc = strict(input) ?? return 0
+    let row = doc.root()
+    let address = field(row,"from")
+    let me = std.text.from_utf8_slice(self_id) ?? return 0
+    let from = parse_address(address) ?? return 0
+    let enabled = row.get("enabled") ?? return 0
+    let when = host_time(row,"since") ?? return 0
+    if from.address != address || me == address || field(row,"id").is_empty() ||
+        enabled.as_bool() is .None || when > 8_640_000_000_000_000 { return 0 }
+    let target = field(row,"target")
+    if !cli_in(target,"xiaok,codex,webhook,hook") { return 0 }
+    if row.get("desktop") is .Some(v) && (target != "hook" || !service_desktop(v)) { return 0 }
+    let link = field(row,"ownerLink")
+    if target == "hook" && link != "same-account" && !decision_id(link) { return 0 }
+    if row.get("keyword") is .Some(_) {
+        let word = field(row,"keyword")
+        if !occupied(word) || utf16_size(word) > 128 { return 0 }
+        for c in word.chars() { if c < 32 || c == 127 { return 0 } }
+    }
+    if target == "webhook" { return 2 }
+    if web != 0 { return 3 }
+    1
+}
+
+@export("aimp_service_install") pub fn aimp_service_install(self_id: [u8], from_id: [u8], mode: [u8], rules: u32, dist: u32, since: f64, until: f64, now: f64) -> u32 {
+    let me = std.text.from_utf8_slice(self_id) ?? return 3
+    let from = std.text.from_utf8_slice(from_id) ?? return 3
+    if rules == 1 && !from.is_empty() { return 2 }
+    if rules == 0 {
+        let sender = parse_address(from) ?? return 3
+        if sender.address != from || me == from { return 3 }
+    }
+    let startup = std.text.from_utf8_slice(mode) ?? return 4
+    if !cli_in(startup,"login,boot,external") { return 4 }
+    if startup == "external" && rules != 1 { return 5 }
+    if (rules == 0 || dist != 0) && dist != 1 { return 6 }
+    if !(since <= now && now < until) { return 7 }
+    1
+}
+
+// Fail closed on changed local policy, peer/device or lease. The host
+// re-samples these facts after every asynchronous lookup.
+@export("aimp_service_live") pub fn aimp_service_live(local: u32, enrolled: u32, same: u32, now: f64, until: f64, expires: f64) -> u32 {
+    if local == 1 && enrolled == 1 && same == 1 && now < until && now < expires { return 1 }
+    0
+}
+
+@export("aimp_service_window") pub fn aimp_service_window(sent: f64, issued: f64, service: f64, rule: f64, now: f64, restricted: u32, matches: u32) -> u32 {
+    if restricted != 0 && matches != 1 { return 0 }
+    if sent >= service && sent >= rule && issued >= service && issued >= rule && sent <= now && issued <= now { return 1 }
+    0
+}
+
+// 0 do not touch, 1 already sent, 2 resume stable delivery, 3 block,
+// 4 wait for backoff. Never rerun an agent for an uncertain submission.
+@export("aimp_service_resume") pub fn aimp_service_resume(input: [u8], now: f64, start: f64, until: f64, expires: f64) -> u32 {
+    let doc = strict(input) ?? return 0
+    let row = doc.root()
+    let state = field(row,"state")
+    if row.get("same") is .Some(v) && v.as_bool() == .Some(true) {
+        if state == "sent" { return 1 }
+    } else { return 0 }
+    if state != "pending" && state != "sending" { return 0 }
+    let job = row.get("delivery") ?? return 0
+    let current = job.get("current") ?? return 3
+    let retry = host_time(job,"retryAt") ?? return 3
+    let deadline = host_time(job,"deadline") ?? return 3
+    let units = host_time(job,"units") ?? return 3
+    let attempt = host_time(job,"attempt") ?? return 3
+    if current.as_bool() != .Some(true) || !decision_id(field(job,"nonce")) || units == 0 || units > task_body_limit().to_u64() ||
+        attempt >= 9_007_199_254_740_991 || !(now < deadline.to_f64() && now < start+offline_lifetime().to_f64() && now < until && now < expires) { return 3 }
+    if !(start <= now) { return 3 }
+    if now < retry.to_f64() { return 4 }
+    2
+}
+
+@export("aimp_service_retry") pub fn aimp_service_retry(attempt: u32) -> u32 {
+    if attempt <= 1 { return 10000 }
+    if attempt == 2 { return 20000 }
+    if attempt == 3 { return 40000 }
+    60000
+}
+
+@export("aimp_service_submission") pub fn aimp_service_submission(status: u32) -> u32 {
+    if status == 409 { return 2 }
+    if status >= 400 && status < 500 && status != 408 && status != 425 && status != 429 { return 3 }
+    1
+}
+
+// Receiver lifetime is independent of any one question. Re-sample at
+// dispatch and immediately before signing single, batched and repair ACKs.
+@export("aimp_service_receiver") pub fn aimp_service_receiver(enabled: u32, present: u32, now: f64, until: f64) -> u32 {
+    if enabled == 1 && present == 1 && now >= 0.0 && now < until { return 1 }
+    0
+}
+
+// Return the remaining delivery window in milliseconds. Do not extend a
+// policy or a proposal to fill the ordinary offline retry window.
+@export("aimp_service_term") pub fn aimp_service_term(now: f64, until: f64, expires: f64) -> u32 {
+    if !task_count(now) || !task_count(until) || !task_count(expires) || now >= until || now >= expires { return 0 }
+    let limit = offline_lifetime().to_f64()
+    if until-now < limit { limit = until-now }
+    if expires-now < limit { limit = expires-now }
+    limit.to_u32()
+}
+
+// A native queue already owns a claim. Its initial pending answer and an
+// ordinary running record each require a new file. Subsequent transitions
+// use atomic replacement. Reject unknown states and combinations.
+@export("aimp_service_record") pub fn aimp_service_record(phase: [u8], handler: [u8], attempt: u32, present: u32) -> u32 {
+    let state = std.text.from_utf8_slice(phase) ?? return 0
+    let target = std.text.from_utf8_slice(handler) ?? return 0
+    if present == 0 {
+        if state == "running" && target != "hook" { return 1 }
+        if cli_in(state,"sent,unconfirmed,blocked") { return 2 }
+        return 0
+    }
+    if state == "pending" {
+        if target == "hook" && attempt == 0 { return 1 }
+        return 2
+    }
+    if state == "sending" && attempt > 0 { return 2 }
+    0
+}
+
+// Only the failure class crosses the wire. Provider messages are never
+// forwarded. The host passes bounded exception tags to a fresh instance.
+@export("aimp_service_fault") pub fn aimp_service_fault(name: [u8], source: [u8], mut dst: [u8]) -> u32 {
+    let kind = std.text.from_utf8_slice(name) ?? ""
+    let code = std.text.from_utf8_slice(source) ?? ""
+    if cli_in(code,"invalid_result,invalid_codex_answer,oversized_output,unexpected_output,incomplete_output") {
+        return emit_text("invalid_result",mut dst)
+    }
+    if kind == "TimeoutError" || cli_in(code,"timeout,xiaok_turn_timeout") {
+        return emit_text("timeout",mut dst)
+    }
+    emit_text("unavailable",mut dst)
+}

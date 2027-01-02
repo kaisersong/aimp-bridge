@@ -1,0 +1,68 @@
+namespace aimp
+
+// Validate the same metadata as native stdio. The host masks all argument
+// values and request identifiers. No file tickets, paths or tokens needed.
+@export("aimp_mcp_envelope") pub fn aimp_mcp_envelope(input: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    mcp_envelope(doc.root())
+}
+
+@export("aimp_mcp_limit") pub fn aimp_mcp_limit(http: u32, files: u32, desktop: u32) -> u32 {
+    if files == 1 { return 65_536 }
+    if http == 1 || desktop == 1 { return 1_048_576 }
+    // Framed stdio messages may include inline metadata over 1 MiB.
+    2_097_152
+}
+
+@export("aimp_mcp_origin") pub fn aimp_mcp_origin(input: [u8], port: u32, mut dst: [u8]) -> u32 {
+    let host = std.text.from_utf8_slice(input) ?? return emit_text("!",mut dst)
+    if port > 65535 { return emit_text("!",mut dst) }
+    if host == "::1" { return emit_text("http://[::1]:$port",mut dst) }
+    if host == "127.0.0.1" || host == "localhost" { return emit_text("http://$host:$port",mut dst) }
+    emit_text("!",mut dst)
+}
+
+priv fn mcp_json_media(raw: str) -> bool {
+    let count: u32 = 0
+    for part in std.text.ascii_lower_str(raw).split(";") {
+        let piece = js_trim(part)
+        if count == 0 {
+            if piece != "application/json" { return false }
+        } else {
+            let offset = std.bytes.find_byte(piece,0,piece.len(),61)
+            if count > 1 || offset == piece.len() || js_trim(piece[0..offset].clone()) != "charset" { return false }
+            let value = js_trim(piece[offset+1..piece.len()].clone())
+            if value != "utf-8" && value != "\"utf-8\"" { return false }
+        }
+        count += 1
+    }
+    count > 0
+}
+
+priv fn mcp_prefer_events(raw: str) -> bool {
+    let sse = false
+    for item in std.text.ascii_lower_str(raw).split(",") {
+        let end = std.bytes.find_byte(item,0,item.len(),59)
+        let kind = js_trim(item[0..end].clone())
+        if kind == "application/json" { return false }
+        if kind == "text/event-stream" { sse = true }
+    }
+    sse
+}
+
+// Host comparison, an optional exact Origin and a constant-time token
+// comparison are supplied as facts. A GET to /health alone is public.
+// 1 health, 2 stream, 3 RPC, 4 RPC via SSE, 5..9 terminal HTTP errors.
+@export("aimp_mcp_http") pub fn aimp_mcp_http(host: u32, origin: u32, auth: u32, verb: [u8], target: [u8], media: [u8], accepted: [u8]) -> u32 {
+    if host != 1 { return 5 }
+    if origin > 1 { return 6 }
+    let method = std.text.from_utf8_slice(verb) ?? return 9
+    let path = std.text.from_utf8_slice(target) ?? return 9
+    if method == "GET" && path == "/health" { return 1 }
+    if auth != 1 { return 7 }
+    if method == "GET" && (path == "/events" || path == "/mcp") { return 2 }
+    if method != "POST" || path != "/mcp" { return 9 }
+    if !mcp_json_media(std.text.from_utf8_slice(media) ?? return 8) { return 8 }
+    if mcp_prefer_events(std.text.from_utf8_slice(accepted) ?? return 3) { return 4 }
+    3
+}

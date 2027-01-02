@@ -1,3 +1,4 @@
+import { bloodNumber } from "@aimp-relay/protocol";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { isIP, SocketAddress } from "node:net";
@@ -40,8 +41,20 @@ function locals(): Local[] {
     (addresses ?? []).filter(a => !a.internal).map(a => ({ name, address: normalize(a.address), cidr: a.cidr })));
 }
 
+// An address observed on multiple interfaces cannot identify the egress
+// binding. Retain it for self-detection but not as a local source.
+function unambiguous(rows:Local[]) {
+  const seen=new Set<string>();
+  const duplicate=new Set<string>();
+  for(const row of rows){
+    if(seen.has(row.address))duplicate.add(row.address);
+    seen.add(row.address);
+  }
+  return rows.filter(row=>row.address && !duplicate.has(row.address));
+}
+
 function tailscaleIp(ip: string) {
-  return ip.startsWith("fd7a:115c:a1e0:") || /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip);
+  return bloodNumber("file_ip",ip,isIP(ip)) === 2;
 }
 
 async function status(signal: AbortSignal): Promise<Status> {
@@ -64,10 +77,8 @@ function localTailnet(status: Status, local: Local[]) {
 }
 
 function pathHint(node: NodeInfo) {
-  if (node.Active !== true) return "unknown";
-  if (node.CurAddr) return "direct";
-  if (node.PeerRelay) return "peer-relay";
-  return node.Relay ? "derp" : "unknown";
+  return (["unknown","direct","peer-relay","derp"] as const)[bloodNumber("file_tail",
+    Number(node.Active===true),Number(!!node.CurAddr),Number(!!node.PeerRelay),Number(!!node.Relay))] ?? "unknown";
 }
 
 function powershell(script: string, signal: AbortSignal) {
@@ -78,23 +89,12 @@ function powershell(script: string, signal: AbortSignal) {
 
 // Only directly attached RFC 1918 addresses. Exclude VPN, containers, loopback,
 // multicast, benchmarking ranges and point-to-point tunnel addresses.
-function privateIp(ip: string) {
-  return isIP(ip) === 4 && /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(ip);
-}
-
 function onLink(local: Local, target: string) {
-  if (!privateIp(local.address) || !privateIp(target) || !local.cidr) return false;
-  const prefix = Number(local.cidr.split("/")[1]);
-  if (!Number.isInteger(prefix) || prefix < 8 || prefix > 30) return false;
-  const number = (ip: string) => ip.split(".").reduce((v, n) => v * 256 + Number(n), 0);
-  const size = 2 ** (32 - prefix);
-  const addr = number(target);
-  return Math.floor(addr / size) === Math.floor(number(local.address) / size) &&
-    addr % size !== 0 && addr % size !== size - 1;
+  return bloodNumber("file_onlink",local.address,target,local.cidr??"")===1;
 }
 
 async function physical(local: Local[], signal: AbortSignal): Promise<Local[]> {
-  const candidates = local.filter(l => privateIp(l.address) && onLink(l, l.address));
+  const candidates = local.filter(l => onLink(l, l.address));
   if (platform() === "win32") {
     const names = await powershell("Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | ForEach-Object { $_.Name }", signal);
     const allowed = new Set(names.split(/\r?\n/));
@@ -119,15 +119,16 @@ async function egress(candidates: Local[], target: string, lan: boolean, signal:
     const output = await run("/sbin/route", ["-n", "get", isIP(target) === 4 ? "-inet" : "-inet6", target], signal);
     const iface = /^\s*interface:\s*(\S+)/m.exec(output)?.[1];
     const flags = /^\s*flags:\s*<([^>]+)>/m.exec(output)?.[1]?.split(",") ?? [];
-    if (!flags.includes("UP") || flags.includes("REJECT") || flags.includes("BLACKHOLE") ||
-        (lan && flags.includes("GATEWAY"))) return;
+    if (!bloodNumber("file_egress","",Number(lan),Number(flags.includes("UP")),
+        Number(flags.includes("REJECT")||flags.includes("BLACKHOLE")),Number(flags.includes("GATEWAY"))))return;
     return candidates.find(l => l.name === iface);
   }
   if (platform() === "linux") {
     const ip = ["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"].find(path => existsSync(path));
     if (!ip) return;
     const [route] = JSON.parse(await run(ip, ["-j", "route", "get", target], signal));
-    if (!route || (lan && (route.gateway || route.via))) return;
+    if (!route || !bloodNumber("file_egress",typeof route.type==="string"?route.type:route.type===undefined?"":"?",
+        Number(lan),1,0,Number(!!(route.gateway||route.via))))return;
     return candidates.find(l => l.name === route.dev && (!route.prefsrc || normalize(route.prefsrc) === l.address));
   }
   if (platform() === "win32") {
@@ -143,12 +144,12 @@ async function egress(candidates: Local[], target: string, lan: boolean, signal:
   }
 }
 
-export async function listenAddresses(): Promise<{lan: string[]; tailscale: string[]}> {
+export async function listenAddresses(mask=6): Promise<{lan: string[]; tailscale: string[]}> {
   const signal = AbortSignal.timeout(4500);
-  const local = locals();
+  const local = unambiguous(locals());
   const [lan, ts] = await Promise.all([
-    physical(local, signal).catch(() => []),
-    status(signal).then(s => localTailnet(s, local)).catch(() => []),
+    mask & 2 ? physical(local, signal).catch(() => []) : [],
+    mask & 4 ? status(signal).then(s => localTailnet(s, local)).catch(() => []) : [],
   ]);
   return { lan: lan.map(l => l.address), tailscale: ts.map(l => l.address) };
 }
@@ -157,30 +158,38 @@ export async function selectEndpoint(
   route: "lan" | "tailscale", target: string, signal: AbortSignal,
 ): Promise<Endpoint> {
   const host = normalize(target);
-  const local = locals();
-  const missing = { code: route === "lan" ? "lan_not_found" : "peer_not_found" } as const;
-  if (!host || local.some(l => l.address === host) || signal.aborted) return missing;
+  const all=locals();
+  const local=unambiguous(all);
+  const remote=()=>Number(!signal.aborted && !all.some(row=>row.address===host));
+  const kind=bloodNumber("file_ip",host,isIP(host));
+  let state:Status|undefined;
+  let peers:NodeInfo[]=[];
+  const phase=(step:number,source?:Local)=>bloodNumber("file_endpoint",route,step,kind,remote(),
+    Number(state?.BackendState==="Running"),
+    Number(!!state?.Peer && typeof state.Peer==="object" && !Array.isArray(state.Peer)),
+    peers.length,Number(!!source));
+  const failed=(result:number):Endpoint=>({code:
+    ([null,null,null,null,null,"lan_not_found","peer_not_found","tailscale_stopped"] as const)[result]??"tailscale_unavailable"});
   try {
-    if (route === "lan") {
-      const possible = local.filter(l => onLink(l, host));
-      if (!possible.length) return missing;
+    const start=phase(0);
+    let sources:Local[];
+    if(start===1){
+      const possible=local.filter(row=>onLink(row,host));
       // Windows checks the physical adapter and route in one system query.
-      const interfaces = platform() === "win32" ? possible : await physical(possible, signal);
-      const src = await egress(interfaces, host, true, signal);
-      return src ? { code: "ready", host, localAddress: src.address } : missing;
-    }
-    if (!tailscaleIp(host)) return missing;
-    const state = await status(signal);
-    if (state.BackendState !== "Running") return { code: "tailscale_stopped" };
-    if (!state.Peer || typeof state.Peer !== "object" || Array.isArray(state.Peer)) return { code: "tailscale_unavailable" };
-    const peers = Object.values(state.Peer).filter(p => p?.InNetworkMap !== false &&
-      Array.isArray(p.TailscaleIPs) && p.TailscaleIPs.some(ip => normalize(ip) === host));
-    if (peers.length !== 1) return missing;
-    const sources = localTailnet(state, local).filter(l => isIP(l.address) === isIP(host));
-    const src = await egress(sources, host, false, signal);
-    if (!src) return { code: "tailscale_unavailable" };
-    return { code: "ready", host, localAddress: src.address, path: pathHint(peers[0]!) };
+      sources=platform()==="win32" || !possible.length?possible:await physical(possible,signal);
+    }else if(start===2){
+      state=await status(signal);
+      peers=Object.values(state.Peer??{}).filter(p=>p?.InNetworkMap!==false &&
+        Array.isArray(p?.TailscaleIPs) && p.TailscaleIPs.some(ip=>normalize(ip)===host));
+      const next=phase(1);
+      if(next!==3)return failed(next);
+      sources=localTailnet(state,local).filter(row=>isIP(row.address)===isIP(host));
+    }else return failed(start);
+    const src=await egress(sources,host,start===1,signal);
+    const end=phase(2,src);
+    if(end!==4 || !src)return failed(end);
+    return {code:"ready",host,localAddress:src.address,...(peers[0]?{path:pathHint(peers[0])}:{})};
   } catch {
-    return { code: route === "lan" ? "lan_not_found" : "tailscale_unavailable" };
+    return failed(route==="lan"?5:8);
   }
 }

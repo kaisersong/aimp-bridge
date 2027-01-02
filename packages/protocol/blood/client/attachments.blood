@@ -1,0 +1,192 @@
+namespace aimp
+
+priv fn exchange_name(s: str) -> bool {
+    let at = std.bytes.find_byte(s,0,s.len(),64)
+    if at == 0 || at > 63 || s.len() < at+3 || s.len() > at+189 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if i == at || (c >= 97 && c <= 122 || c >= 48 && c <= 57) { continue }
+        if i == 0 || i == at+1 || !(c == 45 || i < at && c == 95 || i > at && c == 46) { return false }
+    }
+    true
+}
+
+priv fn exchange_set(rows: std.json.DocNode, allow: str) -> Option<u32> {
+    if !rows.is_array() { return .None }
+    let it = rows.elems()
+    let seen = Set.new<str>()
+    let count: u32 = 0
+    loop {
+        let .Some(item) = it.next(rows) else { break }
+        let name = item.as_str() ?? return .None
+        if !cli_in(name,allow) || !seen.insert(name) { return .None }
+        count += 1
+    }
+    .Some(count)
+}
+
+@export("aimp_attach_grid") pub fn aimp_attach_grid(input: [u8], same: u32, keys: u32, now: f64) -> u32 {
+    if same != 1 || keys != 1 { return 0 }
+    let doc = strict(input) ?? return 0
+    let g = doc.root()
+    let all = field(g,"lan") == "all"
+    if !decision_id(field(g,"id")) || (!all && field(g,"lan") != "peers") { return 0 }
+    if g.get("mode") is .Some(_) {
+        if !all || object_size(g) != 8 || !cli_in(field(g,"mode"),"auto,verify") { return 0 }
+    } else if object_size(g) != 7 { return 0 }
+    let start = host_time(g,"start") ?? return 0
+    let until = host_time(g,"until") ?? return 0
+    if !(start.to_f64() <= now+60000.0 && now < until.to_f64()) || until != start+2700000 { return 0 }
+    let routes = g.get("routes") ?? return 0
+    let materials = g.get("inputs") ?? return 0
+    if (exchange_set(routes,"lan,tailscale,r2") ?? return 0) == 0 { return 0 }
+    if (exchange_set(materials,"csv,png,txt,md,json") ?? return 0) > 0 && !all { return 0 }
+    let peers = g.get("peers") ?? return 0
+    if !peers.is_object() || object_size(peers) != 3 { return 0 }
+    let names = Set.new<str>()
+    let devices = Set.new<str>()
+    let public_keys = Set.new<str>()
+    for slot in "k,a,b".split(",") {
+        let peer = peers.get(slot) ?? return 0
+        if !peer.is_object() || object_size(peer) != 3 { return 0 }
+        let address = field(peer,"address")
+        let device = field(peer,"deviceId")
+        let key = field(peer,"publicKeyB64")
+        if !exchange_name(address) || !wire_id(device) || key.is_empty() { return 0 }
+        let at = std.bytes.find_byte(address,0,address.len(),64)
+        if !names.insert(address[at+1..address.len()].clone()) || !devices.insert(device) || !public_keys.insert(key) { return 0 }
+    }
+    1
+}
+
+// Only public metadata enters these checks. The host authenticates the card,
+// confirms pinned peers and certificate, and verifies each stored receipt.
+@export("aimp_attach_card") pub fn aimp_attach_card(input: [u8], route: [u8], bound: u32, until: u64) -> u32 {
+    if bound != 1 { return 0 }
+    let doc = strict(input) ?? return 0
+    let c = doc.root()
+    let kind = lane(std.text.from_utf8_slice(route) ?? return 0)
+    if object_size(c) != 9 || c.get("port") is .None || field(c,"type") != "aimp-file-card/1" || (host_time(c,"expires") ?? return 0) < until { return 0 }
+    let lan = c.get("lan") ?? return 0
+    let tail = c.get("tailscale") ?? return 0
+    if !lan.is_array() || !tail.is_array() { return 0 }
+    let local = lan.elems()
+    let overlay = tail.elems()
+    let l = local.next(lan) is .Some(_)
+    let t = overlay.next(tail) is .Some(_)
+    let policy = field(c,"policy")
+    if kind == 0 && policy == "lan-only" && l && !t { return 1 }
+    if kind == 1 && policy == "private-only" && t { return 1 }
+    if kind == 2 && policy == "cloud-only" && !l && !t { return 1 }
+    0
+}
+
+priv fn valid_manifest(packet: std.json.DocNode, path: str, ext: str, card: str, start: u64) -> bool {
+    let i = packet.get("intent") ?? return false
+    if !valid_file_intent(i,path,card,9007199254740991,true) || !cli_in(ext,"csv,png,txt,md,json") ||
+        (host_time(i,"expires") ?? return false) <= start || !field(i,"name").ends_with(".$ext") { return false }
+    if path == "r2" {
+        if !packet_name(field(packet,"messageId")) { return false }
+    } else if packet.get("messageId") is .Some(m) && !m.is_null() { return false }
+    if path == "tailscale" {
+        if !cli_in(field(packet,"path"),"direct,peer-relay,derp,unknown") { return false }
+    } else if packet.get("path") is .Some(p) && !p.is_null() { return false }
+    true
+}
+
+@export("aimp_attach_manifest") pub fn aimp_attach_manifest(input: [u8], route: [u8], kind: [u8], bound: u32, start: u64) -> u32 {
+    let doc = strict(input) ?? return 0
+    let packet = doc.root()
+    let i = packet.get("intent") ?? return 0
+    let ext = std.text.from_utf8_slice(kind) ?? return 0
+    let path = std.text.from_utf8_slice(route) ?? return 0
+    if bound == 1 && valid_manifest(packet,path,ext,field(i,"card"),start) { return 1 }
+    0
+}
+
+@export("aimp_attach_proof") pub fn aimp_attach_proof(input: [u8], expected: [u8], digest: [u8], start: u64, expires: u64, until: u64) -> u32 {
+    let doc = strict(input) ?? return 0
+    let row = doc.root()
+    let saved = host_time(row,"saved") ?? return 0
+    if object_size(row) != 4 || field(row,"type") != "stored" ||
+        field(row,"id") != (std.text.from_utf8_slice(expected) ?? return 0) ||
+        field(row,"digest") != (std.text.from_utf8_slice(digest) ?? return 0) ||
+        saved+60000 < start || saved > expires || saved > until { return 0 }
+    1
+}
+
+// Validate the original serialized header before its signed fields are
+// interpreted by the host. Only the opaque body hash and byte count enter.
+@export("aimp_attach_request") pub fn aimp_attach_request(input: [u8], method: [u8], route: [u8], binding: [u8], expiry: u64, bytes: u32, hash: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let envelope = doc.root()
+    let value = envelope.get("value") ?? return 0
+    let action = std.text.from_utf8_slice(method) ?? return 0
+    let path = std.text.from_utf8_slice(route) ?? return 0
+    let card = std.text.from_utf8_slice(binding) ?? return 0
+    if object_size(envelope) != 2 || field(envelope,"signature").len() != 88 || !value.is_object() ||
+        object_size(value) != 2 || field(value,"purpose") != action || !cli_in(action,"probe,status,put") ||
+        lane(path) > 1 { return 0 }
+    let intent = value.get("intent") ?? return 0
+    if !valid_file_intent(intent,path,card,expiry,true) { return 0 }
+    if action == "put" {
+        if (host_time(intent,"size") ?? return 0) != bytes.to_u64() ||
+            field(intent,"sha256") != (std.text.from_utf8_slice(hash) ?? return 0) { return 0 }
+    } else if bytes != 0 { return 0 }
+    1
+}
+
+priv fn matches_artifact(i: std.json.DocNode, m: std.json.DocNode) -> bool {
+    let size = host_time(i,"size") ?? return false
+    artifact_metadata(m) && size == (host_time(m,"size") ?? return false) &&
+        field(i,"name") == field(m,"name") && field(i,"sha256") == field(m,"sha256")
+}
+
+@export("aimp_attach_matches") pub fn aimp_attach_matches(input: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let i = doc.root().get("intent") ?? return 0
+    let m = doc.root().get("material") ?? return 0
+    if matches_artifact(i,m) { return 1 }
+    0
+}
+
+// A probe has an ephemeral id. A status query can never admit a new id.
+// Return 0 reject, 1 allow without mutation, 2 atomically reserve this id.
+@export("aimp_attach_admit") pub fn aimp_attach_admit(input: [u8], eligible: u32) -> u32 {
+    let doc = strict(input) ?? return 0
+    let frame = doc.root()
+    let e = frame.get("edge") ?? return 0
+    let from = party(field(e,"from"))
+    let to = party(field(e,"to"))
+    let route = lane(field(e,"route"))
+    let action = field(frame,"action")
+    let id = field(frame,"id")
+    let state = field(frame,"state")
+    if from > 2 || to > 2 || from == to || route > 2 || to != party(field(frame,"me")) ||
+        field(frame,"route") != field(e,"route") || !bool_field(frame,"live") ||
+        !decision_id(id) || !cli_in(action,"put,probe,status") || !cli_in(state,"ready,negotiating") ||
+        (state == "negotiating" && action != "probe") ||
+        (eligible & path_bit(route,from,to)) == 0 { return 0 }
+    if frame.get("known") is .Some(known) {
+        if (known.as_str() ?? return 0) == id { return 1 }
+        return 0
+    }
+    if bool_field(frame,"used") || action == "status" { return 0 }
+    if action == "probe" { return 1 }
+    2
+}
+
+@export("aimp_attach_formats") pub fn aimp_attach_formats(me: u32, selected: u32) -> u32 {
+    if me > 2 { return 0 }
+    if selected == 0 { return 2 }
+    if me == 0 && selected <= 5 { return 1 }
+    0
+}
+
+@export("aimp_attach_policy") pub fn aimp_attach_policy(path: [u8], mut dst: [u8]) -> u32 {
+    let transport = lane(std.text.from_utf8_slice(path) ?? return 0)
+    if transport == 0 { return emit_text("lan-only",mut dst) }
+    if transport == 1 { return emit_text("private-only",mut dst) }
+    if transport == 2 { return emit_text("cloud-only",mut dst) }
+    0
+}

@@ -1,3 +1,4 @@
+import {promptMode} from "./cli-options.ts";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
 
@@ -7,7 +8,7 @@ export type Confirm = (action: string, summary: string, prompt?: string) => Prom
 export function confirmLocal(flags: Record<string,string>): Confirm {
   return async (action, summary, prompt) => {
     const terminal = Boolean(process.stdin.isTTY && process.stderr.isTTY);
-    if (!terminal && flags["confirm-stdin"] !== "true") throw Error("需要交互式终端确认");
+    if (!promptMode("confirm",terminal,flags["confirm-stdin"]==="true")) throw Error("需要交互式终端确认");
     const sink = new Writable({write(_chunk, _encoding, done) { done(); }});
     const input = createInterface({input:process.stdin, output:sink, terminal, historySize:0});
     input.once("SIGINT", () => input.close());

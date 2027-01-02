@@ -187,7 +187,7 @@ it("targets a single verified editor and never repairs or sends a notification m
 it("requires one minute of console inactivity immediately before a foreground edit",async()=>{
   const idle='      "HIDIdleTime" = 60000000000';
   expect(quietConsole(idle)).toBe(true);
-  for(const value of ["",idle+"\n"+idle,idle.replace("60000000000","59999999999"),idle+"000000",idle+" garbage"])
+  for(const value of ["",idle+"\n"+idle,idle+'\n"HIDIdleTime" = ?',idle.replace("60000000000","59999999999"),idle+"000000",idle+" garbage"])
     expect(quietConsole(value)).toBe(false);
   const steps=vi.fn();
   const host={window:async()=>target,verify:async()=>{},read:async()=>view("workbuddy"),steps,idle:async()=>false};
@@ -346,4 +346,115 @@ it("reacquires both references before entry and again after the editor scrolls a
     .toEqual(["scroll","edit","scroll","submit"]);
   expect(priorRecord).toHaveBeenCalledTimes(1);
   expect(commit).toHaveBeenCalledTimes(1);
+});
+
+it("requires two unique, ordered conversation references in the same active web area",()=>{
+  const app="grokbot",binding={app,anchors} as const;
+  for(const change of ["joined","reverse","repeat","foreign","split","wrong order","duplicate token"]){
+    const v=view(app);
+    const [a,b]=[v.elements[2]!,v.elements[3]!];
+    if(change==="joined"){a.value=request+" "+reply;b.value="other";}
+    if(change==="reverse"){a.value=reply;b.value=request;}
+    if(change==="repeat")v.elements.push({...a});
+    if(change==="foreign"||change==="split"){
+      v.elements.push({role:"AXWebArea",label:"another",element_index:23});
+      a.parent_index=23;
+      b.parent_index=change==="split"?1:23;
+    }
+    if(change==="wrong order"){a.element_index=11;b.element_index=8;a.parent_index=b.parent_index=1;}
+    if(change==="duplicate token")v.elements.push({role:"AXStaticText",element_token:"input"});
+    v.total_element_count=v.returned_element_count=v.elements.length;
+    expect(()=>checkDesktop(v,target,binding),change).toThrow(/desktop_/);
+  }
+});
+
+it.each(["quote","number","duplicate","failed","sending","editor","sidebar","switched","incomplete"])(
+  "does not record an unconfirmed post-click echo as visible (%s)",async fault=>{
+    const app="grokbot",binding={app,anchors} as const;
+    const message=desktopNotice(ticket);
+    let v=view(app);
+    let committed=false;
+    const steps=vi.fn(async()=>{
+      if(!committed){v=view(app,message);return v;}
+      const line:AX={role:"AXStaticText",value:message,parent_index:1,element_index:12};
+      const more:AX[]=[];
+      if(fault==="quote")line.value="> "+message;
+      if(fault==="number")line.value="partial "+ticket;
+      if(fault==="duplicate")more.push({...line,element_index:13});
+      if(fault==="failed"||fault==="sending")more.push({role:"AXStaticText",value:fault==="failed"?"Send failed":"仍在发送中"});
+      if(fault==="editor"||fault==="sidebar"){
+        line.parent_index=4;
+        more.push({role:fault==="editor"?"AXTextField":"AXButton",element_index:4,parent_index:1});
+      }
+      v=view(app,"",[line,...more]);
+      if(fault==="switched")v.window_title="other";
+      if(fault==="incomplete")v.total_element_count++;
+      return v;
+    });
+    const host={window:async()=>target,verify:async()=>{},read:async()=>v,steps};
+    const commit=vi.fn(()=>committed=true);
+    await expect(notifyDesktop(binding,ticket,async()=>true,commit,host)).rejects.toThrow("desktop_unconfirmed");
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(steps).toHaveBeenCalledTimes(2);
+  });
+
+it.each(["read","idle","edit","second read"])("requires a live reservation immediately after %s",async fault=>{
+  const app="workbuddy",binding={app,anchors,foreground:true} as const;
+  let live=true,v=view(app),reads=0;
+  const steps=vi.fn(async()=>{
+    v=view(app,desktopNotice(ticket));
+    if(fault==="edit")live=false;
+    return v;
+  });
+  const host={window:async()=>target,verify:async()=>{},read:async()=>{
+    reads++;
+    if(fault===(reads===1?"read":"second read"))live=false;
+    return v;
+  },idle:async()=>{if(fault==="idle")live=false;return true;},steps};
+  const commit=vi.fn(()=>true);
+  await expect(notifyDesktop(binding,ticket,async()=>true,commit,host,undefined,()=>live))
+    .rejects.toThrow("desktop_grant_changed");
+  expect(commit).not.toHaveBeenCalled();
+  expect(steps).toHaveBeenCalledTimes(fault==="read" || fault==="idle"?0:1);
+});
+
+it("cannot promote a background-only binding to foreground during inspection",async()=>{
+  const app="workbuddy",binding:{app:typeof app;anchors:string[];foreground?:true}={app,anchors};
+  const steps=vi.fn(async(_t:typeof target,_ops:unknown[],_front?:boolean)=>{throw Error("stop");});
+  const host={window:async()=>target,verify:async()=>{},read:async()=>{
+    binding.foreground=true;
+    return view(app);
+  },idle:async()=>true,steps};
+  await expect(notifyDesktop(binding,ticket,async()=>true,()=>true,host)).rejects.toThrow("stop");
+  expect(steps.mock.calls[0]?.[2]).toBe(false);
+});
+
+it("refuses a second copy already rendered outside the editor before submission",async()=>{
+  const app="grokbot",binding={app,anchors} as const;
+  const message=desktopNotice(ticket);
+  let v=view(app);
+  const steps=vi.fn(async()=>v=view(app,message,[{role:"AXStaticText",value:message,parent_index:1,element_index:7}]));
+  const host={window:async()=>target,verify:async()=>{},read:async()=>v,steps};
+  const commit=vi.fn(()=>true);
+  await expect(notifyDesktop(binding,ticket,async()=>true,commit,host)).rejects.toThrow("desktop_duplicate_notice");
+  expect(commit).not.toHaveBeenCalled();
+  expect(steps).toHaveBeenCalledTimes(1);
+});
+
+it("rejects invalid pixel targets even if AX text, tokens and document counts look correct",async()=>{
+  for(const fault of ["negative","tiny","off edge","coercion"]){
+    const app="lingeebuild",v=view(app);
+    if(fault==="tiny"){v.screenshot_width=4;v.screenshot_height=3;}
+    if(fault==="negative")v.elements[0]!.frame!.w=-1;
+    if(fault==="off edge"){
+      const f=v.elements.find(r=>r.role==="AXTextArea")!.frame!;
+      f.y=914;f.h=16;v.screenshot_width=32;v.screenshot_height=24;
+    }
+    if(fault==="coercion")v.elements.find(r=>r.role==="AXTextArea")!.frame!.x="1700" as unknown as number;
+    const steps=vi.fn();
+    const host={window:async()=>target,verify:async()=>{},read:async()=>v,steps};
+    await expect(notifyDesktop({app,anchors},ticket,async()=>true,()=>true,host),fault)
+      .rejects.toThrow("desktop_composer_frame");
+    expect(steps).not.toHaveBeenCalled();
+  }
 });

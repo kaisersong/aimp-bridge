@@ -1,4 +1,4 @@
-import { parseFederatedAddress, type PermissionTier } from "@aimp-relay/protocol";
+import { bloodText, consentPrompt, parseFederatedAddress, planConsent, type PermissionTier } from "@aimp-relay/protocol";
 import { confirmLocal } from "./confirm-local.ts";
 import { proposalRoute, taskGate } from "./preflight.ts";
 import type { AimpBridgeClient } from "./client.ts";
@@ -30,9 +30,7 @@ export type PermissionAction =
 
 const usage="permissions [list | request-both HANDLE AGENT L2|L3 --reason TEXT | request HANDLE AGENT L2|L3 --reason TEXT | accept-both|decline-both|withdraw-both ID | accept|decline|withdraw ID | lower HANDLE AGENT L1|L2]";
 const labels={L1:"仅沟通",L2:"提案与交付",L3:"执行请求仍需本机审批"};
-const idPattern=/^[a-f0-9]{32}$/;
-const reasonOK=(s:string|undefined)=>!!s?.trim() && s.length<=120 && !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(s);
-const newLevel=(current:PermissionTier,wanted:PermissionTier)=>current>wanted?current:wanted;
+const newLevel=(current:PermissionTier,wanted:PermissionTier)=>bloodText("consent_tier",2,current,wanted);
 
 export function pairSummary(r:BilateralRequest,domain:string) {
   const a=r.requester_handle, b=r.recipient_handle;
@@ -48,16 +46,18 @@ export function pairSummary(r:BilateralRequest,domain:string) {
 // Only the local terminal handles the consent action. An MCP preview cannot submit it.
 export async function permissions(client:AimpBridgeClient, self:string, args:string[], reason?:string,
   confirm=confirmLocal({})) {
+  const [action="list",target,agent,tier]=args;
+  const verb=bloodText("consent_command",32,0,action,args.length,Number(reason!==undefined));
+  if(verb==="invalid")throw Error(usage);
   const cfg=client.store.requireConfig(), me=parseFederatedAddress(cfg.address);
   if (me.handle!==self) throw Error("enrollment_changed");
   const gate=taskGate(client,me.normalized);
   const data=await client.listFriends(gate.relay,gate.check);
   gate.current();
   const {friends,own_agents}=data;
-  const [action="list",target,agent,tier]=args;
   const requests=friends.flatMap(f=>f.permission_requests??[]);
   const pairs=friends.flatMap(f=>f.bilateral_requests??[]);
-  if(action==="list" && args.length<=1 && reason===undefined){
+  if(verb==="list"){
     for(const a of own_agents??[]) {
       if (a.address!==me.normalized)
         console.log("同账号 ↔ "+a.address,a.tier,labels[a.tier]);
@@ -78,42 +78,52 @@ export async function permissions(client:AimpBridgeClient, self:string, args:str
   }
   let input:PermissionAction;
   let summary:string;
-  const paired=action.endsWith("-both");
-  if (paired && data.bilateral_v1!==true) throw Error("Relay 未提供双向授权，未进行任何变更");
-  if(action==="accept-both"||action==="decline-both"||action==="withdraw-both"){
-    const r=pairs.find(x=>x.id===target && x.status==="pending" && x.expires_at>Date.now() &&
-      (action==="withdraw-both"?x.requester_handle:x.recipient_handle)===self);
-    if (!r || !idPattern.test(r.id) || args.length!==2 || reason!==undefined) throw Error("无此待处理双向申请，请刷新 permissions");
-    input={action:action==="accept-both"?"accept_both":action==="decline-both"?"decline_both":"withdraw_both",id:r.id};
+  const paired=verb.endsWith("_both");
+  const addr=agent+"@"+target+"."+me.domain;
+  const request=verb==="request" || verb==="request_both";
+  const route=request && (tier==="L2" || tier==="L3")
+    ? proposalRoute(data,me.normalized,addr,tier) : undefined;
+  const choose=()=>consentPrompt("permission",{actor:self,action,target,agent,tier,reason,argc:args.length,
+    bilateral:data.bilateral_v1===true ? "enabled" : "",rows:request ? [] : paired ? pairs : requests,
+    outbound:route?.outbound_tier,back:route?.return_tier,state:route?.bilateral?.status});
+  const decision=choose();
+  if (decision<10) {
+    const messages:Record<number,string>={
+      4:"Relay 未提供双向授权，未进行任何变更",5:"未申请。请核对双向共享、现有等级及待处理申请",
+      6:"无需申请或对方尚未共享该 Agent",7:"无此待处理双向申请，请刷新 permissions",8:"无此待处理申请，请刷新 permissions",
+    };
+    throw Error(messages[decision] ?? usage);
+  }
+  if (decision>=16 && paired) {
+    const r=pairs[decision-16]!;
+    input={action:verb as "accept_both"|"decline_both"|"withdraw_both",id:r.id};
     summary=pairSummary(r,me.domain);
-  }else if(action==="accept"||action==="decline"||action==="withdraw"){
-    const r=requests.find(x=>x.id===target && x.status==="pending" && x.expires_at>Date.now() && (action==="withdraw"?x.friend_handle:x.owner_handle)===self);
-    if(!r || !idPattern.test(r.id) || args.length!==2 || reason!==undefined) throw new Error("无此待处理申请，请刷新 permissions");
-    input={action,id:r.id};
+  } else if (decision>=16) {
+    const r=requests[decision-16]!;
+    input={action:action as "accept"|"decline"|"withdraw",id:r.id};
     summary=r.friend_handle+" → "+r.agent_id+"@"+r.owner_handle+" "+r.tier+" "+labels[r.tier]+" "+JSON.stringify(r.reason);
-  }else if(args.length===4 && target && agent && (action==="request-both" || action==="request") &&
-    (tier==="L2"||tier==="L3") && reasonOK(reason)) {
-    const addr=agent+"@"+target+"."+me.domain;
-    if(parseFederatedAddress(addr).normalized!==addr)throw Error(usage);
-    const route=proposalRoute(data,me.normalized,addr,tier);
-    if (paired) {
-      if(!("bilateral" in route) || !route.bilateral || route.bilateral.status!=="local_confirmation_required" ||
-          !route.outbound_tier || !route.return_tier) throw Error("未申请。请核对双向共享、现有等级及待处理申请");
-      input={action:"request_both",peer:target,agent,return_agent:me.agentName,tier,reason:reason!.trim(),
-        outbound_tier:route.outbound_tier,return_tier:route.return_tier};
-      summary=pairSummary({requester_handle:self,requester_agent:me.agentName,recipient_handle:target,
-        recipient_agent:agent,...input,id:"",status:"pending",expires_at:0},me.domain);
-    } else {
-      if (!route.outbound_tier || route.outbound_tier>=tier) throw Error("无需申请或对方尚未共享该 Agent");
-      input={action:"request",peer:target,agent,tier,reason:reason!.trim()};
-      summary=self+" → "+addr+" "+tier+" "+labels[tier]+" "+JSON.stringify(input.reason);
-    }
-  }else if(args.length===4 && target && agent && action==="lower" && (tier==="L1"||tier==="L2") && reason===undefined){
-    input={action,peer:target,agent,tier};
-    summary=target+" → "+agent+"@"+self+" "+tier+" "+labels[tier];
-  }else throw new Error(usage);
+  } else if (decision===12) {
+    input={action:"request_both",peer:target!,agent:agent!,return_agent:me.agentName,tier:tier as "L2"|"L3",
+      reason:reason!.trim(),outbound_tier:route!.outbound_tier!,return_tier:route!.return_tier!};
+    summary=pairSummary({requester_handle:self,requester_agent:me.agentName,recipient_handle:target!,
+      recipient_agent:agent!,...input,id:"",status:"pending",expires_at:0},me.domain);
+  } else if (decision===11) {
+    input={action:"request",peer:target!,agent:agent!,tier:tier as "L2"|"L3",reason:reason!.trim()};
+    summary=self+" → "+addr+" "+input.tier+" "+labels[input.tier]+" "+JSON.stringify(input.reason);
+  } else if (decision===10) {
+    input={action:"lower",peer:target!,agent:agent!,tier:tier as "L1"|"L2"};
+    summary=target+" → "+agent+"@"+self+" "+input.tier+" "+labels[input.tier];
+  } else throw Error(usage);
+  const plan=planConsent("permission",JSON.stringify(input),self,me.agentName);
+  if (!plan.ok || plan.action!==input.action || verb!==input.action) throw Error(usage);
+  const row=()=>JSON.stringify((paired?pairs:requests)[decision-16]);
+  const selected=row();
   const scope=paired?"双方各自授权对方账号下所有设备访问上列 Agent。双方确认后生效，保留更高等级。":"仅此方向，适用于申请账号下所有设备。";
   await confirm(action,summary+"\n"+scope+"不会自动执行任务。");
   gate.current();
-  console.log(JSON.stringify(await client.changePermission(input,gate)));
+  if(choose()!==decision || selected!==row())
+    throw Error(paired?"无此待处理双向申请，请刷新 permissions":"无此待处理申请，请刷新 permissions");
+  const result=await client.changePermission(input,gate);
+  gate.current();
+  console.log(JSON.stringify(result));
 }

@@ -1,3 +1,6 @@
+import {protocolSpec as spec} from "./outcomes.generated.ts";
+import { domain, project, documentBytes, verifyDocument, sameWire } from "./signing.ts";
+import { bloodClock, bloodNumber, bloodReal, bloodText } from "./network-core.ts";
 /**
  * AIMP Group G1 protocol primitives:
  *  - Signed GroupEnvelope (client Ed25519 signature over JCS projection)
@@ -8,53 +11,47 @@
  */
 
 import { AIMP_RELAY_VERSION, MAX_ENVELOPE_BYTES, MAX_OFFLINE_TTL_MS } from "./types.ts";
-import { canonicalize, utf8ByteLength, utf8Bytes } from "./jcs.ts";
-import { concatBytes, ed25519SignB64, ed25519VerifyB64, randomHex, sha256Hex } from "./crypto.ts";
+import {documentSnapshot, jsonStructure,utf8ByteLength } from "./jcs.ts";
+import { ed25519SignB64, randomHex, sha256Hex } from "./crypto.ts";
 import { normalizeFederatedAddress } from "./address.ts";
 
-export const GROUP_ENVELOPE_DOMAIN = "AIMP-RELAY/1/group-envelope";
-export const GROUP_RECEIPT_DOMAIN = "AIMP-RELAY/1/group-receipt";
-export const GROUP_ROSTER_DOMAIN = "AIMP-RELAY/1/group-roster";
+export const GROUP_ENVELOPE_DOMAIN = domain(1) as "AIMP-RELAY/1/group-envelope";
+export const GROUP_RECEIPT_DOMAIN = domain(2) as "AIMP-RELAY/1/group-receipt";
+export const GROUP_ROSTER_DOMAIN = domain(3) as "AIMP-RELAY/1/group-roster";
 
-export const GROUP_MAX_ACTIVE_MEMBERS = 100;
-export const GROUP_MAX_MENTIONS = 5;
-export const GROUP_MAX_BODY_BYTES = 32 * 1024; // 32 KiB pure-text G1 cap
-export const GROUP_SUPPORTED_SIG_ALG = "ed25519" as const;
-
-const ZERO_BYTE = new Uint8Array([0x00]);
-const GROUP_ID_RE = /^grp_[0-9a-f]{32}$/;
-const SHORT_GROUP_ID_RE = /^g[0-9a-f]{7,12}$/;
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-const FORBIDDEN_MENTIONS = new Set(["@all", "all", "@everyone", "everyone", "@here", "here"]);
+export const GROUP_MAX_ACTIVE_MEMBERS = spec.members;
+export const GROUP_MAX_MENTIONS = spec.mentions;
+export const GROUP_MAX_BODY_BYTES = spec.body;
+export const GROUP_SUPPORTED_SIG_ALG = spec.algorithm;
 
 export type GroupSigAlg = typeof GROUP_SUPPORTED_SIG_ALG;
 
 export function generateGroupId(): string {
-  return `grp_${randomHex(16)}`; // 128-bit non-enumerable
+  return bloodText("group_name",36,0,randomHex(16),"");
+}
+
+function groupName(kind:1|2,id:string,domain="") {
+  const value=bloodText("group_name",kind===1?9:254,kind,typeof id==="string"?id.slice(0,37):"",domain.slice(0,255));
+  if(value==="!")throw new Error(`Invalid group_id: ${id}`);
+  if(value==="?")throw new Error("relayDomain is required");
+  if(value==="-")throw new Error("invalid_group_address");
+  return value;
 }
 
 export function deriveShortGroupId(groupId: string): string {
-  if (!validateGroupId(groupId)) {
-    throw new Error(`Invalid group_id: ${groupId}`);
-  }
-  return `g${groupId.slice(4, 12)}`;
+  return groupName(1,groupId);
 }
 
 export function validateGroupId(groupId: string): boolean {
-  return typeof groupId === "string" && GROUP_ID_RE.test(groupId);
+  return typeof groupId === "string" && groupId.length===36 && bloodNumber("group_id",groupId,0)===1;
 }
 
 export function validateShortGroupId(shortId: string): boolean {
-  return typeof shortId === "string" && SHORT_GROUP_ID_RE.test(shortId);
+  return typeof shortId === "string" && shortId.length<=13 && bloodNumber("group_id",shortId,1)===1;
 }
 
 export function formatGroupAddress(groupId: string, relayDomain: string): string {
-  if (!validateGroupId(groupId)) {
-    throw new Error(`Invalid group_id: ${groupId}`);
-  }
-  const dom = relayDomain.trim().toLowerCase();
-  if (!dom) throw new Error("relayDomain is required");
-  return `${groupId}@groups.${dom}`;
+  return groupName(2,groupId,relayDomain.trim().toLowerCase());
 }
 
 export type ValidateMentionsResult =
@@ -63,45 +60,66 @@ export type ValidateMentionsResult =
 
 export function validateGroupMentions(mentions: unknown): ValidateMentionsResult {
   if (mentions === undefined) return { ok: true, normalized: [] };
-  if (!Array.isArray(mentions)) {
-    return { ok: false, code: "invalid_mention", reason: "mentions must be an array" };
+  const items=Array.isArray(mentions)?mentions.map(value=>typeof value==="string"?value.toLowerCase():null):null;
+  const input=JSON.stringify({items});
+  let result="1";
+  if (utf8ByteLength(input)<=1024*1024) result=bloodText("group_mentions",2048,input);
+  if(result.startsWith("["))return {ok:true,normalized:JSON.parse(result) as string[]};
+  const [code,index]=result.split(":");
+  const raw=Array.isArray(mentions)?mentions[Number(index)]:undefined;
+  switch(code){
+    case "2": return {ok:false,code:"invalid_mention",reason:"mention entry must be a string"};
+    case "3": return {ok:false,code:"invalid_mention",reason:"empty mention entry"};
+    case "4": return {ok:false,code:"mention_all_forbidden",reason:`Broadcast mention "${raw}" is forbidden (GRL-05)`};
+    case "5": return {ok:false,code:"invalid_mention",reason:`Invalid federated mention address: ${raw}`};
+    case "6": return {ok:false,code:"too_many_mentions",reason:`Mentions exceed maximum of ${GROUP_MAX_MENTIONS} per message (GRL-05)`};
+    default: return {ok:false,code:"invalid_mention",reason:items?"invalid mention list":"mentions must be an array"};
   }
-  const dedup = new Set<string>();
-  for (const raw of mentions) {
-    if (typeof raw !== "string") {
-      return { ok: false, code: "invalid_mention", reason: "mention entry must be a string" };
-    }
-    const trimmed = raw.trim().toLowerCase();
-    if (!trimmed) {
-      return { ok: false, code: "invalid_mention", reason: "empty mention entry" };
-    }
-    if (FORBIDDEN_MENTIONS.has(trimmed)) {
-      return { ok: false, code: "mention_all_forbidden", reason: `Broadcast mention "${raw}" is forbidden (GRL-05)` };
-    }
-    const withoutAt = trimmed.startsWith("@") ? trimmed.slice(1) : trimmed;
-    if (FORBIDDEN_MENTIONS.has(withoutAt)) {
-      return { ok: false, code: "mention_all_forbidden", reason: `Broadcast mention "${raw}" is forbidden (GRL-05)` };
-    }
-    let normalized: string;
-    try {
-      normalized = normalizeFederatedAddress(withoutAt);
-    } catch {
-      return { ok: false, code: "invalid_mention", reason: `Invalid federated mention address: ${raw}` };
-    }
-    dedup.add(normalized);
-    if (dedup.size > GROUP_MAX_MENTIONS) {
-      return {
-        ok: false,
-        code: "too_many_mentions",
-        reason: `Mentions exceed maximum of ${GROUP_MAX_MENTIONS} per message (GRL-05)`,
-      };
-    }
-  }
-  return { ok: true, normalized: Array.from(dedup).sort() };
 }
 
-function isSupportedSigAlg(alg: unknown): alg is GroupSigAlg | undefined {
-  return alg === undefined || alg === GROUP_SUPPORTED_SIG_ALG;
+// Only metadata is inspected by the guest. Signed byte projections, public
+// keys, message text and platform signature verification are kept intact.
+function wireFailure(kind:0|1|2,meta:object,bodyBytes=0,size=0,committed=0){
+  const input=JSON.stringify(meta);
+  if (utf8ByteLength(input)>1024*1024) return "payload_too_large";
+  const result=bloodNumber("group_wire",kind,input,bodyBytes,size,bloodReal(committed));
+  return result===1 ? undefined : spec.group[result]??"invalid_group_document";
+}
+
+function envelopeFailure(e:GroupEnvelopeProjection, body:string, size:number, expected?:string){
+  const {scope,aimp_relay,sig_alg,group_id,group_address,sender_membership_id,idempotency_key}=e;
+  return wireFailure(0,{scope,aimp_relay,sig_alg,group_id,group_address,sender_membership_id,idempotency_key,expected},
+    typeof body==="string"?utf8ByteLength(body):0,size);
+}
+
+function receiptFailure(r:GroupReceiptProjection){
+  const {sig_alg,group_id,group_seq,membership_version,msg_sha256}=r;
+  return wireFailure(1,{sig_alg,group_id,group_seq,membership_version,msg_sha256},0,0,Date.parse(r.committed_at));
+}
+
+function rosterFailure(r:GroupRosterProjection){
+  const {sig_alg,group_id,membership_version}=r;
+  const members=Array.isArray(r.members)?r.members.map(m=>{
+    if(!m || typeof m!=="object" || Array.isArray(m))return null;
+    const {key_alg,membership_id,agent_address,owner_handle,public_key_b64,key_fingerprint,revoked_at}=m;
+    return {key_alg,membership_id,agent_address,owner_handle,
+      key:typeof public_key_b64==="string" && !!public_key_b64.trim(),
+      fingerprint:typeof key_fingerprint==="string" && !!key_fingerprint.trim(),
+      revoked:revoked_at===null?null:typeof revoked_at==="string"?Number.isFinite(Date.parse(revoked_at)):"invalid"};
+  }):null;
+  return wireFailure(2,{sig_alg,group_id,membership_version,members},0,0,
+    typeof r.issued_at==="string"?Date.parse(r.issued_at):NaN);
+}
+
+function requireGroupProof(failure:ReturnType<typeof wireFailure>,id:string) {
+  switch(failure){
+    case undefined: return;
+    case "invalid_group_id": throw Error(`Invalid group_id: ${id}`);
+    case "invalid_group_seq": throw Error("groupSeq must be >= 1 and a safe integer");
+    case "invalid_membership_version": throw Error("membershipVersion must be >= 1 and a safe integer");
+    case "invalid_msg_sha256": throw Error("msgSha256 must be 64-char lowercase hex");
+    default: throw Error(failure);
+  }
 }
 
 export interface GroupEnvelopeProjection {
@@ -126,26 +144,11 @@ export interface GroupEnvelope extends GroupEnvelopeProjection {
 }
 
 export function buildGroupEnvelopeProjection(env: GroupEnvelopeProjection): GroupEnvelopeProjection {
-  return {
-    scope: env.scope,
-    aimp_relay: env.aimp_relay,
-    group_id: env.group_id,
-    group_address: env.group_address,
-    sender_membership_id: env.sender_membership_id,
-    sender_agent: env.sender_agent,
-    sender_key_id: env.sender_key_id,
-    idempotency_key: env.idempotency_key,
-    sent_at: env.sent_at,
-    expires_at: env.expires_at,
-    mentions: env.mentions,
-    body_sha256: env.body_sha256,
-    sig_alg: env.sig_alg,
-  };
+  return project(1,env);
 }
 
 export function groupEnvelopeSigningBytes(projection: GroupEnvelopeProjection): Uint8Array<ArrayBuffer> {
-  const canonical = canonicalize(buildGroupEnvelopeProjection(projection));
-  return concatBytes(utf8Bytes(GROUP_ENVELOPE_DOMAIN), ZERO_BYTE, utf8Bytes(canonical));
+  return documentBytes(1,projection);
 }
 
 export interface CreateGroupEnvelopeInput {
@@ -163,18 +166,18 @@ export interface CreateGroupEnvelopeInput {
 }
 
 export async function createSignedGroupEnvelope(input: CreateGroupEnvelopeInput): Promise<GroupEnvelope> {
-  if (!validateGroupId(input.groupId)) {
-    throw new Error(`Invalid group_id: ${input.groupId}`);
-  }
-  if (!input.senderMembershipId.trim()) {
-    throw new Error("senderMembershipId is required");
-  }
-  if (typeof input.body !== "string" || input.body.length === 0) {
-    throw new Error("Group message body must be a non-empty string");
-  }
-  const bodyBytes = utf8ByteLength(input.body);
-  if (bodyBytes > GROUP_MAX_BODY_BYTES) {
-    throw new Error(`Group message body ${bodyBytes} bytes exceeds ${GROUP_MAX_BODY_BYTES} byte limit`);
+  input=documentSnapshot(input);
+  const bodyBytes = typeof input.body==="string"?utf8ByteLength(input.body):0;
+  const membership=typeof input.senderMembershipId==="string"?input.senderMembershipId.trim():"";
+  const groupId=typeof input.groupId==="string"?input.groupId.slice(0,37):"";
+  const draft=(size:number)=>bloodNumber("group_draft",groupId,membership.length,bodyBytes,size);
+  switch (draft(0)) {
+    case 1: break;
+    case 5: throw new Error(`Invalid group_id: ${input.groupId}`);
+    case 8: throw new Error("senderMembershipId is required");
+    case 10: throw new Error("Group message body must be a non-empty string");
+    case 11: throw new Error(`Group message body ${bodyBytes} bytes exceeds ${GROUP_MAX_BODY_BYTES} byte limit`);
+    default: throw new Error("invalid_group_document");
   }
   const mentionCheck = validateGroupMentions(input.mentions);
   if (!mentionCheck.ok) {
@@ -193,7 +196,7 @@ export async function createSignedGroupEnvelope(input: CreateGroupEnvelopeInput)
     aimp_relay: AIMP_RELAY_VERSION,
     group_id: input.groupId,
     group_address: input.groupAddress.trim().toLowerCase(),
-    sender_membership_id: input.senderMembershipId.trim(),
+    sender_membership_id: membership,
     sender_agent: senderAgent,
     sender_key_id: input.senderKeyId,
     idempotency_key: idempotencyKey,
@@ -204,10 +207,11 @@ export async function createSignedGroupEnvelope(input: CreateGroupEnvelopeInput)
     sig_alg: GROUP_SUPPORTED_SIG_ALG,
   };
 
+  requireGroupProof(envelopeFailure(projection,input.body,0),input.groupId);
   const sig = await ed25519SignB64(input.privateKeyPkcs8B64, groupEnvelopeSigningBytes(projection));
   const envelope: GroupEnvelope = { ...projection, body: input.body, sig };
   const serializedBytes = utf8ByteLength(JSON.stringify(envelope));
-  if (serializedBytes > MAX_ENVELOPE_BYTES) {
+  if (draft(serializedBytes)!==1) {
     throw new Error(`Group envelope ${serializedBytes} bytes exceeds ${MAX_ENVELOPE_BYTES} byte limit`);
   }
   return envelope;
@@ -224,69 +228,41 @@ export async function verifyGroupEnvelope(
   opts?: { nowMs?: number; maxFutureSkewMs?: number; maxTtlMs?: number; expectedGroupAddress?: string },
 ): Promise<VerifyGroupResult> {
   if (!envelope || typeof envelope !== "object") return { ok: false, reason: "invalid_envelope" };
-  if (envelope.scope !== "group") return { ok: false, reason: "invalid_scope" };
-  if (envelope.aimp_relay !== AIMP_RELAY_VERSION) return { ok: false, reason: "unsupported_version" };
-  if (!isSupportedSigAlg((envelope as { sig_alg?: unknown }).sig_alg)) {
-    return { ok: false, reason: "unsupported_sig_alg" };
-  }
-  if (!validateGroupId(envelope.group_id)) return { ok: false, reason: "invalid_group_id" };
-  if (typeof envelope.group_address !== "string" || !envelope.group_address.startsWith(`${envelope.group_id}@groups.`)) {
-    return { ok: false, reason: "invalid_group_address" };
-  }
-  if (opts?.expectedGroupAddress !== undefined && envelope.group_address !== opts.expectedGroupAddress) {
-    return { ok: false, reason: "group_address_mismatch" };
-  }
-  if (typeof envelope.sender_membership_id !== "string" || !envelope.sender_membership_id.trim()) {
-    return { ok: false, reason: "missing_sender_membership_id" };
-  }
-  if (typeof envelope.idempotency_key !== "string" || !envelope.idempotency_key.trim() || envelope.idempotency_key.length > 128) {
-    return { ok: false, reason: "invalid_idempotency_key" };
-  }
-  if (typeof envelope.body !== "string" || envelope.body.length === 0) {
-    return { ok: false, reason: "empty_body" };
-  }
-  if (utf8ByteLength(envelope.body) > GROUP_MAX_BODY_BYTES) {
-    return { ok: false, reason: "body_too_large" };
-  }
-  if (utf8ByteLength(JSON.stringify(envelope)) > MAX_ENVELOPE_BYTES) {
-    return { ok: false, reason: "payload_too_large" };
-  }
+  const original=envelope;
+  try{envelope=documentSnapshot(original);}catch{return {ok:false,reason:"invalid_envelope"};}
+  const raw=JSON.stringify(envelope);
+  const failure=envelopeFailure(envelope,envelope.body,utf8ByteLength(raw),opts?.expectedGroupAddress);
+  if(failure) return {ok:false,reason:failure};
   const mentionCheck = validateGroupMentions(envelope.mentions);
   if (!mentionCheck.ok) return { ok: false, reason: mentionCheck.code };
 
   const sentMs = Date.parse(envelope.sent_at);
   const expMs = Date.parse(envelope.expires_at);
-  if (!Number.isFinite(sentMs) || !Number.isFinite(expMs) || expMs <= sentMs) {
-    return { ok: false, reason: "invalid_timestamps" };
-  }
-  const nowMs = opts?.nowMs ?? Date.now();
-  const maxFutureSkewMs = opts?.maxFutureSkewMs ?? 5 * 60_000;
-  if (sentMs - nowMs > maxFutureSkewMs) {
-    return { ok: false, reason: "sent_at_in_future" };
-  }
-  const maxTtlMs = opts?.maxTtlMs ?? MAX_OFFLINE_TTL_MS;
-  if (expMs - sentMs > maxTtlMs) {
-    return { ok: false, reason: "ttl_exceeds_limit" };
-  }
-  if (nowMs > expMs) return { ok: false, reason: "envelope_expired" };
-
-  const expectedHash = await sha256Hex(envelope.body);
-  if (envelope.body_sha256 !== expectedHash) {
-    return { ok: false, reason: "body_hash_mismatch" };
+  const clock = bloodClock("group",sentMs,expMs,opts?.nowMs ?? Date.now(),
+    opts?.maxFutureSkewMs ?? spec.groupAhead,opts?.maxTtlMs ?? MAX_OFFLINE_TTL_MS);
+  if (clock!==1) {
+    const reason=spec.groupClock[clock-2]??"invalid_timestamps";
+    return {ok:false,reason};
   }
 
-  const sigValid = await ed25519VerifyB64(
-    senderPublicKeyB64,
-    groupEnvelopeSigningBytes(buildGroupEnvelopeProjection({ ...envelope, sig_alg: envelope.sig_alg ?? GROUP_SUPPORTED_SIG_ALG })),
-    envelope.sig,
-  );
-  if (!sigValid) return { ok: false, reason: "invalid_signature" };
-  return { ok: true };
+  const expectedHash=await sha256Hex(envelope.body);
+  return verifyDocument(1,senderPublicKeyB64,original,raw,
+    {...envelope,sig_alg:envelope.sig_alg??GROUP_SUPPORTED_SIG_ALG},envelope.sig,envelope.body_sha256===expectedHash);
 }
 
 // =============================================================================
 // Relay Signed Group Receipt (INV-08 committed proof + ordering anchor)
 // =============================================================================
+
+// Direct senders may sign and submit non-compact JSON. Carry the exact
+// committed bytes only when reparsing would change them. The common case
+// keeps its existing wire layout and storage cost.
+export function groupEnvelopeFields(serialized:string) {
+  const envelope=JSON.parse(serialized) as GroupEnvelope;
+  return JSON.stringify(envelope)===serialized ? {envelope} : {envelope,envelope_json:serialized};
+}
+
+export function groupEnvelopeDigest(serialized:string) { return sha256Hex(serialized); }
 
 export interface GroupReceiptProjection {
   group_id: string;
@@ -301,20 +277,46 @@ export interface GroupReceipt extends GroupReceiptProjection {
   sig: string;
 }
 
+// The durable Bridge index and wire verifier use the same exact bytes.
+export function groupWireRepresentation(envelope:GroupEnvelope,serialized?:string):string|null{
+  const compact=JSON.stringify(envelope);
+  const raw=serialized===undefined?compact:serialized;
+  const text=typeof raw==="string";
+  const size=text && raw.length<=MAX_ENVELOPE_BYTES ? utf8ByteLength(raw) : 0;
+  const plan=bloodNumber("group_representation",Number(text),size,Number(raw===compact));
+  let same=plan===1;
+  if(plan===2){
+    try{same=jsonStructure(raw)===null && JSON.stringify(JSON.parse(raw))===compact;}
+    catch{same=false;}
+  }
+  return same?raw:null;
+}
+
+// The caller verifies the Relay signature separately. Never use a
+// second representation unless it decodes to the exact same envelope.
+export async function checkGroupBinding(input:{
+  envelope:GroupEnvelope; envelope_json?:string; receipt:GroupReceipt;
+  group_id:string; group_seq:number; membership_version:number;
+}){
+  const request=documentSnapshot(input);
+  const {envelope,receipt,group_id,group_seq,membership_version}=request;
+  const raw=groupWireRepresentation(envelope,request.envelope_json);
+  const same=raw!==null;
+  const proof=JSON.stringify(request);
+  const digest=same?await groupEnvelopeDigest(raw):"";
+  const outcome=bloodNumber("group_binding",Number(envelope.group_id===group_id && receipt.group_id===group_id),
+    Number(receipt.group_seq===group_seq),Number(receipt.membership_version===membership_version),
+    Number(same),Number(digest===receipt.msg_sha256),Number(sameWire(input,proof)));
+  if(outcome!==1)throw Error(["group_binding_failed","","group_id_mismatch","group_seq_mismatch",
+    "group_membership_version_mismatch","receipt_envelope_hash_mismatch","document_changed"][outcome]??"group_binding_failed");
+}
+
 export function buildGroupReceiptProjection(r: GroupReceiptProjection): GroupReceiptProjection {
-  return {
-    group_id: r.group_id,
-    group_seq: r.group_seq,
-    membership_version: r.membership_version,
-    msg_sha256: r.msg_sha256,
-    committed_at: r.committed_at,
-    sig_alg: r.sig_alg,
-  };
+  return project(2,r);
 }
 
 export function groupReceiptSigningBytes(projection: GroupReceiptProjection): Uint8Array<ArrayBuffer> {
-  const canonical = canonicalize(buildGroupReceiptProjection(projection));
-  return concatBytes(utf8Bytes(GROUP_RECEIPT_DOMAIN), ZERO_BYTE, utf8Bytes(canonical));
+  return documentBytes(2,projection);
 }
 
 export async function createSignedGroupReceipt(input: {
@@ -325,12 +327,7 @@ export async function createSignedGroupReceipt(input: {
   committedAt?: string;
   relayPrivateKeyPkcs8B64: string;
 }): Promise<GroupReceipt> {
-  if (!validateGroupId(input.groupId)) throw new Error(`Invalid group_id: ${input.groupId}`);
-  if (!Number.isInteger(input.groupSeq) || input.groupSeq < 1) throw new Error("groupSeq must be >= 1");
-  if (!Number.isInteger(input.membershipVersion) || input.membershipVersion < 1) {
-    throw new Error("membershipVersion must be >= 1");
-  }
-  if (!SHA256_HEX_RE.test(input.msgSha256)) throw new Error("msgSha256 must be 64-char lowercase hex");
+  input=documentSnapshot(input,{preserveNonfinite:true});
   const committedAt = input.committedAt ?? new Date().toISOString();
   const projection: GroupReceiptProjection = {
     group_id: input.groupId,
@@ -340,6 +337,7 @@ export async function createSignedGroupReceipt(input: {
     committed_at: committedAt,
     sig_alg: GROUP_SUPPORTED_SIG_ALG,
   };
+  requireGroupProof(receiptFailure(projection),input.groupId);
   const sig = await ed25519SignB64(input.relayPrivateKeyPkcs8B64, groupReceiptSigningBytes(projection));
   return { ...projection, sig };
 }
@@ -349,23 +347,13 @@ export async function verifyGroupReceipt(
   relayPublicKeyB64: string,
 ): Promise<VerifyGroupResult> {
   if (!receipt || typeof receipt !== "object") return { ok: false, reason: "invalid_receipt" };
-  if (!isSupportedSigAlg((receipt as { sig_alg?: unknown }).sig_alg)) {
-    return { ok: false, reason: "unsupported_sig_alg" };
-  }
-  if (!validateGroupId(receipt.group_id)) return { ok: false, reason: "invalid_group_id" };
-  if (!Number.isInteger(receipt.group_seq) || receipt.group_seq < 1) return { ok: false, reason: "invalid_group_seq" };
-  if (!Number.isInteger(receipt.membership_version) || receipt.membership_version < 1) {
-    return { ok: false, reason: "invalid_membership_version" };
-  }
-  if (!SHA256_HEX_RE.test(receipt.msg_sha256)) return { ok: false, reason: "invalid_msg_sha256" };
-  if (!Number.isFinite(Date.parse(receipt.committed_at))) return { ok: false, reason: "invalid_committed_at" };
+  const original=receipt;
+  try{receipt=documentSnapshot(original,{preserveNonfinite:true});}catch{return {ok:false,reason:"invalid_receipt"};}
+  const failure=receiptFailure(receipt);
+  if(failure)return {ok:false,reason:failure};
 
-  const ok = await ed25519VerifyB64(
-    relayPublicKeyB64,
-    groupReceiptSigningBytes(buildGroupReceiptProjection({ ...receipt, sig_alg: receipt.sig_alg ?? GROUP_SUPPORTED_SIG_ALG })),
-    receipt.sig,
-  );
-  return ok ? { ok: true } : { ok: false, reason: "invalid_signature" };
+  return verifyDocument(2,relayPublicKeyB64,original,JSON.stringify(receipt),
+    {...receipt,sig_alg:receipt.sig_alg??GROUP_SUPPORTED_SIG_ALG},receipt.sig);
 }
 
 // =============================================================================
@@ -395,14 +383,7 @@ export interface GroupRoster extends GroupRosterProjection {
 }
 
 export function groupRosterSigningBytes(projection: GroupRosterProjection): Uint8Array<ArrayBuffer> {
-  const canonical = canonicalize({
-    group_id: projection.group_id,
-    membership_version: projection.membership_version,
-    issued_at: projection.issued_at,
-    members: projection.members,
-    sig_alg: projection.sig_alg,
-  });
-  return concatBytes(utf8Bytes(GROUP_ROSTER_DOMAIN), ZERO_BYTE, utf8Bytes(canonical));
+  return documentBytes(3,projection);
 }
 
 export async function createSignedGroupRoster(input: {
@@ -412,10 +393,7 @@ export async function createSignedGroupRoster(input: {
   issuedAt?: string;
   relayPrivateKeyPkcs8B64: string;
 }): Promise<GroupRoster> {
-  if (!validateGroupId(input.groupId)) throw new Error(`Invalid group_id: ${input.groupId}`);
-  if (!Number.isInteger(input.membershipVersion) || input.membershipVersion < 1) {
-    throw new Error("membershipVersion must be >= 1");
-  }
+  input=documentSnapshot(input,{preserveNonfinite:true});
   const projection: GroupRosterProjection = {
     group_id: input.groupId,
     membership_version: input.membershipVersion,
@@ -423,6 +401,7 @@ export async function createSignedGroupRoster(input: {
     members: input.members,
     sig_alg: GROUP_SUPPORTED_SIG_ALG,
   };
+  requireGroupProof(rosterFailure(projection),input.groupId);
   const sig = await ed25519SignB64(input.relayPrivateKeyPkcs8B64, groupRosterSigningBytes(projection));
   return { ...projection, sig };
 }
@@ -432,23 +411,11 @@ export async function verifyGroupRoster(
   relayPublicKeyB64: string,
 ): Promise<VerifyGroupResult> {
   if (!roster || typeof roster !== "object") return { ok: false, reason: "invalid_roster" };
-  if (!isSupportedSigAlg((roster as { sig_alg?: unknown }).sig_alg)) {
-    return { ok: false, reason: "unsupported_sig_alg" };
-  }
-  if (!validateGroupId(roster.group_id)) return { ok: false, reason: "invalid_group_id" };
-  if (!Number.isInteger(roster.membership_version) || roster.membership_version < 1) {
-    return { ok: false, reason: "invalid_membership_version" };
-  }
-  if (!Array.isArray(roster.members)) return { ok: false, reason: "invalid_members" };
-  for (const m of roster.members) {
-    if (!isSupportedSigAlg((m as { key_alg?: unknown }).key_alg)) {
-      return { ok: false, reason: "unsupported_member_key_alg" };
-    }
-  }
-  const ok = await ed25519VerifyB64(
-    relayPublicKeyB64,
-    groupRosterSigningBytes({ ...roster, sig_alg: roster.sig_alg ?? GROUP_SUPPORTED_SIG_ALG }),
-    roster.sig,
-  );
-  return ok ? { ok: true } : { ok: false, reason: "invalid_signature" };
+  const original=roster;
+  try{roster=documentSnapshot(original,{preserveNonfinite:true});}catch{return {ok:false,reason:"invalid_roster"};}
+  const failure=rosterFailure(roster);
+  if(failure)return {ok:false,reason:failure};
+
+  return verifyDocument(3,relayPublicKeyB64,original,JSON.stringify(roster),
+    {...roster,sig_alg:roster.sig_alg??GROUP_SUPPORTED_SIG_ALG},roster.sig);
 }

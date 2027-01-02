@@ -1,3 +1,4 @@
+import {bloodNumber,bloodReal} from "@aimp-relay/protocol";
 import {existsSync,mkdirSync,readdirSync,unlinkSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
 import type {AimpBridgeClient} from "./client.ts";
@@ -6,7 +7,7 @@ import {confirmLocal} from "./confirm-local.ts";
 import {selfIdentity} from "./file-identity.ts";
 import * as transport from "./file-transfer.ts";
 import {check,digest,hex32,routes,slots,type Grid,type Route,type Slot,type Turn} from "./attachments/contract.ts";
-import {Exchange,invitation,readView,terminal,type Host} from "./attachments/session.ts";
+import {Exchange,boundPeer,invitation,readView,type Host} from "./attachments/session.ts";
 import {load,random,save,type WireEnvelope} from "./attachments/wire.ts";
 import type { Engine } from "./attachments/runtime.ts";
 
@@ -16,14 +17,17 @@ const file=(client:AimpBridgeClient)=>join(root(client),"authorization.json");
 const jobs=(client:AimpBridgeClient)=>join(root(client),"jobs");
 const usage="attachments enable --coordinator ADDRESS --peer ADDRESS [--routes lan,tailscale,r2] | disable | status [--id JOB]";
 const equal=(a:unknown,b:unknown)=>digest(a)===digest(b);
-const policies=(a:Route[])=>Array.isArray(a)&&a.length>0&&new Set(a).size===a.length&&a.every(r=>routes.includes(r));
+const policies=(list:Route[])=>bloodNumber("exchange_routes",JSON.stringify({routes:list}))===1;
 function active(client:AimpBridgeClient){
   try{
     const f=file(client);
     if(!existsSync(f))return;
     const r=load<Rule>(f),g=readCollabPolicy(client,r.coordinator,r.peer);
-    if(g&&!g.keyword&&g.id===r.group&&g.coordinator===r.coordinator&&g.peer===r.peer&&g.until===r.until&&
-      hex32(r.id)&&policies(r.routes)&&g.since<=r.since&&r.since<=Date.now()&&Date.now()<r.until)return r;
+    if(g){
+      const {id,keyword,coordinator,peer,since,until}=g;
+      const frame=JSON.stringify({rule:r,policy:{id,keyword,coordinator,peer,since,until}});
+      if(bloodNumber("exchange_rule",frame,bloodReal(Date.now()))===1)return r;
+    }
   }catch{/* A damaged rule must never enable processing. */}
 }
 export async function attachmentCommand(client:AimpBridgeClient,args:string[],flags:Record<string,string>,confirm=confirmLocal(flags)){
@@ -64,14 +68,14 @@ export class AttachmentInbox{
   private work?:Promise<void>;
   private stopped=false;
   private previous="";
+  private invalid=0;
   constructor(private client:AimpBridgeClient,private enabled:()=>boolean,private turn:Turn){}
   private host(rule:Rule):Host{
     const client=this.client;
     const live=(g:Grid,me:Slot,key:string)=>{
       const current=active(client);
       return !this.stopped&&this.enabled()&&!!current&&key===digest(current)&&key===digest(rule)&&
-        g.peers.k.address===rule.coordinator&&me!=="k"&&g.peers[me==="a"?"b":"a"].address===rule.peer&&
-        g.start>=rule.since&&(g.mode?g.routes.some(r=>rule.routes.includes(r)):g.routes.every(r=>rule.routes.includes(r)))&&equal(g.peers[me],selfIdentity(client.store));
+        boundPeer(g,me,selfIdentity(client.store),rule.coordinator,rule.peer,rule.since,rule.routes,rule.until);
     };
     return {root:jobs(client),permitted:rule.routes,engine:transport as unknown as Engine,store:client.store,live,
       authorize:async(g,me,k)=>{
@@ -110,20 +114,21 @@ export class AttachmentInbox{
     if(!this.current){
       const root=host.root;
       const ids=existsSync(root)?readdirSync(root).filter(hex32):[];
-      for(const id of ids){
-        if(!existsSync(join(root,id,"exchange.json")))continue;
-        const v=readView(root,id);
-        if(!terminal(v.phase)){this.current=Exchange.resume(host,id);break}
+      const next=Exchange.next(host,ids);
+      this.current=next.current;
+      if(next.invalid&&next.invalid!==this.invalid){
+        console.log(JSON.stringify({at:new Date().toISOString(),event:"attachment_journal_invalid",count:next.invalid}));
       }
+      this.invalid=next.invalid;
       if(!this.current){
         const envelopes=host.inbox().filter(e=>e.from===r.coordinator&&e.payload?.thread_id?.endsWith("_open")&&
           e.payload.thread_id.startsWith("attach_")&&Date.parse(e.expires_at)>Date.now());
         for(const env of envelopes){
           let parsed:ReturnType<typeof invitation>;
-          try{parsed=invitation(env as WireEnvelope,selfIdentity(this.client.store),r.coordinator,r.peer,r.since,r.routes)}
+          try{parsed=invitation(env as WireEnvelope,selfIdentity(this.client.store),r.coordinator,r.peer,r.since,r.routes,r.until)}
           catch{continue}
           const {g,me,invite}=parsed;
-          if(existsSync(join(root,g.id))||g.until>r.until)continue;
+          if(existsSync(join(root,g.id)))continue;
           if(!await host.authorize(g,me,digest(r)))continue;
           this.current=Exchange.create(host,g,me,digest(r),{invite});break;
         }

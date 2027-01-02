@@ -1,6 +1,8 @@
 import {afterEach,expect,it,vi} from "vitest";
+import {bloodNumber} from "@aimp-relay/protocol";
 import {MessageSubmissionError} from "../src/client.ts";
-import {submitControl} from "../src/attachments/wire.ts";
+import {keys,type Grid} from "../src/attachments/contract.ts";
+import {wrap,unwrap,decodeLetter,purpose,type WireEnvelope,submitControl} from "../src/attachments/wire.ts";
 
 vi.mock("node:timers/promises",()=>({setTimeout:vi.fn(async()=>{})}));
 afterEach(()=>vi.restoreAllMocks());
@@ -58,4 +60,40 @@ it("never replaces an unknown submission, invalid receipt, rejected signature or
   invalid.post.mockResolvedValueOnce("not a valid receipt");
   await expect(invalid.run()).rejects.toThrow("uncertain_control");
   expect(invalid.post).toHaveBeenCalledTimes(1);
+});
+
+it("never joins an unexpected comma or empty property into a valid permission shape",()=>{
+  expect(keys({"ackGet,ackPut":"x",get:"a",put:"b"},"ackGet,ackPut,get,put")).toBe(false);
+  expect(keys({"":42},"")).toBe(false);
+  expect(keys({},"")).toBe(true);
+  expect(keys({get:"a",put:"b",ackGet:"c",ackPut:"d"},"ackGet,ackPut,get,put")).toBe(true);
+});
+
+it("rejects a control message for the opposite role and surplus private fields at the source",async()=>{
+  const grid={id:"1".repeat(32)} as Grid;
+  await expect(wrap(grid,"k","a","hello",{cert:"public"})).rejects.toThrow();
+  await expect(wrap(grid,"a","k","hello",{cert:"public",goal:"private"})).rejects.toThrow();
+});
+
+it("validates the role and body independently of the sender implementation",async()=>{
+  const g={id:"2".repeat(32)} as Grid;
+  const {body,threadId}=await wrap(g,"a","k","hello",{cert:"public"});
+  const letter=decodeLetter({payload:{body,thread_id:threadId}} as WireEnvelope);
+  expect(await unwrap(g,letter,"")).toEqual({cert:"public"});
+  const data=letter.data.replace('"cert":"public"','"cert":"public","extra":1');
+  expect(data).not.toBe(letter.data);
+  await expect(unwrap(g,{...letter,data},"")).rejects.toThrow();
+  const fake=body.replace('"from":"a","job"', '"from":"k","job"').replace('"to":"k"}','"to":"a"}');
+  expect(()=>decodeLetter({payload:{body:fake,thread_id:threadId.replace("_a_k_","_k_a_")}} as WireEnvelope)).toThrow();
+});
+
+it("selects the public decoder only for the introduction in the correct direction",()=>{
+  for(const from of ["k","a","b"])for(const to of ["k","a","b"])for(const stage of [...purpose,"unknown"]){
+    const allowed=from!==to&&(["open","plan","finish","stop"].includes(stage)?from==="k":
+      ["hello","proof","failure"].includes(stage)?to==="k":stage!=="unknown");
+    const expectMode=allowed?(stage==="open"||stage==="hello"?1:2):0;
+    expect(bloodNumber("control_layout",stage,from,to,"",0)).toBe(expectMode);
+    expect(bloodNumber("control_layout",stage,from,to,"",1)).toBe(0);
+    expect(bloodNumber("control_layout",stage,from,to,"unexpected",1)).toBe(0);
+  }
 });

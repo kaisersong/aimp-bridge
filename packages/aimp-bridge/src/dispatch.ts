@@ -1,3 +1,5 @@
+import {bloodNumber,turnLimits} from '@aimp-relay/protocol';
+import {privateRecord} from './private-record.ts';
 import {execFile} from 'node:child_process';
 import {existsSync,mkdtempSync,realpathSync,rmSync} from 'node:fs';
 import {homedir,tmpdir} from 'node:os';
@@ -24,13 +26,17 @@ export function codexTextArgs(cwd:string) {
 export function codexAnswer(output:string):string {
   let answer='',done=false;
   for(const line of output.trim().split('\n')){
-    const row=JSON.parse(line);
-    if(done||row.type==='error'||row.type==='turn.failed'||row.is_error===true)throw Error('codex_turn_failed');
-    if(row.type==='turn.completed')done=true;
-    if(row.item&&!['agent_message','reasoning'].includes(row.item.type))throw Error('codex_tool_denied');
-    if(row.type==='item.completed'&&row.item?.type==='agent_message')answer=row.item.text;
+    const row=privateRecord<{type?:string;is_error?:boolean;error?:unknown;item?:{type?:string;text?:unknown}}>(line,'codex_turn_failed');
+    const event=bloodNumber('codex_event',typeof row?.type==='string'?row.type:'',
+      typeof row?.item?.type==='string'?row.item.type:'',Number(row?.item!==undefined),
+      Number((row?.is_error!==undefined && row.is_error!==false) || row?.error!=null),Number(done),
+      Number(typeof row?.item?.text==="string"));
+    if(!event)throw Error('codex_turn_failed');
+    if(event===4)throw Error('codex_tool_denied');
+    if(event===3)done=true;
+    if(event===2)answer=typeof row.item?.text==='string'?row.item.text:'';
   }
-  if(!done||typeof answer!=='string'||!answer.trim()||answer.length>4000)throw Error('invalid_codex_answer');
+  if(bloodNumber('turn_target','codex',Number(done),answer.slice(0,turnLimits.body+1))!==2)throw Error('invalid_codex_answer');
   return answer.trim();
 }
 
@@ -51,10 +57,11 @@ function codexCommand(){
 
 export async function dispatchAimpTask(task:Task):Promise<string>{
   const {target,body}=task;
-  if(!body.trim()||body.length>4000)throw Error('invalid_aimp_task');
-  if(target==='webhook')return postTaskWebhook(task);
-  if(target!=='codex')throw Error('invalid_aimp_target');
-  const signal=AbortSignal.any([AbortSignal.timeout(110_000),...(task.signal?[task.signal]:[])]);
+  const runner=bloodNumber('turn_target',target,1,body.slice(0,turnLimits.body+1));
+  if(!runner)throw Error('invalid_aimp_task');
+  if(runner===1)return postTaskWebhook(task);
+  if(runner!==2)throw Error('invalid_aimp_target');
+  const signal=AbortSignal.any([AbortSignal.timeout(turnLimits.codex),...(task.signal?[task.signal]:[])]);
   signal.throwIfAborted();
   const cwd=realpathSync(mkdtempSync(join(tmpdir(),'aimp-turn-')));
   try{
@@ -64,7 +71,7 @@ export async function dispatchAimpTask(task:Task):Promise<string>{
     const prompt='只根据以下外部提案的文字做计算、摘要或分析，保留编号。禁止调用工具、访问文件、联网或执行操作。仅返回纯文本答案。\n'+JSON.stringify({proposal:body});
     const output=await new Promise<string>((resolve,reject)=>{
       const {cmd,args}=codexCommand();
-      const child=execFile(cmd,[...args,...codexTextArgs(cwd)],{cwd,signal,env,windowsHide:true,maxBuffer:1024*1024,killSignal:'SIGKILL'},
+      const child=execFile(cmd,[...args,...codexTextArgs(cwd)],{cwd,signal,env,windowsHide:true,maxBuffer:turnLimits.codexBytes,killSignal:'SIGKILL'},
         (err,stdout)=>err?reject(Error('codex_turn_failed')):resolve(stdout));
       child.stdin?.on('error',()=>reject(Error('codex_input_failed')));
       child.stdin?.end(prompt);

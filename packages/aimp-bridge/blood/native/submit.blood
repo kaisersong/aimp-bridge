@@ -1,0 +1,134 @@
+namespace aimp
+
+priv fn desktop_reserved(s:Session,from:str,parent:str) -> bool needs { Platform } fails { BridgeFault } {
+    let id=sha(arr([q(from),q(s.address),q(parent)]))
+    lock_index(s.dir)?
+    let present=scalar("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desktop_notices'")?
+    let found=!present.is_empty() && scalar("SELECT 1 FROM desktop_notices WHERE id=?",[id])?=="1"
+    commit()?
+    found
+}
+
+priv fn require_peer(s:Session,peer:str,proof:str) needs { Platform } fails { BridgeFault } {
+    current(s)?
+    let pin=get_pin(s,peer)?
+    ensure(aimp_reply_access(1,bit(j(pin,"address")==peer),bit(j(pin,"keyFingerprint")==j(proof,"pin")),
+        bit(j(pin,"publicKeyB64")==j(proof,"key")),1,0)==1,"reply_key_changed")?
+}
+
+priv fn checked_parent(s:Session,peer:str,parent:str,thread:str,act:str) -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let target=""
+    for msg in inbox(s)? {
+        let e=raw(msg,"outer")
+        let p=raw(e,"payload")
+        if j(e,"from")!=peer || j(e,"to")!=s.address || j(p,"id")!=parent ||
+            (!thread.is_empty() && thread!=j(p,"thread_id")) {continue}
+        ensure(target.is_empty(),"invalid_reply_reference")?
+        target=e
+    }
+    let p=raw(target,"payload")
+    ensure(!target.is_empty() && letter(target,0) && response_allowed(j(p,"act"),act),"invalid_reply_reference")?
+    let proof=peer_access(s,peer,j(p,"act")=="propose",j(target,"sender_key_id"))?
+    ensure(verify_envelope(target,j(proof,"key")),"invalid_reply_reference")?
+    ensure(!desktop_reserved(s,peer,parent)?,"use_desktop_task_id")?
+    patch(proof,["thread",raw(p,"thread_id")])
+}
+
+priv fn claim_result(s:Session,r:str,receipt:str,refused:u32) needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    lock_index(s.dir)?
+    let active=checked_row(s,r)?
+    let accepted=wire_id(j(receipt,"id")) && aimp_receipt_code(j(receipt,"status"))>0
+    let effect=aimp_wait_submit(bit(accepted),refused,bit(has(active,"match")),j(active,"state"))
+    if effect==1 {
+        active=patch(active,["submission",q("accepted"),"id",raw(receipt,"id"),"status",raw(receipt,"status"),
+            "delivery",raw(receipt,"status"),"observed","${now()}"])
+    } else if effect==2 {
+        active=patch(active,["submission",q("rejected"),"state",q("closed"),"reason",q("message_rejected")])
+    } else {active=patch(active,["submission",q("uncertain")])}
+    guard_wait(r,active)?
+    save_wait(active)?
+    commit()?
+}
+
+priv fn send_claim(s:Session,r:str,proof:str,e:str) needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    require_peer(s,j(r,"peer"),proof)?
+    let response=signed(s,"POST",api("messageSend"),e) catch {
+        BridgeFault.Issue {..} => {claim_result(s,r,"",0)?;return}
+    }
+    let receipt=submission(s,e,response) ?? ""
+    claim_result(s,r,receipt,aimp_wait_rejected(response.code))?
+}
+
+priv fn watch_text(s:Session,id:str,ms:u64,initial:bool,mut deferred:Option<ReplyWatch>,cli:bool) -> str needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    if cli || ms==0 {return observe_wait(s,id,ms,initial)?}
+    deferred=.Some(watch(s,id,ms,initial)?)
+    "{}"
+}
+
+priv fn tracked(s:Session,peer:str,act:str,body:str,thread:str,id:str,ms:u64,mut deferred:Option<ReplyWatch>,cli:bool,assistant:str="") -> str needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let hash=sha(arr([q(peer),q(act),nullable(maybe_text(thread)),q(body)]))
+    if !assistant.is_empty() {
+        ensure(j(desktop_assistant(s,j(assistant,"app")),"scope")==j(assistant,"scope"),"reply_access_changed")?
+    }
+    let existing=read_wait(s,id,"",[],true)?
+    let effect=aimp_wait_start(bit(!existing.is_empty()),bit(j(existing,"input")==hash),bit(!assistant.is_empty()),
+        bit(existing.is_empty() || j(existing,"grant")==j(assistant,"grant")),1)
+    ensure(effect!=3,"wait_conflict")?
+    ensure(effect!=4,"reply_access_changed")?
+    if effect==2 {
+        let proof=peer_access(s,peer,act=="propose","",j(assistant,"grant"))?
+        let created=now()
+        let expires=created+offline_lifetime().to_u64()
+        let topic=thread.clone()
+        if topic.is_empty() {topic="thr_${random_hex(16)?}"}
+        let request="evt_r1_${random_hex(16)?}"
+        let r=obj(["scope",q(s.scope),"self",q(s.address),"peer",q(peer),"pin",raw(proof,"pin"),"grant",raw(proof,"grant"),
+            "created","$created","expires","$expires","wait",q(id),"input",q(hash),"act",q(act),"thread",q(topic),
+            "request",q(request),"state",q("pending"),"submission",q("submitting"),"pid","${Platform.pid()}",
+            "desktopScope",if raw(assistant,"automatic")=="true" {raw(assistant,"scope")} else {""}])
+        let e=envelope(s,peer,act,body,obj(["thread_id",q(topic),"tracked",q(request),"expires_at",q(stamp(expires))]))?
+        if !assistant.is_empty() {
+            ensure(j(desktop_assistant(s,j(assistant,"app")),"scope")==j(assistant,"scope"),"reply_access_changed")?
+        }
+        let prior=claim_wait(s,r)?
+        if !prior.is_empty() {return patch(watch_text(s,prior,ms,false,mut deferred,cli)?,["reused","true"])}
+        send_claim(s,r,proof,e)?
+    }
+    watch_text(s,id,ms,existing.is_empty(),mut deferred,cli)?
+}
+
+priv fn submit_text(s:Session,input:str,mut deferred:Option<ReplyWatch>,cli:bool=false,assistant:str="") -> str needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let peer=norm(j(input,"to"))
+    let body=j(input,"body")
+    let act=j(input,"act")
+    let thread=j(input,"thread_id")
+    let parent=j(input,"reply_to")
+    let id=j(input,"wait_id")
+    let wait=raw(input,"wait_for_reply")
+    let timeout=raw(input,"wait_timeout_sec")
+    let valid_thread=!has(input,"thread_id") || !thread.is_empty()
+    let ref=has(input,"reply_to")
+    ensure(aimp_reply_fields(bit(!peer.is_empty()),utf16_size(body),bit(!js_trim(body).is_empty()),
+        bit(valid_thread && ordinary(or_text(thread,"default"),body)),bit(wait=="" || wait=="false" || wait=="true"),
+        bit(!ref || safe_id(parent)))==1,"invalid_reply_parameters")?
+    let decision=aimp_reply_plan(act,parent,bit(ref),if !has(input,"wait_id") {0} else if aimp_wire_id(2,id)==1 {1} else {2},
+        if wait.is_empty(){0} else if wait=="true"{2} else {1},bit(has(input,"wait_timeout_sec")))
+    ensure(decision!=3,"reply_unsupported")?
+    ensure(decision!=4,"invalid_wait_id")?
+    ensure(decision==1 || decision==2,"invalid_reply_parameters")?
+    let clean=scrub_text(body)?
+    let result=""
+    if decision==1 {
+        let proof=checked_parent(s,peer,parent,thread,act)?
+        let e=envelope(s,peer,act,clean.text,obj(["reply_to",q(parent),"thread_id",raw(proof,"thread")]))?
+        require_peer(s,peer,proof)?
+        ensure(!desktop_reserved(s,peer,parent)?,"use_desktop_task_id")?
+        let reply=signed(s,"POST",api("messageSend"),e)?
+        result=submission(s,e,reply)?
+    } else {
+        let kind:u32=if cli {3} else if !assistant.is_empty() {4} else {2}
+        let ms=if wait=="true" {wait_ms(kind,timeout)?} else {0u64}
+        result=tracked(s,peer,act,clean.text,thread,id,ms,mut deferred,cli,assistant)?
+    }
+    patch(result,["redacted_count","${clean.count}","redacted_secrets",std.json.encode(clean.labels)])
+}

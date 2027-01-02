@@ -1,0 +1,128 @@
+namespace aimp
+
+// The durable group state is shared with 0.9. Lock only a short, local
+// transaction. Both identity and membership are rechecked after remote I/O.
+priv fn open_groups(dir:str,cfg:str,fp:str) needs {Platform,std.sys.Random} fails { BridgeFault } {
+    let root=group_partition_dir(dir,cfg,fp)?
+    database(join_path(root,"groups.sqlite"))?
+    execute("PRAGMA synchronous=FULL")?
+    execute("BEGIN IMMEDIATE")?
+    execute("CREATE TABLE IF NOT EXISTS group_meta ( group_id TEXT PRIMARY KEY, membership_id TEXT NOT NULL, short_id TEXT NOT NULL, name TEXT NOT NULL, group_address TEXT NOT NULL, joined_seq INTEGER NOT NULL, membership_version INTEGER NOT NULL, wake_mode TEXT NOT NULL, brake_paused INTEGER NOT NULL, status TEXT NOT NULL, member_count INTEGER NOT NULL, wake_budget_state TEXT NOT NULL, last_seq INTEGER NOT NULL, roster_json TEXT )")?
+    execute("CREATE TABLE IF NOT EXISTS group_messages ( group_id TEXT NOT NULL, group_seq INTEGER NOT NULL, membership_id TEXT NOT NULL, sender_membership_id TEXT NOT NULL, sender_agent TEXT NOT NULL, mentions_json TEXT NOT NULL, body TEXT NOT NULL, envelope_json TEXT NOT NULL, receipt_json TEXT NOT NULL, received_at TEXT NOT NULL, PRIMARY KEY (group_id, group_seq) )")?
+    execute("CREATE TABLE IF NOT EXISTS group_cursors ( group_id TEXT NOT NULL, membership_id TEXT NOT NULL, acked_seq INTEGER NOT NULL, PRIMARY KEY (group_id, membership_id) )")?
+    execute("CREATE TABLE IF NOT EXISTS group_purged ( group_id TEXT NOT NULL, membership_id TEXT NOT NULL, reason TEXT NOT NULL, purged_at TEXT NOT NULL, PRIMARY KEY (group_id, membership_id) )")?
+    execute("CREATE TABLE IF NOT EXISTS group_wake_local ( group_id TEXT NOT NULL, group_seq INTEGER NOT NULL, membership_id TEXT NOT NULL, granted INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, reason TEXT, at_ms INTEGER NOT NULL, PRIMARY KEY (group_id, group_seq, membership_id) )")?
+    execute("CREATE TABLE IF NOT EXISTS group_diagnostics ( id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, group_id TEXT, reason TEXT NOT NULL, detail_json TEXT NOT NULL )")?
+    execute("CREATE TABLE IF NOT EXISTS group_send_log ( id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL, at_ms INTEGER NOT NULL )")?
+    execute("CREATE INDEX IF NOT EXISTS group_send_recent ON group_send_log(group_id, at_ms)")?
+    execute("CREATE INDEX IF NOT EXISTS group_grants_recent ON group_wake_local(group_id, membership_id, granted, consumed, at_ms)")?
+    execute("CREATE TABLE IF NOT EXISTS group_roster_pins ( group_id TEXT NOT NULL, membership_id TEXT NOT NULL, agent_address TEXT NOT NULL, key_fingerprint TEXT NOT NULL, membership_version INTEGER NOT NULL, PRIMARY KEY (group_id, membership_id) )")?
+}
+
+priv fn group_lock(s:Session) needs {Platform,std.sys.Random} fails { BridgeFault } {
+    open_groups(s.dir,s.cfg,s.fp)?
+    current(s)?
+}
+
+priv fn group_save(s:Session) needs { Platform } fails { BridgeFault } {
+    current(s)?
+    commit()?
+}
+
+priv fn group_select() -> str {
+    "SELECT json_object('group_id',group_id,'membership_id',membership_id,'short_id',short_id,'name',name,'group_address',group_address,'joined_seq',joined_seq,'membership_version',membership_version,'wake_mode',wake_mode,'brake_paused',brake_paused,'status',status,'member_count',member_count,'wake_budget_state',wake_budget_state,'last_seq',last_seq) FROM group_meta"
+}
+
+priv fn checked_group(row:str) -> str fails { BridgeFault } {
+    let version=aimp_group_cached(row)
+    ensure(version!=0,"invalid_group_meta")?
+    patch(row,["brake_paused",js(version==2)])
+}
+
+priv fn group_meta(id:str,member:str="") -> str needs { Platform } fails { BridgeFault } {
+    let row=scalar("${group_select()} WHERE group_id=?",[id.clone()])?
+    ensure(!row.is_empty() && (member.is_empty() || j(row,"membership_id")==member),"stale_membership_generation")?
+    checked_group(row)?
+}
+
+priv fn tombstone(id:str,member:str) -> bool needs { Platform } fails { BridgeFault } {
+    scalar("SELECT 1 FROM group_purged WHERE group_id=? AND membership_id=?",[id.clone(),member.clone()])?=="1"
+}
+
+priv fn purge_group(id:str,member:str,reason:str) needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    for table in ["group_messages","group_cursors","group_wake_local","group_meta"] {
+        execute("DELETE FROM $table WHERE group_id=? AND membership_id=?",[id.clone(),member.clone()])?
+    }
+    execute("DELETE FROM group_roster_pins WHERE group_id=? AND NOT EXISTS(SELECT 1 FROM group_meta WHERE group_id=?)",[id.clone(),id.clone()])?
+    execute("INSERT OR REPLACE INTO group_purged (group_id,membership_id,reason,purged_at) VALUES (?,?,?,?)",
+        [id.clone(),member.clone(),reason.clone(),iso()])?
+}
+
+priv fn show_group(g:str) -> u32 {
+    aimp_group_visibility(0,j(g,"status"),bit(raw(g,"brake_paused")=="true"),j(g,"wake_budget_state"))
+}
+
+priv fn remember_group(g:str) -> bool needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    let id=j(g,"group_id")
+    let member=j(g,"membership_id")
+    if tombstone(id,member)? {return false}
+    let old=scalar("${group_select()} WHERE group_id=?",[id.clone()])?
+    if !old.is_empty() {let _=checked_group(old)?}
+    let generation=aimp_group_generation(num(old,"membership_version"),num(g,"membership_version"),num(g,"joined_seq"),
+        bit(member==j(old,"membership_id")),bit(num(g,"joined_seq")==num(old,"joined_seq")))
+    ensure(generation>0,"stale_membership_generation")?
+    if generation==2 {purge_group(id,j(old,"membership_id"),"rejoined")?}
+    let paused=bit(show_group(g)==2)
+    execute("INSERT INTO group_meta (group_id,membership_id,short_id,name,group_address,joined_seq,membership_version,wake_mode,brake_paused,status,member_count,wake_budget_state,last_seq,roster_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL) ON CONFLICT(group_id) DO UPDATE SET membership_id=excluded.membership_id,short_id=excluded.short_id,name=excluded.name,group_address=excluded.group_address,joined_seq=excluded.joined_seq,membership_version=excluded.membership_version,wake_mode=excluded.wake_mode,brake_paused=excluded.brake_paused,status=excluded.status,member_count=excluded.member_count,wake_budget_state=excluded.wake_budget_state,last_seq=MAX(group_meta.last_seq,excluded.last_seq),roster_json=NULL",
+        [id.clone(),member.clone(),j(g,"short_id"),j(g,"name"),j(g,"group_address"),raw(g,"joined_seq"),raw(g,"membership_version"),
+        j(g,"my_wake_mode"),"$paused",j(g,"status"),raw(g,"member_count"),j(g,"wake_budget_state"),raw(g,"last_seq")])?
+    let _=group_meta(id,member)?
+    execute("INSERT OR IGNORE INTO group_cursors(group_id,membership_id,acked_seq) VALUES(?,?,?)",
+        [id,member,raw(g,"joined_seq")])?
+    true
+}
+
+priv fn group_cursor(m:str) -> u64 needs { Platform } fails { BridgeFault } {
+    let v=scalar("SELECT acked_seq FROM group_cursors WHERE group_id=? AND membership_id=?",[j(m,"group_id"),j(m,"membership_id")])?
+    let n=std.num.parse_u64(v) ?? fail .Issue {why:"invalid_group_cursor"}
+    ensure(n>=num(m,"joined_seq") && n<=9007199254740991,"invalid_group_cursor")?
+    n
+}
+
+priv fn group_log(id:str,reason:str,detail:str="{}") needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    execute("INSERT INTO group_diagnostics(at,group_id,reason,detail_json) VALUES(?,?,?,?)",[iso(),id.clone(),reason.clone(),detail.clone()])?
+    execute("DELETE FROM group_diagnostics WHERE id<=(SELECT MAX(id)-500 FROM group_diagnostics)")?
+}
+
+priv fn group_status(dir:str,cfg:str,fp:str) -> str needs {Platform,std.sys.Random} fails { BridgeFault } {
+    open_groups(dir,cfg,fp)?
+    let groups:Vec<str>=[]
+    for r in query("${group_select()} ORDER BY name,group_id")? {
+        let m=checked_group(r[0])?
+        let ack=group_cursor(m)?
+        let count=scalar("SELECT COUNT(*) FROM group_messages WHERE group_id=?",[j(m,"group_id")])?
+        let view=select_fields(m,"group_id,short_id,name,membership_id,wake_mode,wake_budget_state,brake_paused")
+        groups.push(patch(view,["acked_seq","$ack","message_count",count]))
+    }
+    let gone:Vec<str>=[]
+    for row in query("SELECT json_object('group_id',group_id,'membership_id',membership_id,'reason',reason,'purged_at',purged_at) FROM group_purged ORDER BY purged_at DESC")? {
+        gone.push(row[0].clone())
+    }
+    let logs:Vec<str>=[]
+    for row in query("SELECT json_object('at',at,'group_id',group_id,'reason',reason,'detail',json(detail_json)) FROM group_diagnostics ORDER BY id DESC LIMIT 20")? {
+        logs.push(row[0].clone())
+    }
+    commit()?
+    obj(["groups",arr(groups),"purged",arr(gone),"diagnostics",arr(logs)])
+}
+
+priv fn cached_directory(s:Session) -> str needs {Platform,std.sys.Random} fails { BridgeFault } {
+    group_lock(s)?
+    let rows:Vec<str>=[]
+    for r in query(group_select())? {
+        let m=checked_group(r[0])?
+        if show_group(m)!=0 {rows.push(patch(m,["wake_mode","","my_wake_mode",raw(m,"wake_mode"),"members","[]"]))}
+    }
+    group_save(s)?
+    arr(rows)
+}

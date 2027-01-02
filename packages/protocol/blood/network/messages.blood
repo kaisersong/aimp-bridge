@@ -1,0 +1,176 @@
+namespace aimp
+
+@export("aimp_address_status") pub fn aimp_address_status(input: [u8]) -> u32 {
+    if input.len() > 4096 { return 0 }
+    address_status(std.text.from_utf8_slice(input) ?? return 0)
+}
+
+@export("aimp_label") pub fn aimp_label(input: [u8], agent: u32, allow_reserved: u32) -> u32 { wire_label(input,agent,allow_reserved) }
+
+priv fn wire_label(input: [u8], agent: u32, allow_reserved: u32) -> u32 {
+    if agent > 1 || allow_reserved > 1 || input.len() > form_size(6) { return 0 }
+    let s = std.text.from_utf8_slice(input) ?? return 0
+    if !label(s,agent == 1) || (allow_reserved == 0 && reserved(s)) { return 0 }
+    1
+}
+
+// The ordinal of a line is the one-based classification. Empty lines
+// reserve an ordinal without granting any matching input.
+priv fn vocabulary(kind: u32) -> str {
+    if kind == 0 { return "l1,read_only_qa\nl2,collaborative_proposal\nl3,approval_gated_exec" }
+    if kind == 1 { return "chat,inform,clarify,progress\npropose,counter,deliver,review\n\napprove" }
+    ""
+}
+
+priv fn word_code(kind: u32, term: str, fallback: u32) -> u32 {
+    if term.is_empty() || term.len() > 32 { return fallback }
+    let code: u32 = 0
+    for row in vocabulary(kind).split("\n") {
+        code += 1
+        for item in row.split(",") { if item == term { return code } }
+    }
+    fallback
+}
+
+// Offline enumeration for frequently encountered public constants. Unknown
+// strings still go directly to the guest and are never added to a cache.
+@export("aimp_vocabulary") pub fn aimp_vocabulary(kind: u32, mut dst: [u8]) -> u32 {
+    emit_text(vocabulary(kind),mut dst)
+}
+
+@export("aimp_tier") pub fn aimp_tier(input: [u8]) -> u32 {
+    word_code(0,std.text.from_utf8_slice(input) ?? return 0,0)
+}
+
+@export("aimp_speech") pub fn aimp_speech(input: [u8]) -> u32 {
+    word_code(1,std.text.from_utf8_slice(input) ?? return 0,3)
+}
+
+@export("aimp_forged_domain") pub fn aimp_forged_domain(input: [u8]) -> u32 {
+    let s = std.text.from_utf8_slice(input) ?? return 1
+    if s.contains("approval") { return 1 }
+    0
+}
+
+// Inbound discussion-only handling is deliberately narrower than outbound
+// classification. Labels never convey operator privileges.
+@export("aimp_inbound") pub fn aimp_inbound(input: [u8], payload: u32, task: u32, token: u32, principal: u32) -> u32 {
+    let act = std.text.from_utf8_slice(input) ?? return 31
+    if payload > 1 || task > 1 || token > 1 || principal > 1 { return 31 }
+    let effects: u32 = if act == "chat" || act == "inform" { 0 } else { 1 }
+    effects + 2*payload + 4*task + 8*token + 16*principal
+}
+
+@export("aimp_wake_event") pub fn aimp_wake_event(ticket: [u8], envelope: [u8], queued: u64, issued: u64, expires: u64, now: u64) -> u32 {
+    let e = std.text.from_utf8_slice(ticket) ?? return 0
+    let m = std.text.from_utf8_slice(envelope) ?? return 0
+    if wake_event(e,m,queued,issued,expires,now) { return 1 }
+    0
+}
+
+priv fn wake_event(e: str, m: str, queued: u64, issued: u64, expires: u64, now: u64) -> bool {
+    if e.len() != 37 || m.len() != 30 { return false }
+    if queued < 1_000_000_000_000 || queued >= 10_000_000_000_000 || queued > issued ||
+        issued >= expires || now >= expires || issued > now+15_000 || expires > queued+wake_lifetime() { return false }
+    if !e.starts_with("wake_") || !lower_hex(e[5..37]) || !m.starts_with("msg_$queued") { return false }
+    if m.byte(17) != 95 || !lower_hex(m[18..30]) { return false }
+    true
+}
+
+// Direct ingress and group ingress intentionally have different failure
+// precedence. Replaying an inbox skips only the direct past-skew bound.
+@export("aimp_clock") pub fn aimp_clock(kind: u32, sent: f64, expires: f64, now: f64, ahead: f64, bound: f64) -> u32 {
+    decide_clock(kind, sent, expires, now, ahead, bound)
+}
+
+priv fn decide_clock(kind: u32, sent: f64, expires: f64, now: f64, ahead: f64, bound: f64) -> u32 {
+    if kind > 2 { return 0 }
+    if !(sent <= 8640000000000000.0 && sent >= -8640000000000000.0 &&
+        expires <= 8640000000000000.0 && expires >= -8640000000000000.0 &&
+        now <= 9007199254740991.0 && now >= -9007199254740991.0) { return 2 }
+    if expires <= sent { return 3 }
+    if kind != 2 && now > expires { return 4 }
+    if sent - now > ahead { return 5 }
+    if kind == 0 && now - sent > bound { return 6 }
+    if kind == 2 && expires - sent > bound { return 7 }
+    if now > expires { return 4 }
+    1
+}
+
+@export("aimp_group_id") pub fn aimp_group_id(input: [u8], short: u32) -> u32 {
+    let s = std.text.from_utf8_slice(input) ?? return 0
+    if short == 0 && full_group_id(s) { return 1 }
+    if short == 1 && short_group(s) { return 1 }
+    0
+}
+
+@export("aimp_mention") pub fn aimp_mention(input: [u8]) -> u32 {
+    let s = std.text.from_utf8_slice(input) ?? return 0
+    mention_kind(s)
+}
+
+priv fn full_group_id(s: str) -> bool {
+    s.len() == 36 && s.starts_with("grp_") && lower_hex(s[4..36])
+}
+
+priv fn mention_kind(s: str) -> u32 {
+    if s.is_empty() { return 0 }
+    let with_at = s.starts_with("@")
+    let name = if with_at { s[1..s.len()].clone() } else { s.clone() }
+    if name == "all" || name == "everyone" || name == "here" ||
+        name == "@all" || name == "@everyone" || name == "@here" { return 3 }
+    if with_at { return 2 }
+    1
+}
+
+// Lengths are in decoded bytes. Verification of the digest stays in WebCrypto.
+@export("aimp_inline_size") pub fn aimp_inline_size(size: u32, total: u32) -> u32 {
+    if size > envelope_limit() { return 2 }
+    if total > envelope_limit() - size { return 3 }
+    1
+}
+
+// Return the set of invalid fields in the canonical schema order.
+@export("aimp_approval") pub fn aimp_approval(fields: u32, action: [u8], undo: [u8]) -> u32 {
+    let a = std.text.from_utf8_slice(action) ?? ""
+    let u = std.text.from_utf8_slice(undo) ?? ""
+    approval_mask(fields,a,u)
+}
+
+priv fn approval_mask(fields: u32, a: str, u: str) -> u32 {
+    let ok = fields & 475
+    if a == "read" || a == "write" || a == "execute" || a == "send" || a == "pay" { ok += 4 }
+    if u == "reversible" || u == "costly-reversible" || u == "irreversible" { ok += 32 }
+    511 - ok
+}
+
+// A valid address is ASCII. Pack the two offsets for a zero-copy view in
+// both JS and native hosts, returning the original error code on failure.
+@export("aimp_address_parts") pub fn aimp_address_parts(input: [u8], units: u32) -> u32 {
+    if units == 0 || units > 254 || input.len() > 4096 { return 7 }
+    let s = std.text.from_utf8_slice(input) ?? return 2
+    let status = address_status(s)
+    if status != 1 { return status }
+    let at = std.bytes.find_byte(s,0,s.len(),64)
+    let dot = std.bytes.find_byte(s,at+1,s.len(),46)
+    1 + (at.to_u32() << 8) + (dot.to_u32() << 16)
+}
+
+// The raw URI is retained for diagnostics. Return an ECMAScript string
+// offset even for malformed non-ASCII host names. Only the scheme folds.
+@export("aimp_address_uri") pub fn aimp_address_uri(input: [u8]) -> u32 {
+    let s = std.text.from_utf8_slice(input) ?? return 1
+    if s.len() < 8 { return 1 }
+    for i in 0..8 { if s.byte(i) >= 128 { return 1 } }
+    if std.text.ascii_lower_str(s[0..8].clone()) != "agent://" { return 1 }
+    let slash = std.bytes.find_byte(s,8,s.len(),47)
+    if slash <= 8 || slash == s.len() || s[slash+1..s.len()].contains("/") { return 2 }
+    utf16_size(s[0..slash])
+}
+
+@export("aimp_same_owner") pub fn aimp_same_owner(left: [u8], right: [u8]) -> u32 {
+    let a = parse_address(std.text.from_utf8_slice(left) ?? return 0) ?? return 0
+    let b = parse_address(std.text.from_utf8_slice(right) ?? return 0) ?? return 0
+    if a.handle == b.handle && a.domain == b.domain { return 1 }
+    0
+}

@@ -1,0 +1,21 @@
+{
+  "tier": {
+    "l1": 1,
+    "read_only_qa": 1,
+    "l2": 2,
+    "collaborative_proposal": 2,
+    "l3": 3,
+    "approval_gated_exec": 3
+  },
+  "speech": {
+    "chat": 1,
+    "inform": 1,
+    "clarify": 1,
+    "progress": 1,
+    "propose": 2,
+    "counter": 2,
+    "deliver": 2,
+    "review": 2,
+    "approve": 4
+  }
+}

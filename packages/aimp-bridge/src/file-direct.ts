@@ -1,6 +1,7 @@
 import { Agent, createServer, request, type Server } from "node:https";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { BlockList, connect, isIP } from "node:net";
+import { fileProfile, bloodNumber, bloodReal, bloodText } from "@aimp-relay/protocol";
+import { SocketAddress, connect, isIP } from "node:net";
 import { connect as secure, type TLSSocket } from "node:tls";
 import { once } from "node:events";
 
@@ -11,30 +12,28 @@ type Listener = {
   handle: (action: Action, header: string, data: Buffer, remoteAddress: string) => Promise<string>;
 };
 
-const MAX_META = 16 * 1024;
-const MAX_FILE = 32 * 1024 * 1024;
+const MAX_FILE = fileProfile.file;
 const PREFIX = "/aimp-file/v1/";
-const deniedCodes = new Set(["denied", "identity_mismatch", "integrity_failed", "expired", "unsupported",
-  "quota", "auth_unavailable", "unconfigured"]);
-function safeCode(value: string) { return deniedCodes.has(value) ? value : "unknown"; }
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const permitted = new BlockList();
-permitted.addSubnet("127.0.0.0", 8);
-permitted.addSubnet("10.0.0.0", 8);
-permitted.addSubnet("172.16.0.0", 12);
-permitted.addSubnet("192.168.0.0", 16);
-permitted.addSubnet("100.64.0.0", 10);
-permitted.addAddress("::1", "ipv6");
-permitted.addSubnet("fd7a:115c:a1e0::", 48, "ipv6");
-function allowed(ip: string) {
-  const family = isIP(ip);
-  return !!family && !ip.includes("%") && !(family === 6 && ip.includes(".")) &&
-    permitted.check(ip, family === 4 ? "ipv4" : "ipv6");
+const unsigned=(n:number)=>Number.isSafeInteger(n) && n>=0 && n<=0xffffffff?n:0xffffffff;
+function ioError(stage:number,aborted:boolean,error:unknown) {
+  const code=(error as NodeJS.ErrnoException)?.code;
+  const msg=error instanceof Error?error.message:"";
+  return bloodText("file_io_error",32,stage,Number(aborted),
+    typeof code==="string" && /^[A-Z_]{1,32}$/.test(code)?code:"",
+    /^[a-z_]{1,32}$/.test(msg)?msg:"");
 }
-
-function length(value: string | string[] | undefined, max: number) {
-  if (typeof value !== "string" || !/^[1-9]\d{0,7}$/.test(value) || Number(value) > max) throw Error("integrity_failed");
-  return Number(value);
+function address(ip:string) {
+  const family=isIP(ip);
+  if(!family || ip.includes("%") || (family===6 && ip.includes(".")))return 0;
+  const host=family===6 ? new SocketAddress({family:"ipv6",address:ip}).address : ip;
+  return bloodNumber("socket_class",host,family);
+}
+function frame(action:Action|"reply", header:unknown, length:unknown, limit:number=MAX_FILE) {
+  const raw=(v:unknown)=>typeof v==="string" && v.length<=8?v:"";
+  const result=bloodNumber("file_frame",action,raw(header),raw(length),limit);
+  if(!result)throw Error("integrity_failed");
+  return result;
 }
 
 async function read(message: IncomingMessage, size: number) {
@@ -50,7 +49,7 @@ async function read(message: IncomingMessage, size: number) {
 
 function write(response: ServerResponse, status: number, text: string) {
   const size = Buffer.byteLength(text);
-  if (!size || size > MAX_META) throw Error("integrity_failed");
+  frame("reply","",String(size));
   response.writeHead(status, {
     "Content-Type": "application/octet-stream", "Content-Length": size, "Cache-Control": "no-store", Connection: "close",
   });
@@ -58,29 +57,29 @@ function write(response: ServerResponse, status: number, text: string) {
 }
 
 export async function listenDirect({ host, port, key, cert, handle, maxFileBytes = MAX_FILE }: Listener): Promise<Server> {
-  if (!allowed(host) || !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1 || maxFileBytes > MAX_FILE) throw Error("unconfigured");
+  if (!bloodNumber("file_listen",address(host),unsigned(port),unsigned(maxFileBytes))) throw Error("unconfigured");
   let active = 0;
   const server = createServer({
     key, cert, minVersion: "TLSv1.3", handshakeTimeout: 5000, maxHeaderSize: 4096,
-    headersTimeout: 5000, requestTimeout: 60000, connectionsCheckingInterval: 1000,
+    headersTimeout: 5000, requestTimeout: fileProfile.request, connectionsCheckingInterval: 1000,
   }, async (req, res) => {
     if (active >= 4) return write(res, 429, "quota");
     active++;
     try {
       const remote = req.socket.remoteAddress;
-      if (!remote || !allowed(remote) || req.method !== "POST" || !req.url?.startsWith(PREFIX) ||
-          req.headers["transfer-encoding"] || req.headers["content-encoding"]) throw Error("denied");
-      const action = req.url.slice(PREFIX.length);
-      if (action !== "probe" && action !== "put" && action !== "status") throw Error("unsupported");
-      const headerSize = length(req.headers["x-aimp-header-bytes"], MAX_META);
-      const size = length(req.headers["content-length"], headerSize + maxFileBytes);
-      if (size < headerSize || (action !== "put" && size !== headerSize)) throw Error("integrity_failed");
+      const verdict=bloodNumber("file_request",address(remote??""),req.method??"",req.url??"",
+        Number(req.headers["transfer-encoding"]!==undefined || req.headers["content-encoding"]!==undefined));
+      const action=([null,"probe","put","status"] as const)[verdict];
+      if(!action || !remote)throw Error(verdict===5?"unsupported":"denied");
+      const total=req.headers["content-length"];
+      const headerSize=frame(action,req.headers["x-aimp-header-bytes"],total,maxFileBytes);
+      const size=Number(total);
       const body = await read(req, size);
       const header = utf8.decode(body.subarray(0, headerSize));
       const result = await handle(action, header, body.subarray(headerSize), remote);
       write(res, 200, result);
     } catch (error) {
-      if (!res.destroyed && !res.headersSent) write(res, 403, safeCode(error instanceof Error ? error.message : ""));
+      if (!res.destroyed && !res.headersSent) write(res, 403, ioError(3,false,error));
     } finally {
       active--;
     }
@@ -107,9 +106,9 @@ function exchange(socket: TLSSocket, target: DirectTarget, action: Action, meta:
       },
     }, async res => {
       try {
-        const size = length(res.headers["content-length"], MAX_META);
+        const size=frame("reply","",res.headers["content-length"]);
         const result = utf8.decode(await read(res, size));
-        if (res.statusCode !== 200) reject(Error(safeCode(result)));
+        if (res.statusCode !== 200) reject(Error(ioError(3,false,Error(result))));
         else resolve(result);
       } catch { reject(Error("integrity_failed")); }
     });
@@ -119,14 +118,19 @@ function exchange(socket: TLSSocket, target: DirectTarget, action: Action, meta:
   }).finally(() => agent.destroy());
 }
 
-export async function directRequest(target: DirectTarget, action: Action, header: string, data: Buffer, signal: AbortSignal): Promise<string> {
-  if (!allowed(target.host) || !allowed(target.localAddress) || isIP(target.host) !== isIP(target.localAddress)
-    || !Number.isInteger(target.port) || target.port < 1 || target.port > 65535) throw Error("unconfigured");
-  if (!/^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(target.fingerprint)) throw Error("identity_mismatch");
-  if (!["probe", "put", "status"].includes(action) || !header || Buffer.byteLength(header) > MAX_META ||
-      data.length > MAX_FILE || (action !== "put" && data.length)) throw Error("integrity_failed");
+export async function directRequest(input: DirectTarget, action: Action, header: string, data: Buffer,
+  signal: AbortSignal, beforeWrite?:()=>void): Promise<string> {
+  const target={...input};
+  const valid=typeof target.fingerprint==="string" && /^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(target.fingerprint);
+  const channel=bloodNumber("file_channel",address(target.host),address(target.localAddress),
+    Number(isIP(target.host)===isIP(target.localAddress)),unsigned(target.port),Number(valid));
+  if(channel!==1)throw Error(channel===2?"identity_mismatch":"unconfigured");
+  const meta=Buffer.byteLength(header);
+  // "reply" is an internal size check and must never select an HTTP request.
+  if(typeof action!=="string" || (action as string)==="reply")throw Error("integrity_failed");
+  frame(action,String(meta),String(meta+data.length));
 
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(90000)]);
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(fileProfile.direct)]);
   if (deadline.aborted) throw Error("timeout");
   // Cancel the wait and destroy in finally. Aborting the raw socket itself
   // after TLS has taken it over can emit a second, unhandled ABORT_ERR.
@@ -140,19 +144,14 @@ export async function directRequest(target: DirectTarget, action: Action, header
     tls = secure({ socket: tcp, minVersion: "TLSv1.3", rejectUnauthorized: false });
     await once(tls, "secureConnect", { signal: deadline });
     const cert = tls.getPeerX509Certificate();
-    if (!cert || cert.fingerprint256 !== target.fingerprint ||
-        !(Date.parse(cert.validFrom) <= Date.now() && Date.now() < Date.parse(cert.validTo))) {
+    if (!cert || !bloodNumber("file_pinned",Number(cert.fingerprint256===target.fingerprint),
+        bloodReal(Date.parse(cert.validFrom)),bloodReal(Date.parse(cert.validTo)),bloodReal(Date.now())))
       throw Error("identity_mismatch");
-    }
     pinned = true;
+    beforeWrite?.();
     return await exchange(tls, target, action, Buffer.from(header), data, deadline);
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (deadline.aborted || code === "ETIMEDOUT") throw Error(tls && !pinned ? "handshake_timeout" : "timeout");
-    if (!tls && code === "ECONNREFUSED") throw Error("refused");
-    if (!tls && ["ENETUNREACH", "EHOSTUNREACH", "ENETDOWN", "EADDRNOTAVAIL"].includes(code ?? "")) throw Error("unreachable");
-    if (tls && !pinned) throw Error("identity_mismatch");
-    throw Error(safeCode(error instanceof Error ? error.message : ""));
+    throw Error(ioError(pinned?2:tls?1:0,deadline.aborted,error));
   } finally {
     tls?.destroy();
     tcp.destroy();

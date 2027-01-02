@@ -1,0 +1,77 @@
+namespace aimp
+
+// The private journal binds a signed proposal to one local consumer.
+// 0 blocked, 1 waiting, 2 ready, 3 unavailable, 4 timed out.
+@export("aimp_hook_progress") pub fn aimp_hook_progress(state: [u8], scope: u32, proof: u32, answer: u32, blocked: u32, now: f64, deadline: f64) -> u32 {
+    let value = std.text.from_utf8_slice(state) ?? return 0
+    if scope != 1 || proof != 1 { return 0 }
+    if value == "answered" && answer == 1 { return 2 }
+    if value != "queued" && value != "taken" { return 0 }
+    if blocked != 0 { return 3 }
+    if !(now < deadline) { return 4 }
+    1
+}
+
+// Return a relative claim deadline, bounded by both the signed message
+// expiry and the service grant. A zero duration never opens a new claim.
+@export("aimp_hook_admit") pub fn aimp_hook_admit(verb: [u8], letter: u32, sender: u32, desktop: u32, reference: u32, now: f64, expires: f64, until: f64) -> u32 {
+    let act = std.text.from_utf8_slice(verb) ?? return 0
+    if act != "propose" || letter != 1 || sender != 1 || desktop > 1 || (desktop == 1 && reference != 1) { return 0 }
+    if !(now < expires && now < until) { return 0 }
+    let end = now+1800000.0
+    if expires < end { end = expires }
+    if until < end { end = until }
+    (end-now).to_u32()
+}
+
+// One transition table for native commands and desktop MCP. The adapter
+// performs an atomic compare-and-set with the expected state and proof.
+@export("aimp_hook_action") pub fn aimp_hook_action(cmd: [u8], count: u32, options: [u8], sender: u32) -> u32 {
+    let action = std.text.from_utf8_slice(cmd) ?? return 0
+    let fields = std.text.from_utf8_slice(options) ?? return 0
+    if sender != 1 || (fields != "from" && fields != "data-dir,from") { return 0 }
+    if count == 1 && action == "pending" { return 1 }
+    if count == 2 && action == "take" { return 2 }
+    if count == 2 && action == "answer" { return 3 }
+    0
+}
+
+@export("aimp_hook_claim") pub fn aimp_hook_claim(action: u32, state: [u8], scope: u32, now: f64, deadline: f64) -> u32 {
+    let status = std.text.from_utf8_slice(state) ?? return 0
+    if scope != 1 || !(now < deadline) { return 0 }
+    if action == 2 && status == "queued" { return 1 }
+    if action == 3 && status == "taken" { return 2 }
+    0
+}
+
+@export("aimp_hook_inbox") pub fn aimp_hook_inbox(matches: u32, verb: [u8], letter: u32, now: f64, expires: f64, sent: f64, since: f64) -> u32 {
+    let act = std.text.from_utf8_slice(verb) ?? return 0
+    if matches == 1 && act == "propose" && letter == 1 && now < expires && sent >= since { return 1 }
+    0
+}
+
+priv fn desktop_ticket(ticket: str) -> bool {
+    ticket.len() == 26 && ticket.starts_with("d_") && lower_hex(ticket[2..26])
+}
+
+@export("aimp_hook_ticket") pub fn aimp_hook_ticket(input: [u8]) -> u32 {
+    let ticket = std.text.from_utf8_slice(input) ?? return 0
+    if desktop_ticket(ticket) { return 1 }
+    0
+}
+
+@export("aimp_hook_tool") pub fn aimp_hook_tool(tool: [u8], keys: [u8], id: [u8]) -> u32 {
+    let name = std.text.from_utf8_slice(tool) ?? return 0
+    let fields = std.text.from_utf8_slice(keys) ?? return 0
+    let ticket = std.text.from_utf8_slice(id) ?? return 0
+    if !desktop_ticket(ticket) { return 0 }
+    if name == "aimp_inbox" && fields == "task_id" { return 1 }
+    if name == "aimp_send" && fields == "act,body,task_id,to" { return 2 }
+    0
+}
+
+@export("aimp_hook_answer") pub fn aimp_hook_answer(verb: [u8], sender: u32, units: u32) -> u32 {
+    let act = std.text.from_utf8_slice(verb) ?? return 0
+    if sender == 1 && act == "deliver" && units >= 1 && units <= 4000 { return 1 }
+    0
+}

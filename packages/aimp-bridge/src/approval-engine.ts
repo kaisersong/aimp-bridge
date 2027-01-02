@@ -1,4 +1,5 @@
 import {
+  approvalSchema, bloodNumber, bloodReal,
   computeApprovalObjectHash,
   randomHex,
   validateApprovalObject,
@@ -29,29 +30,35 @@ export async function draftApprovalCard(
     throw new Error(`Invalid 9-field ApprovalObject: ${checked.errors.join("; ")}`);
   }
 
-  const objectHash = await computeApprovalObjectHash(checked.value);
+  const approvalObject = checked.value;
+  const triggerSource = structuredClone(input.triggerSource ?? {});
+  const {ttlSeconds=approvalSchema.defaultSeconds}=input;
+  const ttlMs=typeof ttlSeconds==="number"?ttlSeconds*1000:NaN;
+  const objectHash = await computeApprovalObjectHash(approvalObject);
   const nowMs = Date.now();
-  const ttlMs = (input.ttlSeconds ?? 300) * 1000;
+  if(!bloodNumber("approval_lifetime",bloodReal(nowMs),bloodReal(ttlMs)))throw Error("invalid_approval_lifetime");
 
   const card: StoredApprovalCard = {
     id: `apr_${randomHex(8)}`,
-    approvalObject: structuredClone(checked.value),
+    approvalObject,
     objectHash,
-    triggerSource: input.triggerSource ?? {},
+    triggerSource,
     status: "pending",
     createdAt: new Date(nowMs).toISOString(),
     expiresAt: new Date(nowMs + ttlMs).toISOString(),
   };
 
-  const cards = store.loadApprovals();
-  cards.push(card);
-  store.saveApprovals(cards);
-  return card;
+  return store.updateApprovals(cards => {
+    cards.push(card);
+    return card;
+  });
 }
 
 export interface ExecuteApprovalOptions {
   isInteractiveTty: boolean;
   confirmedByHuman: boolean;
+  /** Exact local record displayed for this confirmation, when the TTY is separate. */
+  displayedCard?: StoredApprovalCard;
   nowMs?: number;
 }
 
@@ -73,46 +80,40 @@ export async function consumeApprovalCard(
   approvalId: string,
   opts: ExecuteApprovalOptions,
 ): Promise<ExecuteApprovalResult> {
-  if (!opts.isInteractiveTty) {
-    throw new NonInteractiveTtyError();
-  }
-  if (!opts.confirmedByHuman) {
-    throw new Error("Approval not confirmed by human operator");
-  }
-
-  const cards = store.loadApprovals();
-  const idx = cards.findIndex((c) => c.id === approvalId);
-  if (idx < 0) {
-    throw new Error(`Approval card not found: ${approvalId}`);
-  }
-  const card = cards[idx]!;
-  if (card.status !== "pending") {
-    throw new Error(`Approval card ${approvalId} is not pending (status=${card.status}); single-use consumption enforced`);
-  }
-
-  const nowMs = opts.nowMs ?? Date.now();
-  if (nowMs > Date.parse(card.expiresAt)) {
-    throw new Error(`Approval card ${approvalId} has expired`);
-  }
-
-  // Recompute 9-field hash before execution
-  const hashMatches = await verifyApprovalObjectHash(card.approvalObject, card.objectHash);
-  if (!hashMatches) {
-    throw new Error(`Approval object hash mismatch for ${approvalId}; possible tampering detected`);
+  const operator = bloodNumber("approval_operator",
+    Number(opts.isInteractiveTty === true), Number(opts.confirmedByHuman === true));
+  if (operator === 1) throw new NonInteractiveTtyError();
+  if (operator !== 0) throw Error("Approval not confirmed by human operator");
+  const { nowMs, displayedCard } = opts;
+  function check(cards: StoredApprovalCard[], expected: string | undefined, verified?: boolean) {
+    const matches = cards.filter(c => c.id === approvalId);
+    const card = matches[0];
+    const at = nowMs ?? Date.now();
+    const decision = bloodNumber("approval_use", matches.length,
+      typeof card?.status === "string" ? card.status : "", Number(card?.consumedAt === undefined),
+      bloodReal(Date.parse(card?.createdAt ?? "")), bloodReal(Date.parse(card?.expiresAt ?? "")),
+      bloodReal(at), Number(expected === undefined || expected === JSON.stringify(card)),
+      Number(verified !== undefined), Number(verified === true));
+    if (decision === 3) throw Error("Approval card not found: " + approvalId);
+    if (decision === 4) throw Error("Approval card " + approvalId + " is not uniquely pending; single-use consumption enforced");
+    if (decision === 5) throw Error("Approval card " + approvalId + " has expired or has an invalid lifetime");
+    if (decision === 6) throw Error("Approval card " + approvalId + " changed after confirmation");
+    if (!card || decision !== (verified === undefined ? 1 : 2)) {
+      throw Error("Approval object hash mismatch for " + approvalId + "; possible tampering detected");
+    }
+    return { card, at };
   }
 
-  const consumedAt = new Date(nowMs).toISOString();
-  cards[idx] = {
-    ...card,
-    status: "approved",
-    consumedAt,
-  };
-  store.saveApprovals(cards);
-
-  return {
-    ok: true,
-    id: card.id,
-    objectHash: card.objectHash,
-    consumedAt,
-  };
+  const { card } = check(store.loadApprovals(), JSON.stringify(displayedCard));
+  const snapshot = JSON.stringify(card);
+  const verified = await verifyApprovalObjectHash(card.approvalObject, card.objectHash);
+  // No database or file lock spans an await. Re-read the whole list to
+  // preserve other decisions made while the digest was being verified.
+  const approved = store.updateApprovals(cards => {
+    const current = check(cards, snapshot, verified);
+    current.card.status = "approved";
+    current.card.consumedAt = new Date(current.at).toISOString();
+    return current.card;
+  });
+  return { ok:true, id:approved.id, objectHash:approved.objectHash, consumedAt:approved.consumedAt! };
 }

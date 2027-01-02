@@ -1,0 +1,108 @@
+namespace aimp
+
+// The X.509 parser and SPKI serialization stay with the platform. Nothing
+// here depends on the formatting of a PEM envelope. The original invitation
+// and our own certificate must still match byte for byte.
+@export("aimp_exchange_keys") pub fn aimp_exchange_keys(input: [u8], member: [u8], shape: [u8], own: u32, owner: u32) -> u32 {
+    if own != 1 || owner != 1 || (std.text.from_utf8_slice(shape) ?? return 0) != "a,b,k" ||
+        party(std.text.from_utf8_slice(member) ?? return 0) > 2 { return 0 }
+    let doc = strict(input) ?? return 0
+    let keys = doc.root()
+    if object_size(keys) != 3 { return 0 }
+    let unique = Set.new<str>()
+    for role in "k,a,b".split(",") {
+        let key = field(keys,role)
+        if !full_hash(key) || !unique.insert(key) { return 0 }
+    }
+    1
+}
+
+priv fn artifact_name(slot: str, kind: str) -> Option<str> {
+    if !cli_in(kind,"csv,png,txt,md,json") { return .None }
+    if slot == "k" { return .Some("资料-K.$kind") }
+    if slot == "a" { return .Some("资料-A.$kind") }
+    if slot == "b" { return .Some("资料-B.$kind") }
+    .None
+}
+
+@export("aimp_artifact_name") pub fn aimp_artifact_name(member: [u8], ext: [u8], mut dst: [u8]) -> u32 {
+    let role = std.text.from_utf8_slice(member) ?? return 0
+    let kind = std.text.from_utf8_slice(ext) ?? return 0
+    emit_text(artifact_name(role,kind) ?? return 0,mut dst)
+}
+
+priv fn artifact_metadata(row: std.json.DocNode) -> bool {
+    if !row.is_object() || object_size(row) != 3 || !file_name(field(row,"name")) ||
+        !full_hash(field(row,"sha256")) { return false }
+    let size = host_time(row,"size") ?? return false
+    size > 0 && size <= 1_048_576
+}
+
+// No file contents or cards are needed to check the entire agreed list.
+@export("aimp_exchange_materials") pub fn aimp_exchange_materials(member: [u8], input: [u8]) -> u32 {
+    let role = std.text.from_utf8_slice(member) ?? return 0
+    if party(role) > 2 { return 0 }
+    let doc = strict(input) ?? return 0
+    let formats = doc.root().get("formats") ?? return 0
+    let material = doc.root().get("material") ?? return 0
+    if !material.is_object() || object_size(material) != (exchange_set(formats,"csv,png,txt,md,json") ?? return 0) { return 0 }
+    let it = formats.elems()
+    loop {
+        let .Some(item) = it.next(formats) else { break }
+        let kind = item.as_str() ?? return 0
+        let row = material.get(kind) ?? return 0
+        if !artifact_metadata(row) || field(row,"name") != (artifact_name(role,kind) ?? return 0) { return 0 }
+    }
+    1
+}
+
+// X.509 decoding is platform-specific. Admission through the end of the
+// original task, including the allowed clock skew, is shared policy.
+@export("aimp_exchange_certificate") pub fn aimp_exchange_certificate(kind: [u8], bits: u32, start: f64, end: f64, now: f64, until: f64) -> u32 {
+    if (std.text.from_utf8_slice(kind) ?? return 0) == "rsa" && bits == 3072 &&
+        start <= now+60000.0 && start < end && until >= 0.0 && end >= until { return 1 }
+    0
+}
+
+// Check every announcement from one sender before the receiver starts
+// pulling any of its R2 objects or promotes a direct transfer to stored.
+// Repeats may only describe the same transfer on the same ticket.
+@export("aimp_exchange_batch") pub fn aimp_exchange_batch(input: [u8], start: u64) -> u32 {
+    let doc = strict(input) ?? return 0
+    let frame = doc.root()
+    let packets = frame.get("packets") ?? return 0
+    let expected = frame.get("expected") ?? return 0
+    let admitted = frame.get("admitted") ?? return 0
+    if !expected.is_array() || !packets.is_array() || !admitted.is_object() ||
+        expected.len() != packets.len() || packets.len() > 15 { return 0 }
+    let ids = Set.new<str>()
+    let messages = Set.new<str>()
+    let tickets = Set.new<str>()
+    let envelopes = packets.elems()
+    let schedule = expected.elems()
+    loop {
+        let .Some(row) = schedule.next(expected) else { break }
+        let packet = envelopes.next(packets) ?? return 0
+        let source = field(row,"from")
+        let target = field(row,"to")
+        let ext = field(row,"kind")
+        let path = field(row,"route")
+        let ticket = "$source-$target-$path-$ext"
+        let fields: u32 = if path == "r2" { 3 } else { 2 }
+        if !packet.is_object() || object_size(packet) != fields || packet.get("path") is .None ||
+            party(source) > 2 || party(target) > 2 || source == target || !tickets.insert(ticket.clone()) { return 0 }
+        if !valid_manifest(packet,path,ext,field(row,"card"),start) { return 2 }
+        let intent = packet.get("intent") ?? return 2
+        let material = row.get("material") ?? return 3
+        if !matches_artifact(intent,material) || field(intent,"name") != (artifact_name(source,ext) ?? return 3) { return 3 }
+        let id = field(intent,"id")
+        if !ids.insert(id.clone()) || (path == "r2" && !messages.insert(field(packet,"messageId"))) ||
+            !bool_field(row,"consistent") { return 4 }
+        let saved = admitted.fields()
+        loop {
+            let .Some(entry) = saved.next(admitted) else { break }
+            if (entry.key_str() == ticket) != ((entry.value.as_str() ?? return 4) == id) { return 4 }
+        }
+    }
+    1
+}

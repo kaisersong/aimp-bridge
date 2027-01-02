@@ -3,6 +3,7 @@
  * are wrapped as peer / auto_execute=false (INV-06 / GRL-14).
  */
 
+import { scanRows } from "./group-cursor.ts";
 import { wrapUntrustedPeer } from "./security.ts";
 import type { StoredGroupMessage, StoredGroupMeta } from "./group-store.ts";
 
@@ -58,16 +59,9 @@ export function contiguousMessages(
   joinedSeq: number,
   ackedSeq: number,
 ): { visible: StoredGroupMessage[]; gap_at: number | null } {
-  const bySeq = new Map(messages.map((m) => [m.group_seq, m]));
-  const visible: StoredGroupMessage[] = [];
-  let seq = joinedSeq + 1;
-  const max = messages.reduce((n, m) => Math.max(n, m.group_seq), joinedSeq);
-  while (seq <= max) {
-    const hit = bySeq.get(seq);
-    if (!hit) return { visible, gap_at: seq };
-    visible.push(hit);
-    seq += 1;
-  }
+  const ordered = [...new Map(messages.map(m => [m.group_seq, m])).values()]
+    .filter(m => m.group_seq > joinedSeq).sort((a, b) => a.group_seq - b.group_seq);
+  const { through, gap_at } = scanRows(joinedSeq, ordered);
   void ackedSeq;
-  return { visible, gap_at: null };
+  return { visible: ordered.slice(0, through - joinedSeq), gap_at };
 }

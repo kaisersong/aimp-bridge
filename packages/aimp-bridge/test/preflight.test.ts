@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { generateEd25519KeyPair, verifyHttpRequest } from "@aimp-relay/protocol";
-import { formatPreflight, runPreflight } from "../src/preflight.ts";
+import { formatPreflight, runPreflight, taskGate } from "../src/preflight.ts";
 import { handleMcpRequest } from "../src/mcp-server.ts";
 import { permissions } from "../src/permissions.ts";
 import { AimpBridgeClient } from "../src/client.ts";
@@ -285,4 +285,42 @@ it("the local requester confirms the exact two addresses and keeps the higher pr
   await expect(permissions(client,"alice",args,"review",async()=>{store.saveConfig({...cfg,deviceId:"switched"});return "";}))
     .rejects.toThrow("enrollment_changed");
   expect(request).toHaveBeenCalledTimes(3);
+});
+
+it("pins the effective Relay even when an explicit URL masks another environment", async()=>{
+  const client=new AimpBridgeClient(store);
+  vi.stubEnv("AIMP_RELAY_URL","https://other.aimp.example");
+  expect(()=>taskGate(client,target,cfg.relayUrl)).toThrow("invalid_enrollment");
+  vi.stubEnv("AIMP_RELAY_URL",undefined);
+  const gate=taskGate(client,target,cfg.relayUrl);
+  vi.stubEnv("AIMP_RELAY_URL","https://other.aimp.example");
+  expect(()=>gate.current()).toThrow("enrollment_changed");
+  await expect(gate.inspect()).rejects.toThrow("enrollment_changed");
+  expect(request).not.toHaveBeenCalled();
+});
+
+it("never reuses an old successful projection when the default relay changes mid-read", async()=>{
+  const client=new AimpBridgeClient(store);
+  request.mockImplementationOnce(async()=>{
+    vi.stubEnv("AIMP_RELAY_URL","https://other.aimp.example");
+    return Response.json({friends:[friend("L2","L2")]});
+  });
+  await expect(taskGate(client,target,cfg.relayUrl).inspect()).rejects.toThrow("enrollment_changed");
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+it("checks the selected permission again after local confirmation",async()=>{
+  const client=new AimpBridgeClient(store);
+  const now=Date.now(),id="b".repeat(32);
+  const data=friend("L1","L1");
+  const pending={id,friend_handle:"bob",owner_handle:"alice",agent_id:"desk",tier:"L2",reason:"review",status:"pending",expires_at:now+30000};
+  request.mockResolvedValueOnce(Response.json({friends:[{...data,permission_requests:[pending]}]}))
+    .mockResolvedValueOnce(Response.json({id,status:"accepted"}));
+  const clock=vi.spyOn(Date,"now").mockReturnValue(now);
+  const confirm=vi.fn(async()=>{clock.mockReturnValue(now+30000);return "";});
+  try{
+    await expect(permissions(client,"alice",["accept",id],undefined,confirm)).rejects.toThrow(/无此待处理申请/);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledTimes(1);
+  }finally{clock.mockRestore();}
 });

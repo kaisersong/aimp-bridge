@@ -1,0 +1,36 @@
+namespace aimp
+
+test "a receipt always binds the original group envelope bytes" {
+    let compact="{\"body\":\"sample\"}"
+    let original="{ \"body\" : \"sample\" }"
+    assert group_original(obj(["envelope",compact.clone()]))?==compact
+    assert group_original(obj(["envelope",compact.clone(),"envelope_json",q(original)]))?==original
+    for altered in ["{\"body\":\"other\"}","{\"body\":\"ignored\",\"body\":\"sample\"}","null","[]"] {
+        let value=group_original(obj(["envelope",compact.clone(),"envelope_json",q(altered)])) ?? "rejected"
+        assert value=="rejected"
+    }
+}
+
+test "gaps and old membership generations cannot advance a group cursor" {
+    let seqs=std.bytes.Bytes.new()
+    seqs.push_u64_be(9)
+    seqs.push_u64_be(11)
+    let run=aimp_group_run(8,seqs.view_of())
+    assert run==2
+    assert aimp_group_advance(8.0,9.0,1,11.0)==0
+    assert aimp_group_generation(8,7,0,1,1)==0
+    assert aimp_group_generation(8,8,0,0,1)==0
+    assert aimp_group_generation(8,9,11,0,0)==2
+    assert aimp_group_ingress(11,11,11,1)==3
+    assert aimp_group_history(12.0,12.0,0,10.0,9.0,1)==0
+}
+
+test "only a fresh, unique wake on an active membership authorizes automatic group replies" {
+    let m=obj(["status",q("active"),"wake_mode",q("mention_only"),"wake_budget_state",q("ok")])
+    assert group_decision(m,"wake",0,900000,0,false)=="not_mentioned"
+    assert group_decision(m,"auto_wake",0,900000,200000)=="no_wake_grant"
+    assert group_decision(m,"auto_wake",0,900000,900001)=="no_wake_grant"
+    assert group_decision(m,"auto_wake",0,900000,899998)==""
+    assert group_decision(patch(m,["brake_paused","true"]),"auto_wake",0,900000,899998)=="brake"
+    assert group_decision(m,"auto_wake",group_limit(3),900000,899998)=="agent_send_rate"
+}

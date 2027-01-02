@@ -1,0 +1,44 @@
+namespace aimp
+
+// Only counts, shapes and effects cross this boundary. The host consumes
+// an OAuth state atomically. Neither that state nor the code, access token,
+// session cookie, email address or provider profile enters the module.
+@export("aimp_oauth_begin") pub fn aimp_oauth_begin(start: u32, client: u32, secret: u32, codes: u32, states: u32, code: u32, state: u32, refusal: u32) -> u32 {
+    if client != 1 || secret != 1 { return 10 }
+    if start == 1 { return 1 }
+    if start == 0 && codes == 1 && states == 1 && code == 1 && state == 1 && refusal == 0 { return 2 }
+    11
+}
+
+// Require one complete response, not a partial content response or a
+// success status carrying a refusal. Digits 1..9 become #, zero stays 0, others become !.
+@export("aimp_oauth_provider") pub fn aimp_oauth_provider(stage: u32, http: u32, clean: u32, present: u32, shape: [u8]) -> u32 {
+    if stage == 1 {
+        if http != 200 || clean != 1 { return 12 }
+        if present != 1 || shape.len() != 0 { return 13 }
+        return 3
+    }
+    if stage != 2 || http != 200 { return 14 }
+    if clean != 1 || present != 1 || shape.len() == 0 || shape.len() > 20 || shape[0] != 35 { return 15 }
+    for i in 1..shape.len() {
+        if shape[i] != 35 && shape[i] != 48 { return 15 }
+    }
+    4
+}
+
+// D1 must confirm the exact row before setting a session cookie.
+@export("aimp_session_committed") pub fn aimp_session_committed(batch: u32, count: u32, same: u32) -> u32 {
+    if batch == 2 && count == 1 && same == 1 { return 1 }
+    0
+}
+
+@export("aimp_oauth_problem") pub fn aimp_oauth_problem(op: u32, mut dst: [u8]) -> u32 {
+    if op == 10 { return emit_text("503:github_oauth_not_configured",mut dst) }
+    if op == 11 { return emit_text("400:missing_oauth_code_or_state",mut dst) }
+    if op == 12 { return emit_text("502:github_token_exchange_failed",mut dst) }
+    if op == 13 { return emit_text("502:github_missing_access_token",mut dst) }
+    if op == 14 { return emit_text("502:github_user_fetch_failed",mut dst) }
+    if op == 15 { return emit_text("502:github_invalid_user",mut dst) }
+    if op == 16 { return emit_text("400:invalid_or_expired_oauth_state",mut dst) }
+    emit_text("500:invalid_oauth_transition",mut dst)
+}

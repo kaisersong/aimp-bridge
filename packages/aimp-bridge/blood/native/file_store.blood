@@ -1,0 +1,118 @@
+namespace aimp
+
+priv fn intent_fresh(i:str) needs {std.sys.Clock} fails { BridgeFault } {
+    ensure(aimp_offer_window(real_field(i,"expires"),now().to_f64(),0)==1,"expired")?
+}
+
+priv fn intent_check(i:str,card:str,route:str,fresh:bool=true) needs {std.sys.Clock} fails { BridgeFault } {
+    ensure(decision_id(j(i,"id")),"integrity_failed")?
+    if fresh {intent_fresh(i)?}
+    ensure(aimp_file_intent(i,route,file_hash_value(card)?,num(raw(card,"value"),"expires"))==1,"integrity_failed")?
+}
+
+priv fn storage_proof(card:str,i:str,receipt:str) fails { BridgeFault } {
+    let data=file_validate(raw(raw(card,"value"),"receiver"),receipt)?
+    ensure(aimp_file_receipt(data,j(i,"id"),file_hash_value(i)?,num(i,"expires"))==1,"integrity_failed")?
+}
+
+priv fn received_dir(ctx:Files,id:str) -> str fails { BridgeFault } {
+    ensure(decision_id(id),"integrity_failed")?
+    join_path(join_path(ctx.dir,"received"),id)
+}
+
+priv fn stored_copy(ctx:Files,card:str,i:str) -> str needs { Platform } fails { BridgeFault } {
+    let dir=received_dir(ctx,j(i,"id"))?
+    let path=join_path(dir,"receipt.json")
+    if Platform.kind(path)==0 {return ""}
+    let receipt=file_record_at(path)?
+    storage_proof(card,i,receipt)?
+    let file=join_path(dir,"content")
+    let n=num(i,"size")
+    ensure(file_hash_value(file_record_at(join_path(dir,"file.json"))?)?==file_hash_value(i)? && n<=file_bytes().to_u64(),"integrity_failed")?
+    let bytes=take_bytes(Platform.read(file,n),"integrity_failed")?
+    ensure(bytes.len()==n && sha(bytes.view_of())==j(i,"sha256"),"integrity_failed")?
+    receipt
+}
+
+priv fn clear_incoming(dir:str) needs { Platform } {
+    for name in ["content","file.json","receipt.json"] {let _=Platform.remove(join_path(dir,name))}
+    let _=Platform.rmdir(dir)
+}
+
+priv fn publish_bytes(ctx:Files,i:str,data:[u8],receipt:str,tmp:str,dest:str) -> bool needs {Platform,std.sys.Random,std.sys.Clock} fails { BridgeFault } {
+    save_bytes(join_path(tmp,"content"),data,true)?
+    save_json(join_path(tmp,"file.json"),i,true)?
+    save_json(join_path(tmp,"receipt.json"),receipt,true)?
+    file_live(ctx,num(i,"expires"))?
+    if Platform.kind(dest)!=0 {return false}
+    Platform.rename(tmp,dest)==1
+}
+
+// No user-controlled filename enters the filesystem. Publish data, manifest
+// and proof together. If another process won the race verify its exact bytes.
+priv fn store_transfer(ctx:Files,card:str,i:str,data:[u8]) -> str needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    ensure(data.len()==num(i,"size") && sha(data)==j(i,"sha256"),"integrity_failed")?
+    let prior=stored_copy(ctx,card,i)?
+    if !prior.is_empty() {return prior}
+    file_live(ctx,num(i,"expires"))?
+    ensure(file_hash_value(file_self(ctx.s))?==file_hash_value(raw(raw(card,"value"),"receiver"))?,"identity_mismatch")?
+    let receipt=file_sign(ctx.s,obj(["type",q("stored"),"id",raw(i,"id"),"digest",q(file_hash_value(i)?),"saved","${now()}"]))?
+    storage_proof(card,i,receipt)?
+    let root=join_path(ctx.dir,"received")
+    mkdirs(root)?
+    let path=received_dir(ctx,j(i,"id"))?
+    let tmp=join_path(root,".incoming-${random_hex(16)?}")
+    ensure(Platform.kind(tmp)==0 && Platform.mkdir(tmp)==1,"storage_failed")?
+    let won=publish_bytes(ctx,i,data,receipt,tmp,path) catch {
+        BridgeFault.Issue {why} => {clear_incoming(tmp);fail .Issue {why:why.clone()}}
+    }
+    if won {return receipt}
+    clear_incoming(tmp)
+    must(stored_copy(ctx,card,i)?,"storage_failed")?
+}
+
+priv fn out_file(ctx:Files,id:str) -> str fails { BridgeFault } {
+    ensure(decision_id(id),"integrity_failed")?
+    join_path(join_path(ctx.dir,"outgoing"),"$id.json")
+}
+
+priv fn persist_transfer(ctx:Files,row:str,prior:str="") -> str needs {Platform,std.sys.Random,std.sys.Clock} fails { BridgeFault } {
+    let i=raw(row,"intent")
+    let path=out_file(ctx,j(i,"id"))?
+    let next=file_hash_value(row)?
+    mkdirs(join_path(ctx.dir,"outgoing"))?
+    lock_index(ctx.s.dir)?
+    file_live(ctx,num(i,"expires"))?
+    let old=record(path,"",65536)?
+    let hash=if old.is_empty() {""} else {file_hash_value(old)?}
+    let plan=aimp_file_revision(bit(!old.is_empty()),bit(!prior.is_empty()),bit(prior==hash),bit(next==hash))
+    ensure(plan>0,"integrity_failed")?
+    if plan==1 {save_json(path,row,old.is_empty())?}
+    commit()?
+    next
+}
+
+priv fn object_mark(row:str,k:str) -> u32 {
+    if !has(row,k) {0} else if full_hash(j(row,k)) {1} else {2}
+}
+
+priv fn transfer_state(row:str,id:str) -> u32 needs {std.sys.Clock} fails { BridgeFault } {
+    let i=raw(row,"intent")
+    let card=raw(row,"card")
+    let route=j(i,"route")
+    let notice:u32=if !has(row,"messageId") {0} else if aimp_mail_id(j(row,"messageId"))==1 {1} else {2}
+    ensure(j(i,"id")==id && num(raw(card,"value"),"expires")>0,"integrity_failed")?
+    intent_check(i,card,route,false)?
+    let state=aimp_file_journal(file_lane(route),j(row,"phase"),keys(row).len().to_u32(),object_mark(row,"objectKey"),
+        object_mark(row,"receiptKey"),notice,bit(has(row,"receipt")))
+    ensure(state>0,"integrity_failed")?
+    state
+}
+
+priv struct FileBytes {name:str,hash:str,bytes:std.bytes.Bytes}
+priv fn read_payload(path:str) -> FileBytes needs { Platform } fails { BridgeFault } {
+    let bytes=take_bytes(Platform.read(path,file_bytes().to_u64()),"unconfigured")?
+    ensure(!bytes.is_empty(),"unconfigured")?
+    let names=if TARGET.starts_with("windows") {path.replace("\\","/").split("/")} else {path.split("/")}
+    FileBytes {name:names[names.len()-1].clone(),hash:sha(bytes.view_of()),bytes}
+}

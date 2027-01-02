@@ -1,0 +1,140 @@
+namespace aimp
+
+@export("aimp_packet_name") pub fn aimp_packet_name(input: [u8]) -> u32 {
+    let id = std.text.from_utf8_slice(input) ?? return 0
+    if packet_name(id) { return 1 }
+    0
+}
+
+priv fn joint_text(value: str, max: u32) -> bool {
+    if !occupied(value) || utf16_size(value) > max { return false }
+    for c in value.chars() {
+        if c <= 8 || c >= 11 && c <= 31 || c == 127 { return false }
+    }
+    true
+}
+
+@export("aimp_joint_text") pub fn aimp_joint_text(input: [u8], max: u32) -> u32 {
+    let value = std.text.from_utf8_slice(input) ?? return 0
+    if joint_text(value,max) { return 1 }
+    0
+}
+
+// Format only owner-provided inputs. The host checks the locally configured
+// secret filters on each text field and on the assembled brief.
+@export("aimp_joint_brief") pub fn aimp_joint_brief(input: [u8], mut dst: [u8]) -> u32 {
+    let doc = strict(input) ?? return emit_text("invalid_joint_brief",mut dst)
+    let n = doc.root()
+    let project = field(n,"project")
+    let goal = field(n,"goal")
+    let rows = n.get("materials") ?? return emit_text("invalid_joint_brief",mut dst)
+    if !rows.is_array() || object_size(n) != 3 || !wire_id(project) || project.len() > 64 || !joint_text(goal,2000) {
+        return emit_text("invalid_joint_brief",mut dst)
+    }
+    let result = "[$project] $goal"
+    let seen = Set.new<str>()
+    let it = rows.elems()
+    let count: u32 = 0
+    loop {
+        let .Some(row) = it.next(rows) else { break }
+        if count >= 26 { return emit_text("invalid_joint_brief",mut dst) }
+        let tag = field(row,"label")
+        let text = field(row,"text")
+        if object_size(row) != 2 || tag.len() != 1 || tag.byte(0) < 65 || tag.byte(0) > 90 ||
+            !seen.insert(tag.clone()) || !joint_text(text,2000) { return emit_text("invalid_joint_material",mut dst) }
+        result.push("\n$tag. $text")
+        count += 1
+    }
+    if utf16_size(result) > 2000 { return emit_text("joint_brief_too_long_or_sensitive",mut dst) }
+    emit_text(result,mut dst)
+}
+
+priv fn valid_cross_refs(refs: std.json.DocNode) -> bool {
+    if !refs.is_object() || object_size(refs) != 6 || !full_hash(field(refs,"peer_draft_hash")) ||
+        !full_hash(field(refs,"review_hash")) { return false }
+    let used = Set.new<str>()
+    for name in "draft_id,peer_draft_id,review_id,peer_review_id".split(",") {
+        let id = field(refs,name)
+        if !packet_name(id) || !used.insert(id) { return false }
+    }
+    true
+}
+
+// 1 a bounded explicit failure, 2 a structured result. Never use a failure
+// as a draft, or accept duplicate packet identities as fresh peer evidence.
+@export("aimp_joint_outcome") pub fn aimp_joint_outcome(input: [u8], track: [u8], side: [u8], handle: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let n = doc.root()
+    let id = std.text.from_utf8_slice(track) ?? return 0
+    let slot = std.text.from_utf8_slice(side) ?? return 0
+    let context = std.text.from_utf8_slice(handle) ?? return 0
+    if field(n,"id") != id || field(n,"slot") != slot || field(n,"context") != context || (slot != "a" && slot != "b") { return 0 }
+    let kind = field(n,"kind")
+    if kind == "failure" && object_size(n) == 7 {
+        let code = field(n,"code")
+        let attempt = host_time(n,"attempt") ?? return 0
+        if cli_in(code,"timeout,model_error,invalid_output") && cli_in(field(n,"step"),"draft,review,result") &&
+            (attempt == 2 || attempt == 1 && code != "timeout") { return 1 }
+    }
+    if kind != "result" || object_size(n) != 8 { return 0 }
+    let refs = n.get("refs") ?? return 0
+    let draft = field(n,"draft")
+    let revision = field(n,"revision")
+    if valid_cross_refs(refs) && joint_text(draft,1100) && joint_text(field(n,"review"),800) &&
+        joint_text(revision,1400) && js_trim(draft) != js_trim(revision) { return 2 }
+    0
+}
+
+priv fn peer_proof(own: std.json.DocNode, other: std.json.DocNode) -> bool {
+    let refs = own.get("refs") ?? return false
+    let peer = other.get("refs") ?? return false
+    valid_cross_refs(refs) && field(refs,"draft_id") == field(peer,"peer_draft_id") &&
+        field(refs,"review_id") == field(peer,"peer_review_id") &&
+        field(refs,"peer_draft_hash") == field(other,"draftHash") &&
+        field(refs,"review_hash") == field(other,"reviewHash")
+}
+
+@export("aimp_reciprocal") pub fn aimp_reciprocal(input: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let a = doc.root().get("a") ?? return 0
+    let b = doc.root().get("b") ?? return 0
+    if field(a,"slot") == "a" && field(b,"slot") == "b" && field(a,"context") == field(b,"context") &&
+        field(a,"id") == field(b,"id") && peer_proof(a,b) && peer_proof(b,a) { return 1 }
+    0
+}
+
+// NFKC, Unicode property tables and case folding are platform facilities.
+// Compare at UTF-16 code-unit boundaries, including astral characters.
+@export("aimp_review_quote") pub fn aimp_review_quote(source: [u8], answer: [u8], quote: u32) -> u32 {
+    if answer.len() < 30 || source.is_empty() || quote == 0 || source.len() % 2 != 0 || answer.len() % 2 != 0 { return 0 }
+    if source.len() == answer.len() {
+        let same = true
+        for i in 0..source.len() {
+            if source[i] != answer[i] { same = false; break }
+        }
+        if same { return 0 }
+    }
+    let width = quote.to_u64()*2
+    if source.len() < width { width = source.len() }
+    if answer.len() < width { return 0 }
+    let i: u64 = 0
+    loop {
+        if i+width > source.len() { break }
+        let j: u64 = 0
+        loop {
+            if j+width > answer.len() { break }
+            j = std.bytes.find_byte(answer,j,answer.len(),source[i])
+            if j+width > answer.len() { break }
+            if j % 2 == 1 { j += 1; continue }
+            let k: u64 = 1
+            loop {
+                if k == width { return 1 }
+                if source[i+k] != answer[j+k] { break }
+                k += 1
+            }
+            j += 2
+        }
+        i += 2
+    }
+    0
+}

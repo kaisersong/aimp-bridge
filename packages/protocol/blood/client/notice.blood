@@ -1,0 +1,66 @@
+namespace aimp
+
+// A notice is evidence only after the normal four transitions. Navigation
+// can insert two extra transitions, both required and in this order.
+// Never join external state names with punctuation to compare sequences.
+priv fn notice_step(step: u32, state: str) -> u32 {
+    if step == 0 && state == "issued" { return 1 }
+    if step == 1 && state == "offline" { return 2 }
+    if step == 2 && state == "locating_main" { return 3 }
+    if step == 3 && state == "main_verified" { return 4 }
+    if (step == 2 || step == 4) && state == "committing" { return 5 }
+    if step == 5 && state == "visible" { return 6 }
+    7
+}
+
+priv fn checked_notice(row: std.json.DocNode, revision: str, deadline: u64, now: u64, previous: u64) -> Option<u64> {
+    let start = row.get("session") ?? return .None
+    let record = row.get("reserved") ?? return .None
+    let event = field(row,"id")
+    let message = field(record,"message")
+    let reserved = host_time(record,"at") ?? return .None
+    if field(start,"state") != "listening" || field(start,"revision") != revision ||
+        (host_time(start,"expires") ?? return .None) != deadline ||
+        (host_time(start,"at") ?? return .None) > reserved { return .None }
+    let entries = row.get("entries") ?? return .None
+    if !entries.is_array() { return .None }
+    let it = entries.elems()
+    let step: u32 = 0
+    let last = reserved
+    let expiry = deadline
+    loop {
+        let .Some(entry) = it.next(entries) else { break }
+        let at = host_time(entry,"at") ?? return .None
+        if field(entry,"message") != message || field(entry,"event") != event ||
+            at < last || at > now { return .None }
+        if step == 0 {
+            let queued = host_time(entry,"queued") ?? return .None
+            let issued = host_time(entry,"issued") ?? return .None
+            expiry = host_time(entry,"expires") ?? return .None
+            if !wake_event(event,message,queued,issued,expiry,reserved) || queued < previous ||
+                expiry > deadline { return .None }
+        }
+        step = notice_step(step,field(entry,"state"))
+        if step > 6 || at >= expiry { return .None }
+        last = at
+    }
+    if step != 6 { return .None }
+    .Some(last)
+}
+
+// The local host verifies the pinned digest and reads the two reservations
+// without changing them. This reducer cannot propose or replace a binding.
+@export("aimp_notice_pair") pub fn aimp_notice_pair(input: [u8], duration: u64) -> u32 {
+    let doc = strict(input) ?? return 0
+    let n = doc.root()
+    let now = host_time(n,"now") ?? return 0
+    let expires = host_time(n,"expires") ?? return 0
+    let revision = field(n,"revision")
+    if expires <= now || expires < duration || !decision_id(revision) { return 0 }
+    let a = n.get("a") ?? return 0
+    let b = n.get("b") ?? return 0
+    if field(a,"id") == field(b,"id") { return 0 }
+    let at = checked_notice(a,revision,expires,now,expires-duration) ?? return 0
+    let _ = checked_notice(b,revision,expires,now,at) ?? return 0
+    1
+}

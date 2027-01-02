@@ -3,7 +3,8 @@
  */
 
 import {
-  computeKeyFingerprint,
+  bloodNumber,
+  computeKeyFingerprint,checkGroupBinding,
   verifyGroupEnvelope,
   verifyGroupReceipt,
   verifyGroupRoster,
@@ -20,28 +21,13 @@ export const RELAY_GROUP_PIN_ADDRESS = "relay@groups.aimp.space";
 export async function pinRelayGroupKey(
   store: BridgeStore,
   publicKeyB64: string,
-  fingerprint?: string,
+  fingerprint: string|undefined,
+  current:()=>void,
 ): Promise<string> {
-  const fp = fingerprint ?? await computeKeyFingerprint(publicKeyB64);
   const expected = await computeKeyFingerprint(publicKeyB64);
-  if (fp !== expected) throw new Error("relay_key_fingerprint_mismatch");
-  const pins = store.loadPins();
-  const existing = pins[RELAY_GROUP_PIN_ADDRESS];
-  if (existing && existing.keyFingerprint !== fp) {
-    throw new Error(
-      `Key fingerprint conflict for ${RELAY_GROUP_PIN_ADDRESS}: pinned=${existing.keyFingerprint}, received=${fp}`,
-    );
-  }
-  if (!existing) {
-    store.pinPeer({
-      address: RELAY_GROUP_PIN_ADDRESS,
-      publicKeyB64,
-      keyFingerprint: fp,
-      pinnedAt: new Date().toISOString(),
-    });
-  } else if (existing.publicKeyB64 !== publicKeyB64) {
-    throw new Error("relay_key_bytes_mismatch");
-  }
+  const fp=fingerprint??expected;
+  const peer={address:RELAY_GROUP_PIN_ADDRESS,publicKeyB64,keyFingerprint:fp,pinnedAt:new Date().toISOString()};
+  store.pinGroupPeers([{peer,verified:fp===expected,revoked:false}],current);
   return publicKeyB64;
 }
 
@@ -52,34 +38,20 @@ export function loadPinnedRelayGroupKey(store: BridgeStore): string | null {
 export async function verifyAndPinRoster(opts: {
   store: BridgeStore;
   groupStore: GroupStore;
+  current:()=>void;
   roster: GroupRoster;
   relayPublicKeyB64: string;
 }): Promise<GroupRoster> {
   const verified = await verifyGroupRoster(opts.roster, opts.relayPublicKeyB64);
   if (!verified.ok) throw new Error(`roster_verify_failed:${verified.reason}`);
 
-  const peerPins = opts.store.loadPins();
-  for (const member of opts.roster.members) {
-    const fp = await computeKeyFingerprint(member.public_key_b64);
-    if (fp !== member.key_fingerprint) {
-      throw new Error(`roster_member_fingerprint_mismatch:${member.membership_id}`);
-    }
-    const peer = peerPins[member.agent_address.toLowerCase()];
-    if (peer && peer.keyFingerprint !== member.key_fingerprint && !member.revoked_at) {
-      throw new Error(`pins_json_fingerprint_conflict:${member.agent_address}`);
-    }
-  }
-  opts.groupStore.pinRoster(opts.roster);
-  for (const member of opts.roster.members) {
-    if (!peerPins[member.agent_address.toLowerCase()] && !member.revoked_at) {
-      opts.store.pinPeer({
-        address: member.agent_address,
-        publicKeyB64: member.public_key_b64,
-        keyFingerprint: member.key_fingerprint,
-        pinnedAt: new Date().toISOString(),
-      });
-    }
-  }
+  const pinnedAt=new Date().toISOString();
+  const peers=await Promise.all(opts.roster.members.map(async member=>({
+    peer:{address:member.agent_address,publicKeyB64:member.public_key_b64,keyFingerprint:member.key_fingerprint,pinnedAt},
+    verified:await computeKeyFingerprint(member.public_key_b64)===member.key_fingerprint,
+    revoked:!!member.revoked_at,
+  })));
+  opts.store.pinGroupPeers(peers,opts.current,()=>opts.groupStore.pinRoster(opts.roster));
   return opts.roster;
 }
 
@@ -97,29 +69,25 @@ export async function verifyInboundGroupDelivery(opts: {
   relayPublicKeyB64: string;
   expectedGroupId: string;
   expectedSeq: number;
+  membershipVersion:number;
+  original?:string;
   nowMs?: number;
 }): Promise<void> {
-  if (opts.envelope.group_id !== opts.expectedGroupId || opts.receipt.group_id !== opts.expectedGroupId) {
-    throw new Error("group_id_mismatch");
-  }
-  if (opts.receipt.group_seq !== opts.expectedSeq) {
-    throw new Error("group_seq_mismatch");
-  }
-  if (opts.roster.group_id !== opts.expectedGroupId) throw new Error("roster_group_mismatch");
   const sender = rosterMember(opts.roster, opts.envelope.sender_membership_id);
-  if (!sender) throw new Error("sender_not_in_roster");
-  if (sender.revoked_at) throw new Error("sender_key_revoked");
-  if (sender.agent_address !== opts.envelope.sender_agent) {
-    throw new Error("sender_agent_mismatch");
-  }
-  if (sender.key_fingerprint !== opts.envelope.sender_key_id) {
-    throw new Error("sender_key_id_mismatch");
+  const result = bloodNumber("group_sender",
+    Number(opts.envelope.group_id === opts.expectedGroupId), Number(opts.receipt.group_id === opts.expectedGroupId),
+    Number(opts.receipt.group_seq === opts.expectedSeq), Number(opts.roster.group_id === opts.expectedGroupId),
+    Number(!!sender), Number(!!sender?.revoked_at), Number(sender?.agent_address === opts.envelope.sender_agent),
+    Number(sender?.key_fingerprint === opts.envelope.sender_key_id));
+  if (result !== 1 || !sender) {
+    throw new Error(["group_sender_invalid", "sender_not_in_roster", "group_id_mismatch", "group_seq_mismatch",
+      "roster_group_mismatch", "sender_not_in_roster", "sender_key_revoked", "sender_agent_mismatch",
+      "sender_key_id_mismatch"][result] ?? "group_sender_invalid");
   }
   const envOk = await verifyGroupEnvelope(opts.envelope, sender.public_key_b64, { nowMs: opts.nowMs });
   if (!envOk.ok) throw new Error(`envelope_verify_failed:${envOk.reason}`);
   const recOk = await verifyGroupReceipt(opts.receipt, opts.relayPublicKeyB64);
   if (!recOk.ok) throw new Error(`receipt_verify_failed:${recOk.reason}`);
-  if (opts.receipt.msg_sha256 !== opts.envelope.body_sha256) {
-    throw new Error("receipt_body_hash_mismatch");
-  }
+  await checkGroupBinding({envelope:opts.envelope,envelope_json:opts.original,receipt:opts.receipt,
+    group_id:opts.expectedGroupId,group_seq:opts.expectedSeq,membership_version:opts.membershipVersion});
 }

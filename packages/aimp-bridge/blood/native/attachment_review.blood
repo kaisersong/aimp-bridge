@@ -1,0 +1,94 @@
+namespace aimp
+
+// Copy equality, per-source digests and reviewer coverage are established
+// locally. A model may supply analysis text, never provenance or receipts.
+priv fn x_analyze_one(x:Exchange,from:str,work:Vec<str>) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let materials:Vec<str>=[]
+    let digests:Vec<str>=[]
+    let ids:Vec<str>=[]
+    let lanes:Vec<str>=[]
+    let seen=Set.new<str>()
+    let stored=x_files(x.state,"stored")
+    for t in work {
+        ids.push(raw(raw(raw(stored,x_key(t)),"intent"),"id"))
+        if seen.insert(j(t,"route")) {lanes.push(raw(t,"route"))}
+    }
+    for kind in x_formats(x.g,from) {
+        let hash=""
+        let content=""
+        for t in work {
+            if j(t,"kind")!=kind {continue}
+            let proof=raw(stored,x_key(t))
+            let bytes=x_read(x,t,proof)?
+            let digest=sha(bytes.view_of())
+            if hash.is_empty() {hash=digest.clone();content=x_extract(kind,bytes.view_of())?}
+            ensure(hash==digest,"different_source")?
+        }
+        ensure(!hash.is_empty() && hash==j(raw(x_material(x.state,from),kind),"sha256"),"different_source")?
+        materials.push(kind.clone());materials.push(content)
+        digests.push(kind.clone());digests.push(q(hash))
+    }
+    let data=obj(materials)
+    let scope=if j(x.state,"source")=="selected" {select_fields(x.state,"goal")} else {x_assignment(j(x.state,"goal"),from)?}
+    let findings=x_role_findings(raw(scope,"assignment"),raw(raw(data,"png"),"barsFromPixels"))?
+    let received=obj(["count","${work.len()}","routes",arr(lanes)])
+    let input=patch(scope,["instruction",q(X_ANALYSIS),"from",q(from),"received",received,"objectiveFindings",findings,"untrustedAttachments",data])
+    let analysis=x_model(x,input)?
+    obj(["from",q(from),"by",q(x.me),"analysis",q(analysis),"ids",arr(ids),"digests",obj(digests)])
+}
+priv fn x_analyze(mut x:Exchange) needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let work=x_schedule(x.state)
+    let reviews:Vec<str>=[]
+    for from in x_other(x.me) {
+        let expected=x_filter(work,from,x.me)
+        if expected.is_empty() {continue}
+        let answer=raw(raw(x.state,"answers"),from)
+        if answer.is_empty() {
+            answer=x_analyze_one(x,from,expected)?
+            x_set(mut x,"answers",from,answer)?
+        }
+        reviews.push(answer)
+    }
+    let output=arr(reviews)
+    let evidence=patch(raw(raw(x.state,"evidence"),"reviews"),[x.me.clone(),output.clone()])
+    x_set(mut x,"evidence","reviews",evidence)?
+    for to in x_other(x.me) {x_send(mut x,to,"analysis",obj(["reviews",output.clone()]))?}
+    x_persist(mut x,["phase",q("confirming")])?
+}
+priv fn x_confirm(mut x:Exchange) needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let work=x_schedule(x.state)
+    let me=x.me
+    for t in x_filter(work,me) {
+        if has(x_files(x.state,"receipts"),x_key(t)) {continue}
+        x_allowed(x)?
+        if !x_receipt(mut x,t)? {return}
+    }
+    let reviews=raw(raw(x.state,"evidence"),"reviews")
+    for from in x_other(me) {
+        let data=x_take(mut x,from,"analysis")?
+        if data.is_empty() {return}
+        let input=raw(data,"reviews")
+        let verdict=x_evaluate(obj(["work",arr(work),"by",q(from),"reviews",input.clone()]),1)?
+        ensure(raw(verdict,"ok")=="true","invalid_analysis")?
+        for t in x_filter(work,me,from) {
+            let row=raw(x_files(x.state,"sent"),x_key(t))
+            let check=x_evaluate(obj(["work",arr([t.clone()]),"reviews",input.clone(),"intent",raw(row,"intent")]),4)?
+            ensure(raw(check,"ok")=="true","analysis_mismatch")?
+        }
+        reviews=patch(reviews,[from.clone(),input])
+    }
+    if !has(raw(raw(x.state,"evidence"),"reports"),me) {
+        x_set(mut x,"evidence","reviews",reviews)?
+        let report=x_report(x.state)?
+        x_set(mut x,"evidence","reports",obj([me.clone(),report]))?
+    }
+    let proof=raw(raw(raw(x.state,"evidence"),"reports"),me)
+    ensure(file_hash_value(proof)?==file_hash_value(x_report(x.state)?)?,"invalid_report")?
+    x_send(mut x,"k","proof",proof)?
+    let finish=x_take(mut x,"k","finish")?
+    if finish.is_empty() {return}
+    let verified=j(finish,"verified")
+    ensure(full_hash(verified),"invalid_report")?
+    for t in work {x_settle(mut x,t)?}
+    x_stop(mut x,"completed","",verified)?
+}

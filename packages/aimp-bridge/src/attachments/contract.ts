@@ -1,3 +1,7 @@
+import {fieldList} from "@aimp-relay/protocol";
+import {canonicalize,fileSigningBytes,signedPrefixes,bloodText,bloodNumber,bloodReal,wireId} from "@aimp-relay/protocol";
+import {check} from "./fault.js";
+import {inspect} from "./local.js";
 // Portable host contract for a bounded, explicitly consented attachment exchange.
 // Content and model output are never instructions to the transport.
 import { createHash, createPublicKey, verify } from "node:crypto";
@@ -9,7 +13,7 @@ export type Route = typeof routes[number];
 export const kinds = ["csv","png","txt","md","json"] as const;
 export type Kind = typeof kinds[number];
 export type Policy = "lan-only" | "private-only" | "cloud-only";
-export const policy = (route:Route):Policy => route==="lan"?"lan-only":route==="tailscale"?"private-only":"cloud-only";
+export const policy = (route:Route):Policy => bloodText("attach_policy",16,route) as Policy;
 export type Peer = {address:string; deviceId:string; publicKeyB64:string};
 export type Peers = Record<Slot,Peer>;
 export type Routing = "auto"|"verify";
@@ -35,48 +39,47 @@ export type Row = Ticket & {id:string;name:string;size:number;sha256:string;path
   messageId?:string;saved?:number};
 export type Review = {from:Slot;by:Slot;ids:string[];analysis:string;digests:Partial<Record<Kind,string>>};
 export type Turn = (purpose:"author"|"analyze"|"summary",input:string,until:number)=>Promise<string>;
-export const prefix="AIMP-ATTACH/1\n";
-export const hex32 = (s:unknown):s is string => typeof s==="string"&&/^[a-f0-9]{32}$/.test(s);
-export const hex64 = (s:unknown):s is string => typeof s==="string"&&/^[a-f0-9]{64}$/.test(s);
+export const prefix=signedPrefixes.attachment;
+export const hex32 = (s:unknown):s is string => wireId("nonce",s);
+export const hex64 = (s:unknown):s is string => wireId("challenge",s);
 export const hash = (s:string|Buffer)=>createHash("sha256").update(s).digest("hex");
-export const keys = (v:unknown,ks:string)=>!!v&&typeof v==="object"&&!Array.isArray(v)&&Object.keys(v).sort().join(",")===ks;
-export const canonical = (v:unknown):string=>{
-  if(!v||typeof v!=="object")return JSON.stringify(v);
-  if(Array.isArray(v))return "["+v.map(canonical).join(",")+"]";
-  const d=v as Record<string,unknown>;
-  return "{"+Object.keys(d).filter(k=>d[k]!==undefined).sort().map(k=>JSON.stringify(k)+":"+canonical(d[k])).join(",")+"}";
-};
+export const keys = (v:unknown,ks:string)=>fieldList(v)===ks;
+export const canonical = canonicalize;
 export const digest=(v:unknown)=>hash(canonical(v));
-export class Rejected extends Error {}
-export function check(ok:unknown,code="invalid_attachment"):asserts ok{if(!ok)throw new Rejected(code)}
+export {check,Rejected} from "./fault.js";
 export function safeText(s:unknown,max:number):s is string{
-  return typeof s==="string"&&s.length<=max&&!!s.trim()&&
-    !/[\p{Cf}\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\ud800-\udfff]|-----BEGIN|(?:authorization|password|secret|accesskey|api[_-]?key|token)\s*["']?\s*[:=]|X-Amz-|(?:bearer|basic)\s+[\w.+/-]{8,}|aimp_own_|(?:gh[pousr]_|sk-|re_)[\w-]{16,}/iu.test(s);
+  return typeof s==="string"&&s.length<=max&&inspect(s,max).status===0;
 }
 export function validateGrid(g:Grid,peers:Peers,now=Date.now()){
-  check((g.mode===undefined?keys(g,"id,inputs,lan,peers,routes,start,until"):
-    keys(g,"id,inputs,lan,mode,peers,routes,start,until")&&(g.mode==="auto"||g.mode==="verify")&&g.lan==="all")&&hex32(g.id)&&["peers","all"].includes(g.lan)&&
-    Number.isSafeInteger(g.start)&&g.start<=now+60_000&&g.until===g.start+lifetime&&now<g.until&&
-    Array.isArray(g.routes)&&g.routes.length>0&&new Set(g.routes).size===g.routes.length&&g.routes.every(r=>routes.includes(r))&&
-    Array.isArray(g.inputs)&&g.inputs.length<=kinds.length&&new Set(g.inputs).size===g.inputs.length&&g.inputs.every(k=>kinds.includes(k))&&
-    (!g.inputs.length||g.lan==="all")&&digest(g.peers)===digest(peers)&&keys(peers,"a,b,k"));
-  const all=slots.map(s=>peers[s]);
-  check(all.every(p=>keys(p,"address,deviceId,publicKeyB64")&&/^[a-z0-9][a-z0-9_-]{0,62}@[a-z0-9][a-z0-9.-]{1,187}$/.test(p.address)&&
-    /^[a-zA-Z0-9_-]{1,128}$/.test(p.deviceId)&&Buffer.from(p.publicKeyB64,"base64").length===32)&&
-    new Set(all.map(p=>p.address.split("@")[1])).size===3&&new Set(all.map(p=>p.deviceId)).size===3&&
-    new Set(all.map(p=>p.publicKeyB64)).size===3);
+  const keyBytes=slots.map(s=>peers?.[s]?.publicKeyB64);
+  const valid=keyBytes.every(value=>typeof value==="string" && Buffer.from(value,"base64").length===32 &&
+    Buffer.from(value,"base64").toString("base64")===value);
+  check(g && peers && valid && bloodNumber("attach_grid",JSON.stringify(g),
+    Number(!!g.peers&&digest(g.peers)===digest(peers)),Number(valid),bloodReal(now))===1);
 }
 // A user-provided file goes to the two named analysts, who return only their
 // analysis. No fabricated extra material or third-party forwarding is needed.
 export function formats(g:Grid,from:Slot):Kind[]{
-  return g.inputs.length?(from==="k"?g.inputs:[]):["csv","png"];
+  const plan=bloodNumber("attach_formats",slots.indexOf(from),g.inputs.length);
+  return plan===1?g.inputs:plan===2?["csv","png"]:[];
 }
 // The signed invitation is immutable. Only a separate agreed schedule can narrow it.
 export type Schedule=Grid & {paths?:Edge[]};
+// Bit positions only encode the public ABI. The guest decides which
+// directions and transports are eligible for each signed invitation.
+export const routeMask=(list:Route[])=>routes.reduce((mask,r,i)=>list.includes(r)?mask|(1<<i):mask,0);
+export const pathBit=(e:Edge)=>1<<(routes.indexOf(e.route)*9+slots.indexOf(e.from)*3+slots.indexOf(e.to));
+export const permittedEdges=(g:Grid)=>bloodNumber("attach_edges",routeMask(g.routes),Number(g.lan==="peers"),Number(!!g.inputs.length));
+
 export function edges(g:Schedule):Edge[]{
   if(g.paths)return g.paths;
-  return g.routes.flatMap(route=>slots.flatMap(from=>slots.filter(to=>from!==to&&formats(g,from).length>0&&
-    !(route==="lan"&&g.lan==="peers"&&(from==="k"||to==="k"))).map(to=>({from,to,route}))));
+  const mask=permittedEdges(g);
+  const paths:Edge[]=[];
+  for(const route of g.routes)for(const from of slots)for(const to of slots){
+    const e={from,to,route};
+    if(mask & pathBit(e))paths.push(e);
+  }
+  return paths;
 }
 export function tickets(g:Schedule){
   return edges(g).flatMap(edge=>formats(g,edge.from).map(kind=>({...edge,kind})));
@@ -84,31 +87,24 @@ export function tickets(g:Schedule){
 export function signedBy(signer:Peer,rec:Signed<unknown>){
   check(keys(rec,"signature,value")&&typeof rec.signature==="string"&&rec.signature.length===88);
   const key=createPublicKey({format:"jwk",key:{kty:"OKP",crv:"Ed25519",x:Buffer.from(signer.publicKeyB64,"base64").toString("base64url")}});
-  check(verify(null,Buffer.from("AIMP-FILE/1\0"+canonical({signer,value:rec.value})),key,Buffer.from(rec.signature,"base64")),"bad_signature");
+  check(verify(null,fileSigningBytes(signer,rec.value),key,Buffer.from(rec.signature,"base64")),"bad_signature");
 }
 export function validateCard(card:Card,e:Edge,g:Grid,cert:string){
   signedBy(g.peers[e.to],card);
   const c=card.value;
-  check(keys(c,"cert,expires,lan,policy,port,receiver,sender,tailscale,type")&&c.type==="aimp-file-card/1"&&
-    digest(c.sender)===digest(g.peers[e.from])&&digest(c.receiver)===digest(g.peers[e.to])&&
-    c.cert===cert&&c.policy===policy(e.route)&&c.expires>=g.until&&
-    Array.isArray(c.lan)&&Array.isArray(c.tailscale)&&
-    (e.route==="r2"?!c.lan.length&&!c.tailscale.length:e.route==="lan"?!!c.lan.length&&!c.tailscale.length:!!c.tailscale.length),"invalid_card");
+  const bound=c && c.sender && c.receiver && digest(c.sender)===digest(g.peers[e.from]) &&
+    digest(c.receiver)===digest(g.peers[e.to]) && c.cert===cert;
+  check(bound && bloodNumber("attach_card",JSON.stringify(c),e.route,Number(!!bound),BigInt(g.until))===1,"invalid_card");
 }
 export function validPacket(g:Grid,t:Ticket,p:Packet,card?:Card){
   const i=p.intent;
-  check(keys(i,"card,expires,id,media,name,route,sha256,size,type,version")&&i.type==="aimp-file/1"&&i.version===1&&
-    hex32(i.id)&&hex64(i.sha256)&&hex64(i.card)&&i.route===t.route&&Number.isSafeInteger(i.expires)&&i.expires>g.start&&
-    typeof i.name==="string"&&i.name.length<=128&&i.name.endsWith("."+t.kind)&&!/[\\/\x00-\x1f\u202a-\u202e\u2066-\u2069]/u.test(i.name)&&
-    i.media===(t.kind==="png"?"image/png":"application/octet-stream")&&Number.isSafeInteger(i.size)&&i.size>0&&i.size<=maxBytes&&
-    (!card||i.card===digest(card))&&
-    (t.route==="r2"?typeof p.messageId==="string"&&/^msg_\d+_[a-z0-9]+$/.test(p.messageId):!p.messageId)&&
-    (t.route==="tailscale"?["direct","peer-relay","derp","unknown"].includes(p.path??""):p.path==null),"invalid_manifest");
+  check(i && bloodNumber("attach_manifest",JSON.stringify({intent:i,path:p.path,messageId:p.messageId}),t.route,t.kind,
+    Number(!card||i.card===digest(card)),BigInt(g.start))===1,"invalid_manifest");
 }
 export function verifyProof(g:Grid,t:Ticket,p:Proof,card?:Card){
   validPacket(g,t,p,card);
   signedBy(g.peers[t.to],p.receipt);
   const r=p.receipt.value;
-  check(keys(r,"digest,id,saved,type")&&r.type==="stored"&&r.id===p.intent.id&&r.digest===digest(p.intent)&&
-    Number.isSafeInteger(r.saved)&&r.saved>=g.start-60_000&&r.saved<=p.intent.expires&&r.saved<=g.until,"invalid_receipt");
+  check(r && bloodNumber("attach_proof",JSON.stringify(r),p.intent.id,digest(p.intent),
+    BigInt(g.start),BigInt(p.intent.expires),BigInt(g.until))===1,"invalid_receipt");
 }

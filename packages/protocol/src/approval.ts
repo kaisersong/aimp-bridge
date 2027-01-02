@@ -1,92 +1,55 @@
+import { bloodNumber } from "./network-core.ts";
 import type { ApprovalObject } from "./types.ts";
-import { canonicalize, utf8Bytes } from "./jcs.ts";
-import { concatBytes, sha256Hex, timingSafeEqualStrings } from "./crypto.ts";
+import { canonicalize, documentSnapshot, utf8Bytes } from "./jcs.ts";
+import { approvalSchema, signedPrefixes } from "./outcomes.generated.ts";
+import { sha256Hex, timingSafeEqualStrings } from "./crypto.ts";
 
-export const AIMP_APPROVAL_DOMAIN = "AIMP/1/approval";
-const ZERO_BYTE = new Uint8Array([0x00]);
+export const AIMP_APPROVAL_DOMAIN = signedPrefixes.approvalDomain;
 
-const REQUIRED_FIELDS = [
-  "schema_version",
-  "task_ref",
-  "action_type",
-  "target",
-  "amount",
-  "irreversibility",
-  "artifacts",
-  "payload",
-  "constraints",
-] as const;
+const names = new Set<string>(approvalSchema.fields.map(([key])=>key));
+const enumerable = (value:object,key:string)=>Object.prototype.propertyIsEnumerable.call(value,key);
+function kind(value:unknown,list=false):number {
+  if (value===undefined) return 0;
+  if (typeof value==="string") return value.length ? 3 : 2;
+  if (Array.isArray(value)) {
+    if (list && value.length) {
+      for (let i=0;i<value.length;i++) if (!enumerable(value,String(i)) || kind(value[i])!==3) return 4;
+      return 5;
+    }
+    return 4;
+  }
+  return typeof value==="object" && value!==null ? 6 : 1;
+}
 
-const VALID_ACTION_TYPES = new Set(["read", "write", "execute", "send", "pay"]);
-const VALID_IRREVERSIBILITY = new Set(["reversible", "costly-reversible", "irreversible"]);
-
-/**
- * Strict validator for AIMP v3.3 9-field Approval Object A (additionalProperties: false).
- */
+/** Strict validator for the nine signed properties. Only own enumerable
+ * fields are serialized by JCS, so an inherited value cannot satisfy a rule. */
 export function validateApprovalObject(obj: unknown): { ok: true; value: ApprovalObject } | { ok: false; errors: string[] } {
-  const errors: string[] = [];
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
-    return { ok: false, errors: ["approval_object must be a non-null object"] };
-  }
-  const rec = obj as Record<string, unknown>;
-  const keys = Object.keys(rec);
-  const allowed = new Set<string>(REQUIRED_FIELDS);
-
-  for (const field of REQUIRED_FIELDS) {
-    if (!(field in rec) || rec[field] === undefined) {
-      errors.push(`missing required field: ${field}`);
+  try { obj=documentSnapshot(obj); }
+  catch { return {ok:false,errors:[approvalSchema.invalid]}; }
+  if (kind(obj)!==6) return {ok:false,errors:[approvalSchema.invalid]};
+  const rec=obj as Record<string,unknown>;
+  const shape:number[]=[], extras:number[]=[], literals:string[]=[];
+  for (const [key,mode] of approvalSchema.fields) {
+    const value=enumerable(rec,key)?rec[key]:undefined;
+    const tag=kind(value,mode==="strings");
+    shape.push(tag);
+    if (mode==="literal" || mode==="budget") literals.push(typeof value==="string" && value.length<=32?value:"");
+    if (mode==="budget") {
+      const row=value as Record<string,unknown>;
+      for (const field of approvalSchema.budget) extras.push(tag===6 && enumerable(row,field)?kind(row[field]):0);
     }
   }
-  for (const key of keys) {
-    if (!allowed.has(key)) {
-      errors.push(`unexpected additional property: ${key} (additionalProperties: false)`);
-    }
+  if(literals.length!==3)throw Error("invalid_approval_schema");
+  const invalid=bloodNumber("approval_shape",Uint8Array.from([...shape,...extras]),literals[0]!,literals[1]!,literals[2]!);
+  const errors:string[]=[];
+  approvalSchema.fields.forEach(([key],i)=>{
+    if (invalid & (1<<(i+approvalSchema.fields.length))) errors.push("missing required field: "+key);
+  });
+  for (const key of Object.keys(rec)) {
+    if (!names.has(key)) errors.push("unexpected additional property: "+key+" (additionalProperties: false)");
   }
-
-  if (typeof rec.schema_version !== "string" || rec.schema_version.length === 0) {
-    errors.push("schema_version must be a non-empty string");
-  }
-  if (typeof rec.task_ref !== "string" || rec.task_ref.length === 0) {
-    errors.push("task_ref must be a non-empty string");
-  }
-  if (typeof rec.action_type !== "string" || !VALID_ACTION_TYPES.has(rec.action_type)) {
-    errors.push("action_type must be one of read|write|execute|send|pay");
-  }
-  if (
-    !Array.isArray(rec.target) ||
-    rec.target.length === 0 ||
-    !rec.target.every((t) => typeof t === "string" && t.length > 0)
-  ) {
-    errors.push("target must be a non-empty array of non-empty strings");
-  }
-  if (rec.amount !== "none") {
-    if (
-      !rec.amount ||
-      typeof rec.amount !== "object" ||
-      Array.isArray(rec.amount) ||
-      typeof (rec.amount as Record<string, unknown>).amount !== "string" ||
-      typeof (rec.amount as Record<string, unknown>).currency !== "string"
-    ) {
-      errors.push('amount must be "none" or { amount: string, currency: string }');
-    }
-  }
-  if (typeof rec.irreversibility !== "string" || !VALID_IRREVERSIBILITY.has(rec.irreversibility)) {
-    errors.push("irreversibility must be reversible|costly-reversible|irreversible");
-  }
-  if (!Array.isArray(rec.artifacts)) {
-    errors.push("artifacts must be an array");
-  }
-  if (!rec.payload || typeof rec.payload !== "object" || Array.isArray(rec.payload)) {
-    errors.push("payload must be an object");
-  }
-  if (!rec.constraints || typeof rec.constraints !== "object" || Array.isArray(rec.constraints)) {
-    errors.push("constraints must be an object");
-  }
-
-  if (errors.length > 0) {
-    return { ok: false, errors };
-  }
-  return { ok: true, value: rec as unknown as ApprovalObject };
+  approvalSchema.fields.forEach(([, ,message],i)=>{ if (invalid & (1<<i)) errors.push(message); });
+  return errors.length ? {ok:false,errors} : {ok:true,value:obj as ApprovalObject};
 }
 
 /**
@@ -98,11 +61,7 @@ export function approvalObjectHashInput(obj: ApprovalObject): Uint8Array<ArrayBu
   if (!checked.ok) {
     throw new Error(`Invalid ApprovalObject: ${checked.errors.join("; ")}`);
   }
-  return concatBytes(
-    utf8Bytes(AIMP_APPROVAL_DOMAIN),
-    ZERO_BYTE,
-    utf8Bytes(canonicalize(checked.value)),
-  );
+  return utf8Bytes(signedPrefixes.approval + canonicalize(checked.value));
 }
 
 /**

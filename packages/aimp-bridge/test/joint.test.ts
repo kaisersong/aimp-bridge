@@ -1,6 +1,6 @@
 import metadata from "../package.json" with { type: "json" };
 import { expect, it, vi } from "vitest";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setup, alice, bob, coordination, body, id } from "./collab-fixture.ts";
 import { readCollabPolicies, collab, authorizeCollab } from "../src/collab-policy.ts";
@@ -337,5 +337,64 @@ it("labels the reviewer, not the draft's author, with the ID of a received revie
   await ledger();
   expect(console.log).toHaveBeenLastCalledWith(table);
   expect(source.getPendingMessages).toHaveBeenCalledTimes(pendingRead);
+  expect(sent).toHaveLength(8);
+});
+
+it("never republishes incomplete or extended assignment receipts after restart",async({onTestFinished})=>{
+  const {session,source,run,sent}=await fixture(onTestFinished);
+  await session().call("aimp_send",{...plan,wait_seconds:0});
+  const file=(side:string)=>join(source.store.dataDir,"joint",run.id,side+".json");
+  const original=readFileSync(file("a"),"utf8"), row=JSON.parse(original);
+  const other=JSON.parse(readFileSync(file("b"),"utf8"));
+  for (const raw of [
+    JSON.stringify({...row,hash:"bad"}),JSON.stringify({...row,unexpected:"private"}),
+    JSON.stringify({...row,status:"dropped"}),JSON.stringify({...row,id:other.id}),
+    '{"to":"other",'+original.slice(1),
+  ]) {
+    writeFileSync(file("a"),raw);
+    await expect(session().call("aimp_status",{wait_seconds:0})).rejects.toThrow("invalid_joint_receipt");
+  }
+  expect(sent).toHaveLength(2);
+});
+
+it("rechecks a local close during delivery lookups before exposing a waiting report",async({onTestFinished})=>{
+  const {source,session,run,sent}=await fixture(onTestFinished);
+  const status=vi.mocked(source.getMessageStatus);
+  status.mockImplementationOnce(async mid=>{
+    writeFileSync(join(source.store.dataDir,"joint",run.id,"closed"),"{}");
+    return {id:mid,sender_address:desk,status:"delivered",queued_at_ms:Date.now(),expires_at_ms:Date.now()+300000};
+  });
+  await expect(session().call("aimp_send",{...plan,wait_seconds:0})).rejects.toThrow("joint_closed");
+  expect(sent).toHaveLength(2);
+});
+
+it("submits only the two focus choices presented when a queued MCP request was accepted",async({onTestFinished})=>{
+  const {session,source,run,sent}=await fixture(onTestFinished);
+  const args={...plan,wait_seconds:0};
+  const active=session().call("aimp_send",args);
+  args.focus_b="implementation";
+  expect(await active).toMatchObject({state:"waiting"});
+  const kept=JSON.parse(readFileSync(join(source.store.dataDir,"joint",run.id,"dispatch.json"),"utf8"));
+  expect(kept).toEqual(plan);
+  expect(sent).toHaveLength(2);
+});
+
+it("rechecks local close at the ACK boundary and retains both verified results",async({onTestFinished})=>{
+  const {session,source,run,sent,pending,workers}=await fixture(onTestFinished);
+  await session().call("aimp_send",{...plan,wait_seconds:0});
+  await workers();
+  expect(pending.get(desk)).toHaveLength(2);
+  const post=vi.mocked(source.ackPendingMessages).getMockImplementation()!;
+  vi.mocked(source.ackPendingMessages).mockImplementationOnce(async(ids,base,signal,bound)=>{
+    const key=source.store.requireKeyPair().keyFingerprint;
+    const current=()=>bound?.(source.store.requireConfig(),key);
+    current();
+    writeFileSync(join(source.store.dataDir,"joint",run.id,"closed"),"{}");
+    if(current()===false)throw Error("enrollment_changed");
+    return post(ids,base,signal,bound);
+  });
+  await expect(session().call("aimp_status",{wait_seconds:0})).rejects.toThrow("joint_closed");
+  expect(pending.get(desk)).toHaveLength(2);
+  expect(source.store.loadInbox()).toHaveLength(2);
   expect(sent).toHaveLength(8);
 });

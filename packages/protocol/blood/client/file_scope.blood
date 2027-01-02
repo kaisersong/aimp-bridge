@@ -1,0 +1,187 @@
+namespace aimp
+
+// Restrictions compose by intersection. Route numbers 0..3 match the
+// preflight matrix, 4 denotes an omitted restriction. A conflict (0)
+// and an invalid input (16) both stop effects but have different causes.
+priv fn restricted_routes(mask: u32, route: u32) -> u32 {
+    if mask > 15 || route > 4 { return 16 }
+    if route == 4 { return mask }
+    mask & (1u32 << route)
+}
+
+@export("aimp_file_routes") pub fn aimp_file_routes(policy: [u8], peer: [u8], scope: u32, effect: u32) -> u32 {
+    let mine = transport_mask(std.text.from_utf8_slice(policy) ?? return 16)
+    let theirs = transport_mask(std.text.from_utf8_slice(peer) ?? return 16)
+    if mine > 15 || theirs > 15 { return 16 }
+    restricted_routes(restricted_routes(mine & theirs,scope),effect)
+}
+
+// Bind a batch before claiming it, after the claim, and again at each
+// external effect. No credentials, URLs, file contents or paths enter here.
+@export("aimp_file_binding") pub fn aimp_file_binding(session: u32, batch: u32, scope: u32, active: u32, expiry: f64, now: f64) -> u32 {
+    if session != 1 { return 2 }
+    if batch != 1 { return 3 }
+    if scope != 1 || active != 1 { return 4 }
+    if expiry > now { return 1 }
+    5
+}
+
+@export("aimp_file_batch") pub fn aimp_file_batch(count: u32, policy: [u8], restricted: u32, delegate: u32, storage: u32) -> u32 {
+    let mask = transport_mask(std.text.from_utf8_slice(policy) ?? return 0)
+    if count < 1 || count > 32 || restricted_routes(mask,restricted) > 15 { return 0 }
+    if delegate == 0 { return 1 }
+    if delegate == 1 && storage == 0 && count == 1 && mask == 8 && restricted_routes(mask,restricted) == 8 { return 2 }
+    0
+}
+
+// Stopping at an uncertain dispatch is mandatory. A successful upload
+// does not prove notification or download. Only a verified receipt is final.
+priv fn send_failure(code: str) -> str {
+    if code == "denied" { return "文件授权或存储访问被拒绝" }
+    if code == "expired" { return "文件授权已过期" }
+    if code == "unconfigured" { return "请检查文件传输配置" }
+    if code == "identity_mismatch" { return "设备或证书不匹配" }
+    if code == "integrity_failed" { return "签名或文件校验失败" }
+    if code == "timeout" { return "连接超时" }
+    if code == "unreachable" { return "网络不可达" }
+    if code == "unavailable" { return "通道或文件不可用" }
+    if code == "auth_unavailable" { return "无法核实授权，请检查 Relay 连接" }
+    if code == "refused" { return "连接被拒绝" }
+    "操作结果无法确认"
+}
+
+@export("aimp_file_failure") pub fn aimp_file_failure(reason: [u8], mut dst: [u8]) -> u32 {
+    emit_text(send_failure(std.text.from_utf8_slice(reason) ?? ""),mut dst)
+}
+
+@export("aimp_file_result") pub fn aimp_file_result(route: u32, phase: [u8], sent: u32, notice: u32, proof: u32, error: [u8], mut dst: [u8]) -> u32 {
+    let state = std.text.from_utf8_slice(phase) ?? return 0
+    let code = std.text.from_utf8_slice(error) ?? return 0
+    if route > 3 || sent > 1 || !cli_in(state,"pending,stored,received") { return 0 }
+    if code.is_empty() {
+        if sent != 1 { return 0 }
+        if route == 3 && state == "stored" && notice == 1 && proof == 0 {
+            return emit_text("{\"status\":\"waiting\",\"message\":\"文件已加密存入 R2，等待接收方下载并校验。\"}",mut dst)
+        }
+        if route != 3 && state == "received" && proof == 1 && notice == 0 {
+            return emit_text("{\"status\":\"received\",\"message\":\"收件方已校验并保存文件。\"}",mut dst)
+        }
+        return 0
+    }
+    let status = if sent == 1 { "pending" } else { "blocked" }
+    let reason = if file_stop(code) || transport_failure(code) > 0 { code } else { "unknown" }
+    let why = send_failure(reason)
+    let hint = if sent == 0 { "文件未发送。" }
+        else if state == "stored" { "R2 已暂存，通知结果待确认。请查原传输，暂不重发。" }
+        else { "传输结果待确认。请查原记录，暂不重传。" }
+    emit_text("{\"status\":\"$status\",\"reason\":\"$reason\",\"message\":\"$why。$hint\"}",mut dst)
+}
+
+// Transient transport errors can advance to another advertised address.
+// Never advance after a denial, a mismatched endpoint or a dispatched PUT.
+@export("aimp_file_alternate") pub fn aimp_file_alternate(reason: [u8], action: [u8]) -> u32 {
+    if !cli_in(std.text.from_utf8_slice(action) ?? "","probe,status") { return 0 }
+    yn(cli_in(std.text.from_utf8_slice(reason) ?? "","lan_not_found,peer_not_found,tailscale_unavailable,refused,unreachable,timeout,handshake_timeout"))
+}
+
+// Bind network reads to one selected Relay. Native code parses the URL,
+// validates Ed25519 key material and derives fingerprints without exporting it.
+@export("aimp_file_origin") pub fn aimp_file_origin(protocol: [u8], host: [u8], same_origin: u32, selected: u32, owner: u32, configured: u32, fingerprint: u32) -> u32 {
+    if same_origin != 1 || selected != 1 || owner != 1 || configured != 1 || fingerprint != 1 { return 0 }
+    let scheme = std.text.from_utf8_slice(protocol) ?? return 0
+    let name = std.text.from_utf8_slice(host) ?? return 0
+    if name.is_empty() { return 0 }
+    if scheme == "https:" || (scheme == "http:" && cli_in(name,"localhost,127.0.0.1,[::1]")) { return 1 }
+    0
+}
+
+@export("aimp_file_pair") pub fn aimp_file_pair(me: [u8], peer: [u8], distinct: u32) -> u32 {
+    if distinct != 1 { return 0 }
+    decide_pair(me,peer)
+}
+
+@export("aimp_file_permission") pub fn aimp_file_permission(outbound: [u8], back: [u8], mut dst: [u8]) -> u32 {
+    let forward = std.text.from_utf8_slice(outbound) ?? ""
+    let reverse = std.text.from_utf8_slice(back) ?? ""
+    if forward == "unknown" || forward.is_empty() { return emit_text("auth_unavailable",mut dst) }
+    if forward == "tier_matched" && reverse == "tier_matched" { return emit_text("allowed",mut dst) }
+    emit_text("denied",mut dst)
+}
+
+// 1 read, 2 explicit refusal. A redirected response is never authoritative.
+@export("aimp_file_http") pub fn aimp_file_http(status: u32, redirected: u32) -> u32 {
+    decide_file_http(status, redirected)
+}
+
+priv fn decide_file_http(status: u32, redirected: u32) -> u32 {
+    if redirected != 0 { return 0 }
+    if status == 401 || status == 403 { return 2 }
+    yn(status == 200)
+}
+
+@export("aimp_file_mail_error") pub fn aimp_file_mail_error(status: u32, local: [u8], timeout: u32, offline: u32, mut dst: [u8]) -> u32 {
+    if decide_file_http(status,0) == 2 { return emit_text("denied",mut dst) }
+    let code = std.text.from_utf8_slice(local) ?? ""
+    if cli_in(code,"integrity_failed,identity_mismatch,denied,expired") { return emit_text(code,mut dst) }
+    if timeout == 1 { return emit_text("timeout",mut dst) }
+    if offline == 1 { return emit_text("unreachable",mut dst) }
+    emit_text("unavailable",mut dst)
+}
+
+@export("aimp_file_mail_state") pub fn aimp_file_mail_state(status: [u8], tier: [u8], present: u32) -> u32 {
+    let state = std.text.from_utf8_slice(status) ?? return 0
+    if state != "waiting" && state != "delivered" { return 0 }
+    let level = std.text.from_utf8_slice(tier) ?? return 0
+    if present == 0 || (present == 1 && (level == "L2" || level == "L3")) { return 1 }
+    0
+}
+
+// Check the original signed outer routing before accepting a cloud offer.
+// A repeated copy is valid only when packet id and signature are identical.
+@export("aimp_file_mail_route") pub fn aimp_file_mail_route(sender: u32, receiver: u32, device: u32, thread: u32, key: u32, packet: u32, nonce: u32) -> u32 {
+    yn(sender == 1 && receiver == 1 && device == 1 && thread == 1 && key == 1 && packet == 1 && nonce == 1)
+}
+@export("aimp_file_mail_copy") pub fn aimp_file_mail_copy(first: u32, signature: u32, packet: u32) -> u32 {
+    yn(first == 1 || (first == 0 && signature == 1 && packet == 1))
+}
+
+// Check the durable journal before network use, including when the sender
+// needs to recover a receipt after an unknown upload. The object identifiers,
+// content key, private URLs and paths never enter the guest.
+@export("aimp_file_journal") pub fn aimp_file_journal(route: u32, phase: [u8], fields: u32, stored: u32, grant: u32, notice: u32, receipt: u32) -> u32 {
+    let state = std.text.from_utf8_slice(phase) ?? return 0
+    if route > 3 || receipt > 1 || notice > 1 || (state == "received") != (receipt == 1) { return 0 }
+    if route == 3 {
+        if stored != 1 || grant != 1 || fields != 5+notice+receipt { return 0 }
+        if state == "pending" && notice != 0 { return 0 }
+        if state == "stored" { return 1 }
+    } else if stored != 0 || grant != 0 || notice != 0 || fields != 3+receipt { return 0 }
+    if state == "pending" { return 1 }
+    if state == "received" { return 2 }
+    0
+}
+
+@export("aimp_file_revision") pub fn aimp_file_revision(exists: u32, expected: u32, prior: u32, identical: u32) -> u32 {
+    if exists == 0 && expected == 0 { return 1 }
+    if exists != 1 || expected != 1 { return 0 }
+    if identical == 1 { return 2 }
+    if prior == 1 { return 1 }
+    0
+}
+
+// Only equality and presence flags enter Blood. A live inbox may fix the
+// original key while a notice is pending. Once observed, no subsequent read
+// can silently drop that pin, even if the public directory is unchanged.
+// 0 stop, 1 keep the snapshot, 2 remember the newly verified pin.
+@export("aimp_file_pin") pub fn aimp_file_pin(notice: u32, pinned: u32, present: u32, address: u32, key: u32, fingerprint: u32, unchanged: u32) -> u32 {
+    if notice > 1 || pinned > 1 || present > 1 { return 0 }
+    if present == 0 { return yn(pinned == 0) }
+    if address != 1 || key != 1 || fingerprint != 1 { return 0 }
+    if pinned == 1 { return yn(unchanged == 1) }
+    if notice == 1 { return 2 }
+    0
+}
+
+@export("aimp_file_current") pub fn aimp_file_current(relay: u32, device: u32, credential: u32, destination: u32) -> u32 {
+    yn(relay == 1 && device == 1 && credential == 1 && destination == 1)
+}

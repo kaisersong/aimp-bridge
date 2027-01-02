@@ -3,11 +3,7 @@
  * trim+case-insensitive exact name. Fuzzy matching is closed.
  */
 
-import {
-  deriveShortGroupId,
-  validateGroupId,
-  validateShortGroupId,
-} from "@aimp-relay/protocol";
+import { bloodNumber, bloodText } from "@aimp-relay/protocol";
 import { GROUP_NAME_CACHE_TTL_MS, type GroupSummary } from "./group-contract.ts";
 
 export interface RouteCandidate {
@@ -33,28 +29,16 @@ export function normalizeRouteQuery(raw: string): string {
 }
 
 export function looksLikeGroupId(query: string): boolean {
-  const q = query.trim();
-  const bare = q.startsWith("#") ? q.slice(1) : q;
-  if (validateGroupId(bare)) return true;
-  const at = bare.toLowerCase().indexOf("@groups.");
-  if (at > 0 && validateGroupId(bare.slice(0, at))) return true;
-  return false;
+  return bloodNumber("target_kind",query.trim()) === 1;
 }
 
 export function looksLikeShortId(query: string): boolean {
-  const bare = (query.trim().startsWith("#") ? query.trim().slice(1) : query.trim()).toLowerCase();
-  if (validateShortGroupId(bare)) return true;
-  // Spec display form: grp_xxxx (prefix of the 128-bit id, not a full group_id)
-  if (/^grp_[0-9a-f]{4,31}$/.test(bare)) return true;
-  return false;
+  return bloodNumber("target_kind",normalizeRouteQuery(query)) === 2;
 }
 
 export function parseGroupIdFromQuery(query: string): string | null {
-  const bare = (query.trim().startsWith("#") ? query.trim().slice(1) : query.trim()).toLowerCase();
-  if (validateGroupId(bare)) return bare;
-  const at = bare.indexOf("@groups.");
-  if (at > 0 && validateGroupId(bare.slice(0, at))) return bare.slice(0, at);
-  return null;
+  const q = normalizeRouteQuery(query);
+  return bloodNumber("target_kind",q) === 1 ? q.replace(/^#/,"").slice(0,36) : null;
 }
 
 export class GroupNameCache {
@@ -64,7 +48,7 @@ export class GroupNameCache {
   constructor(private readonly ttlMs = GROUP_NAME_CACHE_TTL_MS) {}
 
   stale(now = Date.now()): boolean {
-    return this.groups.length === 0 || now - this.fetchedAt > this.ttlMs;
+    return this.groups.length === 0 || !bloodNumber("group_fresh", BigInt(now), BigInt(this.fetchedAt), BigInt(this.ttlMs));
   }
 
   put(groups: GroupSummary[], now = Date.now()): void {
@@ -100,17 +84,27 @@ function contactCandidates(contacts: ContactName[]): RouteCandidate[] {
   }));
 }
 
-function shortIdMatches(group: GroupSummary, queryBare: string): boolean {
-  const short = group.short_id.toLowerCase();
-  if (short === queryBare) return true;
-  if (`#${short}` === `#${queryBare}`) return true;
-  try {
-    if (deriveShortGroupId(group.group_id) === queryBare) return true;
-  } catch { /* ignore invalid ids in cache */ }
-  if (queryBare.startsWith("grp_") && group.group_id.startsWith(queryBare) && queryBare.length < group.group_id.length) {
-    return true;
+// Only projections cross the ABI. Retain the original records for display
+// and for signing. Never truncate a large directory or decide on one page.
+function matches<T>(query: string, entries: T[], select: (row:T)=>Record<string,string>): T[] {
+  const hits: T[] = [];
+  function collect(page: T[]) {
+    const rows = JSON.stringify({items:page.map(select)});
+    let mask: string;
+    try {
+      mask = bloodText("target_hits",page.length,query,rows);
+    } catch (err) {
+      if (page.length < 2 || !(err instanceof RangeError) || err.message !== "blood_input_too_large") throw err;
+      const mid = page.length >>> 1;
+      collect(page.slice(0,mid));
+      collect(page.slice(mid));
+      return;
+    }
+    if (mask.length !== page.length || /[^01]/.test(mask)) throw Error("invalid_target_mask");
+    for (const [i,row] of page.entries()) if (mask[i] === "1") hits.push(row);
   }
-  return false;
+  for (let i=0; i<entries.length; i+=256) collect(entries.slice(i,i+256));
+  return hits;
 }
 
 export function resolveExactRoute(opts: {
@@ -118,64 +112,29 @@ export function resolveExactRoute(opts: {
   groups: GroupSummary[];
   contacts: ContactName[];
 }): RouteResult {
-  const raw = opts.query.trim();
-  const norm = normalizeRouteQuery(raw);
-  const bare = norm.startsWith("#") ? norm.slice(1) : norm;
-
-  const fullId = parseGroupIdFromQuery(raw);
-  if (fullId) {
-    const hit = opts.groups.find((g) => g.group_id === fullId || g.group_address.toLowerCase() === norm);
-    if (hit) return { ok: true, kind: "group", group: hit };
-    return { ok: false, code: "no_exact_match", candidates: groupCandidates(opts.groups), query: raw };
+  const query = opts.query.trim();
+  const q = normalizeRouteQuery(query);
+  const kind = bloodNumber("target_kind",q);
+  // Older summaries have no group_address. Never require an unrelated
+  // display field for an exact name, short identifier or full ID.
+  const groups = matches(q,opts.groups,(g):Record<string,string>=>{
+    if (kind===1) return {id:g.group_id,address:g.group_address?.toLowerCase() ?? ""};
+    if (kind===2) return {id:g.group_id,short:g.short_id?.toLowerCase() ?? ""};
+    return {name:normalizeRouteQuery(g.name)};
+  });
+  const contacts = kind <= 2 ? [] : matches(q,opts.contacts,c=>({
+    name:normalizeRouteQuery(c.name),peer:normalizeRouteQuery(c.address),
+  }));
+  const choice = bloodNumber("target_choice",kind,groups.length,contacts.length);
+  if (choice === 1) return {ok:true,kind:"group",group:groups[0]!};
+  if (choice === 2) return {ok:true,kind:"contact",address:contacts[0]!.address};
+  if (choice === 3) return {ok:true,kind:"contact",address:query};
+  if (choice === 4 || choice === 5) {
+    return {ok:false,code:choice===4 ? "duplicate_group_name" : "ambiguous_route",query,
+      candidates:[...groupCandidates(groups),...contactCandidates(contacts)]};
   }
-
-  if (looksLikeShortId(raw)) {
-    const hits = opts.groups.filter((g) => shortIdMatches(g, bare));
-    if (hits.length === 1) return { ok: true, kind: "group", group: hits[0]! };
-    if (hits.length > 1) {
-      return { ok: false, code: "ambiguous_route", candidates: groupCandidates(hits), query: raw };
-    }
-    return { ok: false, code: "no_exact_match", candidates: groupCandidates(opts.groups), query: raw };
-  }
-
-  const nameHits = opts.groups.filter((g) => normalizeRouteQuery(g.name) === norm);
-  const contactHits = opts.contacts.filter((c) =>
-    normalizeRouteQuery(c.name) === norm || normalizeRouteQuery(c.address) === norm,
-  );
-
-  if (nameHits.length > 1) {
-    return {
-      ok: false,
-      code: "duplicate_group_name",
-      candidates: [...groupCandidates(nameHits), ...contactCandidates(contactHits)],
-      query: raw,
-    };
-  }
-  if (nameHits.length === 1 && contactHits.length > 0) {
-    return {
-      ok: false,
-      code: "ambiguous_route",
-      candidates: [...groupCandidates(nameHits), ...contactCandidates(contactHits)],
-      query: raw,
-    };
-  }
-  if (nameHits.length === 1) return { ok: true, kind: "group", group: nameHits[0]! };
-  if (contactHits.length === 1) return { ok: true, kind: "contact", address: contactHits[0]!.address };
-  if (contactHits.length > 1) {
-    return { ok: false, code: "ambiguous_route", candidates: contactCandidates(contactHits), query: raw };
-  }
-
-  // Federated 1:1 address with no group-name collision stays on the existing peer path.
-  if (raw.includes("@") && !raw.toLowerCase().includes("@groups.")) {
-    return { ok: true, kind: "contact", address: raw };
-  }
-
-  return {
-    ok: false,
-    code: "no_exact_match",
-    candidates: [...groupCandidates(opts.groups), ...contactCandidates(opts.contacts)],
-    query: raw,
-  };
+  return {ok:false,code:"no_exact_match",query,
+    candidates:[...groupCandidates(opts.groups),...(choice===6 ? [] : contactCandidates(opts.contacts))]};
 }
 
 export function formatRouteFailure(result: Extract<RouteResult, { ok: false }>): string {

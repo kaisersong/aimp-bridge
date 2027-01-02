@@ -165,3 +165,31 @@ describe("tailnet selection", () => {
     expect(os.exec).not.toHaveBeenCalled();
   });
 });
+
+it("does not enumerate an excluded interface class",async()=>{
+  expect(await listenAddresses(2)).toEqual({lan:["10.20.1.12"],tailscale:[]});
+  expect(os.exec.mock.calls.map(([p])=>p)).toEqual(["/usr/sbin/networksetup"]);
+  os.exec.mockClear();
+  expect(await listenAddresses(4)).toEqual({lan:[],tailscale:self.TailscaleIPs});
+  expect(os.exec.mock.calls.map(([,argv])=>argv)).toEqual([["status","--json"]]);
+});
+it.each(["blackhole","prohibit","unreachable","local","multicast"])("refuses a non-unicast Linux route tagged %s",async type=>{
+  os.platform.mockReturnValue("linux");
+  os.exec.mockReturnValue(JSON.stringify([{type,dev:"en0",prefsrc:"10.20.1.12"}]));
+  expect(await probe("lan","10.20.1.32")).toEqual({code:"lan_not_found"});
+});
+it("does not select an ambiguous address on two local interfaces",async()=>{
+  os.networkInterfaces.mockReturnValue({...interfaces,utun10:interfaces.utun8});
+  expect(await probe("tailscale","100.80.0.2")).toEqual({code:"tailscale_unavailable"});
+  expect((await listenAddresses()).tailscale).toEqual([]);
+});
+it("rejects malformed local prefixes and local network or broadcast addresses",async()=>{
+  for(const address of ["10.20.1.0","10.20.1.255"]){
+    os.networkInterfaces.mockReturnValue({en0:[addr(address,24)]});
+    expect(await probe("lan","10.20.1.20")).toEqual({code:"lan_not_found"});
+  }
+  for(const cidr of ["10.20.1.12/+24","10.20.1.12/24/x","10.20.4.1/24"]){
+    os.networkInterfaces.mockReturnValue({en0:[{address:"10.20.1.12",internal:false,cidr}]});
+    expect(await probe("lan","10.20.1.20")).toEqual({code:"lan_not_found"});
+  }
+});

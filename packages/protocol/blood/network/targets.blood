@@ -1,0 +1,119 @@
+namespace aimp
+
+// Host supplies the ECMAScript-trimmed, lower-cased query and display names.
+// Explicit IDs never fall through to a similarly named person or group.
+priv fn short_group(s: str) -> bool {
+    s.len() >= 8 && s.len() <= 13 && s.starts_with("g") && lower_hex(s[1..s.len()])
+}
+
+priv fn full_target(bare: str) -> bool {
+    if full_group_id(bare) { return true }
+    if bare.len() < 44 || bare.byte(36) != 64 { return false }
+    full_group_id(bare[0..36]) && std.text.ascii_lower_str(bare[36..bare.len()].clone()).starts_with("@groups.")
+}
+
+priv fn target_kind(query: str) -> u32 {
+    let bare = query.strip_prefix("#") ?? query.clone()
+    if full_target(bare) { return 1 }
+    if short_group(bare) || (bare.len() >= 8 && bare.len() < 36 && bare.starts_with("grp_") && lower_hex(bare[4..bare.len()])) { return 2 }
+    if query.contains("@") && !query.contains("@groups.") { return 3 }
+    4
+}
+
+@export("aimp_target_kind") pub fn aimp_target_kind(input: [u8]) -> u32 {
+    let q = std.text.from_utf8_slice(input) ?? return 0
+    target_kind(q)
+}
+
+priv fn target_hit(kind: u32, bare: str, q: str, entry: std.json.DocNode) -> bool {
+    if entry.get("peer") is .Some(_) {
+        return kind > 2 && (field(entry,"peer") == q || field(entry,"name") == q)
+    }
+    if kind > 2 { return field(entry,"name") == q }
+    let id = field(entry,"id")
+    if kind == 1 {
+        if id != bare[0..36] { return false }
+        return bare.len() == 36 || (group_endpoint(id,bare) && field(entry,"address") == bare)
+    }
+    if field(entry,"short") == bare { return true }
+    if full_group_id(id) && bare.starts_with("g") && bare.len() == 9 && id[4..12] == bare[1..9] { return true }
+    bare.starts_with("grp_") && id.len() > bare.len() && id.starts_with(bare)
+}
+
+// One mask per bounded page. Decide only after counting matches on every
+// page. A collision on a later page is as important as one on the first.
+@export("aimp_target_hits") pub fn aimp_target_hits(input: [u8], rows: [u8], mut dst: [u8]) -> u32 {
+    let q = std.text.from_utf8_slice(input) ?? return 0
+    let kind = target_kind(q)
+    let bare = q.strip_prefix("#") ?? q.clone()
+    let doc = strict(rows) ?? return 0
+    let items = doc.root().get("items") ?? return 0
+    if !items.is_array() { return 0 }
+    let it = items.elems()
+    let i: u64 = 0
+    loop {
+        let .Some(entry) = it.next(items) else { break }
+        if i >= dst.len() || i >= 256 || !entry.is_object() { return 0 }
+        dst[i] = if target_hit(kind,bare,q,entry) { 49 } else { 48 }
+        i += 1
+    }
+    i.to_u32()
+}
+
+// 1 group, 2 contact, 3 literal peer, 4 duplicate name, 5 ambiguous,
+// 6 unmatched group identifier, 7 no exact match.
+@export("aimp_target_choice") pub fn aimp_target_choice(kind: u32, groups: u32, contacts: u32) -> u32 {
+    if kind == 1 || kind == 2 {
+        if groups == 0 { return 6 }
+        if groups > 1 { return 5 }
+        return 1
+    }
+    if kind != 3 && kind != 4 { return 7 }
+    if groups > 1 { return 4 }
+    if (groups == 1 && contacts > 0) || contacts > 1 { return 5 }
+    if groups == 1 { return 1 }
+    if contacts == 1 { return 2 }
+    if kind == 3 { return 3 }
+    7
+}
+
+@export("aimp_target_lookup") pub fn aimp_target_lookup(ready: u32, desktop: u32, mentions: u32, input: [u8]) -> u32 {
+    let name = std.text.from_utf8_slice(input) ?? return 0
+    if ready != 1 || desktop != 0 { return 0 }
+    if mentions == 1 || !name.contains("@") || name.contains("@groups.") { return 1 }
+    0
+}
+
+// A group address uses the same lower-case DNS grammar as a direct
+// address. A valid group ID plus a prefix is not proof of a full address.
+priv fn group_endpoint(id: str, address: str) -> bool {
+    full_group_id(id) && address.len() <= 254 && address.starts_with("$id@groups.") && address_status(address) == 1
+}
+
+priv fn group_summary_shape(row: std.json.DocNode) -> bool {
+    let name = field(row,"name")
+    group_endpoint(field(row,"group_id"),field(row,"group_address")) &&
+        short_group(field(row,"short_id")) && membership_label(field(row,"membership_id")) &&
+        occupied(name) && utf16_size(name) <= 64
+}
+
+// Only entropy generation and ECMAScript normalization stay in the host.
+// 0 create, 1 canonical short name, 2 canonical federated address.
+@export("aimp_group_name") pub fn aimp_group_name(kind: u32, source: [u8], domain: [u8], mut dst: [u8]) -> u32 {
+    let raw = std.text.from_utf8_slice(source) ?? return 0
+    if kind == 0 {
+        if !decision_id(raw) || domain.len() != 0 { return 0 }
+        return emit_text("grp_$raw",mut dst)
+    }
+    if !full_group_id(raw) { return emit_text("!",mut dst) }
+    if kind == 1 && domain.len() == 0 {
+        let short = raw[4..12]
+        return emit_text("g$short",mut dst)
+    }
+    if kind != 2 { return 0 }
+    let host = std.text.from_utf8_slice(domain) ?? return 0
+    if host.is_empty() { return emit_text("?",mut dst) }
+    let address = "$raw@groups.$host"
+    if !group_endpoint(raw,address) { return emit_text("-",mut dst) }
+    emit_text(address,mut dst)
+}

@@ -1,0 +1,42 @@
+namespace aimp
+
+// Shared by the network module, Bridge preflight and the native client.
+// Host performs ECMAScript Unicode trimming/case normalization for its public
+// string API. No non-ASCII characters survive label validation.
+priv fn reserved(token: str) -> bool {
+    token == "admin" || token == "relay" || token == "system" || token == "support" ||
+        token == "abuse" || token == "postmaster" || token == "security" || token == "www" || token == "api"
+}
+
+priv fn label(s: str, agent: bool) -> bool {
+    if s.is_empty() || s.len() > 63 || (!agent && s.ends_with("-")) { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { continue }
+        if i == 0 || (c != 45 && (!agent || c != 95)) { return false }
+    }
+    true
+}
+
+// Success is 1. Error order and the first failing label are part of the
+// existing CLI contract. Indices start at 16 to leave room for fixed errors.
+priv fn address_status(s: str) -> u32 {
+    let at = std.bytes.find_byte(s,0,s.len(),64)
+    if at == 0 || at == s.len() || s[at+1..s.len()].contains("@") { return 2 }
+    let name = s[0..at].clone()
+    if !label(name,true) { return 3 }
+    if reserved(name) { return 4 }
+    let dot = std.bytes.find_byte(s,at+1,s.len(),46)
+    if dot == s.len() || !s[dot+1..s.len()].contains(".") { return 5 }
+    let start = at+1
+    let index: u32 = 16
+    loop {
+        let end = std.bytes.find_byte(s,start,s.len(),46)
+        if !label(s[start..end],false) { return index }
+        if end == s.len() { break }
+        index += 1
+        start = end+1
+    }
+    if reserved(s[at+1..dot]) { return 6 }
+    1
+}

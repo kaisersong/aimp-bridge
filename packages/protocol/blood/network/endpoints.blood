@@ -1,0 +1,85 @@
+namespace aimp
+
+// Outbound request contract for the installed Bridge, browser templates
+// and native adapter. The build executes every method against the inbound
+// Blood router. :id is exactly one encoded segment. Query strings belong
+// to the host signing the final URL. Neither login codes nor IDs enter here.
+@export("aimp_endpoint") pub fn aimp_endpoint(index: u32, mut dst: [u8]) -> u32 {
+    let record = endpoint_record(index)
+    if record.is_empty() { return 0 }
+    emit_text(record,mut dst)
+}
+
+priv fn endpoint_record(index: u32) -> str {
+    if index == 0 { return "signupCode POST signup.code /aimp/v1/users/email-code" }
+    if index == 1 { return "signupRegister POST signup.register /aimp/v1/users/register" }
+    if index == 2 { return "ownerRegister POST signup.register /aimp/v1/owners/register" }
+    if index == 3 { return "ownerLink POST owner.link /aimp/v1/owner-links" }
+    if index == 4 { return "permissionRequest POST friend.request /aimp/v1/permission-requests" }
+    if index == 5 { return "linkStart POST link.start /aimp/v1/link/device-requests" }
+    if index == 6 { return "linkPoll POST link.poll /aimp/v1/link/device-requests/poll" }
+    if index == 7 { return "linkLookup GET link.info /aimp/v1/link/device-requests/:id" }
+    if index == 8 { return "linkInfo GET link.info /aimp/v1/device-links/:id" }
+    if index == 9 { return "linkApprove POST link.approve /aimp/v1/link/device-requests/approve" }
+    if index == 10 { return "linkApproveCode POST link.approve_code /aimp/v1/device-links/:id/approve" }
+    if index == 11 { return "deviceRevoke POST device.revoke /aimp/v1/devices/:id/revoke" }
+    if index == 12 { return "deviceEmail GET,POST device.email /aimp/v1/devices/existing-email" }
+    if index == 13 { return "authSummary GET auth.summary /aimp/v1/auth/summary" }
+    if index == 14 { return "authAgents GET auth.agents /aimp/v1/auth/agents" }
+    if index == 15 { return "authDelete DELETE auth.delete /aimp/v1/auth/agents/:id" }
+    if index == 16 { return "authMe GET auth.me /aimp/v1/auth/me" }
+    if index == 17 { return "myAgents GET me.agents /aimp/v1/users/me/agents" }
+    if index == 18 { return "authLogin POST auth.login /aimp/v1/auth/login" }
+    if index == 19 { return "authCode POST auth.login /aimp/v1/auth/login/code" }
+    if index == 20 { return "authSelect POST auth.login /aimp/v1/auth/login/select" }
+    if index == 21 { return "authVerify POST auth.verify /aimp/v1/auth/existing-email" }
+    if index == 22 { return "authEmailCode POST auth.email_code /aimp/v1/auth/email/code" }
+    if index == 23 { return "authEmail PATCH auth.update /aimp/v1/auth/email" }
+    if index == 24 { return "authLogout POST auth.logout /aimp/v1/auth/logout" }
+    if index == 25 { return "resolve GET directory.resolve /aimp/v1/directory/resolve/:id" }
+    if index == 26 { return "friends GET friend.list /aimp/v1/friends" }
+    if index == 27 { return "friendInvite POST friend.invite /aimp/v1/friends/invites" }
+    if index == 28 { return "friendAccept POST friend.accept /aimp/v1/friends/accept" }
+    if index == 29 { return "friendConfirm POST friend.confirm /aimp/v1/friends/confirm" }
+    if index == 30 { return "friendRemove DELETE friend.remove /aimp/v1/friends/:id" }
+    if index == 31 { return "friendRevoke POST friend.remove /aimp/v1/friends/:id/revoke" }
+    if index == 32 { return "friendAgents GET,PUT,PATCH friend.agents /aimp/v1/friends/:id/agents" }
+    if index == 33 { return "friendPermissions POST,PATCH friend.permissions /aimp/v1/friends/:id/permissions" }
+    if index == 34 { return "friendBrake POST friend.brake /aimp/v1/friends/:id/turn-brake" }
+    if index == 35 { return "friendContinue POST friend.brake /aimp/v1/friends/:id/turn-brake/continue" }
+    if index == 36 { return "friendLimit POST friend.brake /aimp/v1/friends/:id/turn-brake/limit" }
+    if index == 37 { return "hostAuthorize POST host.authorize /aimp/v1/host-wakes" }
+    if index == 38 { return "hostConnect GET host.connect /aimp/v1/host-wakes/:id" }
+    if index == 39 { return "inboxConnect GET inbox.ws /aimp/v1/ws/:id" }
+    if index == 40 { return "messageSend POST message.send /aimp/v1/messages" }
+    if index == 41 { return "messageStatus GET message.status /aimp/v1/messages/:id/status" }
+    if index == 42 { return "messagePending GET message.pending /aimp/v1/messages/pending" }
+    if index == 43 { return "messageAck POST message.ack /aimp/v1/messages/pending/ack" }
+    if index == 44 { return "groupList GET group.list /aimp/v1/groups" }
+    if index == 45 { return "groupCreate POST group.create /aimp/v1/groups" }
+    if index == 46 { return "groupKey GET group.key /aimp/v1/groups/relay-key" }
+    if index == 47 { return "groupDetail GET group.detail /aimp/v1/groups/:id" }
+    if index == 48 { return "groupInvitations GET group.invitations /aimp/v1/groups/invites" }
+    if index == 49 { return "groupAccept POST group.accept /aimp/v1/groups/invites/accept" }
+    if index == 50 { return "groupDecline POST group.decline /aimp/v1/groups/invites/decline" }
+    if index == 51 { return "groupTraces GET group.traces /aimp/v1/groups/:id/traces" }
+    if index == 52 { return "groupRoster GET group.roster /aimp/v1/groups/:id/roster" }
+    if index == 53 { return "groupPull GET group.pull /aimp/v1/groups/:id/pull" }
+    if index == 54 { return "groupHistory GET group.pull /aimp/v1/groups/:id/messages" }
+    if index == 55 { return "groupSend POST group.send /aimp/v1/groups/:id/messages" }
+    if index == 56 { return "groupPending GET group.pending /aimp/v1/groups/:id/pending" }
+    if index == 57 { return "groupAckPending POST group.ack_pending /aimp/v1/groups/:id/pending/ack" }
+    if index == 58 { return "groupGrant POST group.grant /aimp/v1/groups/:id/wake-grants" }
+    if index == 59 { return "groupCursor POST group.cursor /aimp/v1/groups/:id/cursor" }
+    if index == 60 { return "groupAck POST group.cursor /aimp/v1/groups/:id/ack" }
+    if index == 61 { return "groupSettings POST group.settings /aimp/v1/groups/:id/settings" }
+    if index == 62 { return "groupMembers POST group.members /aimp/v1/groups/:id/members" }
+    if index == 63 { return "groupInvite POST group.invite /aimp/v1/groups/:id/invites" }
+    if index == 64 { return "groupLeave POST group.leave /aimp/v1/groups/:id/leave" }
+    if index == 65 { return "groupKick POST group.kick /aimp/v1/groups/:id/kick" }
+    if index == 66 { return "groupDissolve POST group.dissolve /aimp/v1/groups/:id/dissolve" }
+    if index == 67 { return "groupWake POST group.wake_mode /aimp/v1/groups/:id/wake-mode" }
+    if index == 68 { return "groupBrake POST group.brake /aimp/v1/groups/:id/brake/reset" }
+    if index == 69 { return "friendStatus GET friend.status /aimp/v1/friends/invites/status" }
+    ""
+}

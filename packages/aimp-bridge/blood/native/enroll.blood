@@ -1,0 +1,113 @@
+namespace aimp
+
+priv fn prompt(label:str,secret:bool=false) -> str needs {Platform,std.sys.Stdio} fails { BridgeFault } {
+    std.sys.Stdio.eprintln(label)
+    let n=Platform.line(1024,bit(secret),0)
+    if secret {std.sys.Stdio.eprintln("")}
+    js_trim(take_text(n,"confirmation_aborted")?)
+}
+
+priv fn enrollment(res:Reply,kind:str,expected:str) -> str fails { BridgeFault } {
+    let data=page(res,"invalid_enrollment_response")?
+    let secret=if kind=="account" {j(data,"owner_token")} else {j(data,"device_code")}
+    let row=patch(data,["owner_token","","device_code","","credential",q(if !js_trim(secret).is_empty() {"present"} else {""})])
+    let check=patch(expected,["kind",q(kind),"http","${res.code}"])
+    ensure(aimp_enrollment_evidence(obj(["row",row,"expect",check]))==1,"invalid_enrollment_response")?
+    data
+}
+
+priv fn group_partition_dir(dir:str,cfg:str,fp:str,seal_only:bool=false) -> str needs {Platform,std.sys.Random} fails { BridgeFault } {
+    let file=join_path(dir,".group-profile")
+    if seal_only && (Platform.kind(file)==1 ||
+        Platform.kind(join_path(dir,"groups.sqlite"))==0 && Platform.kind(join_path(dir,"groups"))==0) {return dir.clone()}
+    let base=strip_slash(or_text(j(cfg,"relayUrl"),"https://relay.aimp.space"))
+    let tag=sha(arr([q("aimp-group-profile-v1"),q(base),q(base),nullable(raw(cfg,"handle")),nullable(raw(cfg,"address")),
+        nullable(raw(cfg,"deviceId")),nullable(maybe_text(fp))]))
+    let marker=read_text(file,"",64)?
+    let scope=aimp_group_partition(bit(Platform.kind(file)==1),marker,tag,tag)
+    if scope==3 || scope==4 {
+        save_bytes(file,tag,true)?
+        scope=aimp_group_partition(1,read_text(file,"",64)?,tag,tag)
+    }
+    ensure(scope==1 || scope==2,"invalid_group_profile")?
+    if seal_only || scope==1 {return dir.clone()}
+    let next=join_path(join_path(dir,"group-profiles"),tag)
+    mkdirs(next)?
+    next
+}
+
+priv fn verify_device_profile(dir:str,prior:str,kp:str) needs { Platform } fails { BridgeFault } {
+    ensure(device_key(dir)?==kp && record(join_path(dir,"config.json"))?==prior,"enrollment_changed")?
+}
+
+priv fn save_profile(dir:str,prior:str,kp:str,cfg:str) needs {Platform,std.sys.Random} fails { BridgeFault } {
+    lock_index(dir)?
+    verify_device_profile(dir,prior,kp)?
+    let _=group_partition_dir(dir,prior,j(kp,"keyFingerprint"),true)?
+    let tag=profile_tag(prior)
+    if !tag.is_empty() && tag!=profile_tag(cfg) {
+        let previous=journal(dir)?
+        let rows:Vec<str>=[]
+        let changed=false
+        for entry in previous {
+            if !has(entry,"_aimp_profile") && visible(entry,prior,tag) {
+                rows.push(patch(entry,["_aimp_profile",q(tag)]))
+                changed=true
+            } else {rows.push(entry.clone())}
+        }
+        if changed {save_json(join_path(dir,"inbox.json"),arr(rows))?}
+    }
+    save_json(join_path(dir,"config.json"),cfg)?
+    commit()?
+}
+
+priv fn login(o:Options) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let key=if o.plan==2 {initialize(o.dir,false)?} else {device_key(o.dir)?}
+    let _=signing_seed(key)?
+    let prior=record(join_path(o.dir,"config.json"))?
+    let base=relay_base(j(o.opts,"relay"),j(prior,"relayUrl"))
+    let host=must(relay_host(base),"invalid_relay")?
+    let agent=or_text(j(o.opts,"agent"),or_text(j(o.opts,"name"),"agent"))
+    let runtime=or_text(j(o.opts,"runtime"),"aimp-bridge")
+    let handle=std.text.ascii_lower_str(js_trim(j(o.opts,"handle")))
+    let timeout=std.num.parse_u64(or_text(j(o.opts,"timeout"),"120000")) ?? fail .Issue {why:"invalid_timeout"}
+    let body=obj(["agent_name",q(agent),"requested_handle",maybe_text(handle),"public_key_b64",raw(key,"publicKeyB64"),"runtime",q(runtime)])
+    let started=now()
+    let headers="Content-Type: application/json"
+    let start_path=api("linkStart")
+    let response=http("$base$start_path","POST",headers,body,"",30000,65536)?
+    let challenge=enrollment(response,"start",obj(["origin",q(base),"fp",raw(key,"keyFingerprint")]))?
+    verify_device_profile(o.dir,prior,key)?
+    let code=j(challenge,"device_code")
+    print_line(challenge)
+    let url=j(challenge,"verification_url_complete")
+    let user=j(challenge,"user_code")
+    let fp=j(key,"keyFingerprint")
+    std.sys.Stdio.eprintln("Open $url or run 'aimp-bridge owner-approve $user' after verifying fingerprint $fp")
+    let last=now()
+    let expiry=1000.0*num(challenge,"expires_in").to_f64()
+    let interval=1000.0*num(challenge,"poll_interval").to_f64()
+    let expect=obj(["fp",q(fp),"handle",q(handle)])
+    let path=api("linkPoll")
+    let error="Enrollment timed out waiting for owner approval"
+    loop {
+        let at=now()
+        let effect=aimp_login_poll(at.to_f64()-started.to_f64(),timeout.to_f64(),expiry,interval,last.to_f64()-started.to_f64())
+        ensure(effect!=0,error)?
+        if effect!=1 {std.time.sleep(std.time.millis(effect.to_i64()-2));continue}
+        let sig=sign_data(key,txt_signing_data(4,host,code,"$at","","",2048))?
+        verify_device_profile(o.dir,prior,key)?
+        let used=now().to_f64()-started.to_f64()
+        ensure(aimp_login_poll(used,timeout.to_f64(),expiry,interval,last.to_f64()-started.to_f64())==1,error)?
+        let request=obj(["device_code",q(code),"timestamp_ms","$at","sig",q(sig)])
+        let poll=http("$base$path","POST",headers,request,"",30000,65536)?
+        let data=enrollment(poll,"claim",expect)?
+        if j(data,"status")=="authorization_pending" {last=now();continue}
+        let address=parse_address(j(data,"address")) ?? fail .Issue {why:"invalid_enrollment_response"}
+        let cfg=obj(["relayUrl",q(base),"address",q(address.address),"handle",raw(data,"handle"),"deviceId",raw(data,"device_id"),
+            "agentName",q(address.name),"runtime",q(runtime)])
+        save_profile(o.dir,prior,key,cfg)?
+        print_line(obj(["status",q("enrolled"),"config",cfg]))
+        return 0
+    }
+}

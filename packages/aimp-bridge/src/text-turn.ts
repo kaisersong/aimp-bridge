@@ -1,3 +1,4 @@
+import {bloodNumber,turnLimits} from "@aimp-relay/protocol";
 import {accessSync,constants,realpathSync,readFileSync} from 'node:fs';
 import {join,dirname,delimiter,isAbsolute} from 'node:path';
 import {homedir} from 'node:os';
@@ -43,16 +44,16 @@ export async function textTurn(){
   process.stdin.setEncoding('utf8');
   for await(const part of process.stdin){
     content+=part;
-    if(content.length>4000)throw Error('invalid_text_turn');
+    if(content.length>turnLimits.body)throw Error('invalid_text_turn');
   }
-  if(!content.trim())throw Error('invalid_text_turn');
+  if(bloodNumber('turn_target','xiaok',1,content)!==3)throw Error('invalid_text_turn');
   try{
     const dist=installedRuntime();
     const text=process.env.ELECTRON_RUN_AS_NODE==='1'
       ? await xiaokTurn(dist,content,siblingNode(dist))
       : await runTextTurn(dist,content);
     const answer=redactOutboundSecrets(text).text.trim();
-    if(!answer||answer.length>4000) throw Error();
+    if(bloodNumber('turn_target','xiaok',1,answer)!==3) throw Error();
     process.stdout.write(JSON.stringify({target:'xiaok',answer})+'\n');
   }catch{throw Error('xiaok_text_turn_failed');}
 }

@@ -1,0 +1,159 @@
+namespace aimp
+
+priv fn literal_at(value: str, offset: u64, token: str) -> bool {
+    if offset+token.len() > value.len() { return false }
+    for j in 0..token.len() { if value.byte(offset+j) != token.byte(j) { return false } }
+    true
+}
+
+priv fn skip_blanks(s: str, offset: u64) -> u64 {
+    let p = offset
+    while p < s.len() && s.byte(p) == 32 { p += 1 }
+    p
+}
+
+priv fn assigned(s: str, i: u64, word: str) -> bool {
+    if !literal_at(s,i,word) { return false }
+    let j = skip_blanks(s,i+word.len())
+    if j < s.len() && (s.byte(j) == 34 || s.byte(j) == 39) { j = skip_blanks(s,j+1) }
+    j < s.len() && (s.byte(j) == 58 || s.byte(j) == 61)
+}
+
+priv fn credential(s: str, i: u64, prefix: str, bearer: bool) -> bool {
+    if !literal_at(s,i,prefix) { return false }
+    let p = i+prefix.len()
+    let size: u64 = if bearer { 8 } else { 16 }
+    if bearer {
+        let j = skip_blanks(s,p)
+        if j == p { return false }
+        p = j
+    }
+    if p+size > s.len() { return false }
+    for j in p..(p+size) {
+        let c = s.byte(j)
+        if c == 95 || c == 45 || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { continue }
+        if bearer && (c == 46 || c == 43 || c == 47) { continue }
+        return false
+    }
+    true
+}
+
+priv fn marker(s: str) -> bool {
+    for i in 0..s.len() {
+        let first = s.byte(i)
+        if first == 97 && (literal_at(s,i,"aimp_own_") || assigned(s,i,"authorization") || assigned(s,i,"accesskey") ||
+            assigned(s,i,"apikey") || assigned(s,i,"api_key") || assigned(s,i,"api-key")) { return true }
+        if first == 98 && (credential(s,i,"bearer",true) || credential(s,i,"basic",true)) { return true }
+        if first == 103 && (credential(s,i,"ghp_",false) || credential(s,i,"gho_",false) ||
+            credential(s,i,"ghu_",false) || credential(s,i,"ghs_",false) || credential(s,i,"ghr_",false)) { return true }
+        if first == 112 && assigned(s,i,"password") { return true }
+        if first == 114 && credential(s,i,"re_",false) { return true }
+        if first == 115 && (assigned(s,i,"secret") || credential(s,i,"sk-",false)) { return true }
+        if first == 116 && assigned(s,i,"token") { return true }
+        if first == 120 && literal_at(s,i,"x-amz-") { return true }
+        if first == 45 && literal_at(s,i,"-----begin") { return true }
+    }
+    false
+}
+
+// A separate ASCII view for marker checks preserves the original text, UTF-16
+// quotas and byte offsets. Unpaired surrogates and Cf are reported by ICU.
+priv fn inspect_text(s: str, limit: u32, csv: bool) -> u32 {
+    let view = ""
+    let size: u32 = 0
+    let any = false
+    let formula = false
+    let pos: u32 = 0
+    for c in s.chars() {
+        size += if c > 0xffff { 2 } else { 1 }
+        if size > limit || (c < 32 && c != 9 && c != 10 && c != 13) || (c >= 127 && c <= 159) { return 1 }
+        if csv {
+            if c == 44 || c == 10 || c == 13 || c == 0x2028 || c == 0x2029 { pos = 0 }
+            else if !js_space(c) && pos < 2 {
+                if c == 61 || c == 43 || c == 64 { formula = true }
+                pos = if pos == 0 && (c == 34 || c == 39) { 1 } else { 2 }
+            }
+        }
+        if js_space(c) {
+            view.push(" ")
+            continue
+        }
+        any = true
+        // Match the two non-ASCII code points with simple ASCII case folds.
+        let ch: u32 = if c == 0x17f { 115 } else if c == 0x212a { 107 } else if c >= 65 && c <= 90 { c+32 }
+            else if c <= 126 { c } else { 126 }
+        std.text.push_scalar(mut view,ch)
+    }
+    if !any || marker(view) { return 1 }
+    if formula { return 2 }
+    0
+}
+
+// Fixed decimal syntax only. The original spelling is used to return the
+// result so that the JS consumer can preserve signed zero.
+priv fn numeric(s: str) -> Option<f64> {
+    if s.is_empty() || s.len() > 18 { return .None }
+    let start: u64 = if s.byte(0) == 45 || s.byte(0) == 43 { 1 } else { 0 }
+    let dot = std.bytes.find_byte(s,start,s.len(),46)
+    if dot == start || dot-start > 10 || (dot < s.len() && (dot+1 == s.len() || s.len()-dot > 7)) { return .None }
+    for j in start..s.len() {
+        if j != dot && (s.byte(j)<48 || s.byte(j)>57) { return .None }
+    }
+    try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed => .None }
+}
+
+priv fn column_result(s: str) -> str {
+    let lines: u32 = 0
+    let ok = true
+    let low = ""
+    let high = ""
+    let minimum: f64 = 0.0
+    let maximum: f64 = 0.0
+    let row: u32 = 0
+    for entry in js_trim(s).split("\n") {
+        lines += 1
+        if lines > 20001 { return "{\"status\":3}" }
+        if lines == 1 {
+            if !entry.contains(",") { return "{\"status\":3}" }
+            continue
+        }
+        if !ok { continue }
+        let at: u64 = 0
+        for i in 0..entry.len() { if entry.byte(i) == 44 { at = i+1 } }
+        let last = js_trim(entry[at..entry.len()].clone())
+        let .Some(number) = numeric(last) else {
+            ok = false
+            continue
+        }
+        if row == 0 || number < minimum || (number == 0.0 && minimum == 0.0 && last.starts_with("-")) {
+            low = last.clone()
+            minimum = number
+        }
+        if row == 0 || number > maximum {
+            high = last.clone()
+            maximum = number
+            row = lines
+        } else if number == 0.0 && maximum == 0.0 && !last.starts_with("-") {
+            high = last.clone()
+        }
+    }
+    if lines < 2 { return "{\"status\":3}" }
+    if !ok { return "{\"status\":0,\"lines\":$lines}" }
+    "{\"status\":0,\"lines\":$lines,\"max\":\"$high\",\"min\":\"$low\",\"row\":$row}"
+}
+
+// 0 admission only, 1 text, 2 CSV, 3 JSON. Never emit sample content.
+@export("aimp_inspect") pub fn aimp_inspect(raw: [u8], limit: u32, kind: u32, prohibited: u32, mut dst: [u8]) -> u32 {
+    let s = std.text.from_utf8_slice(raw) ?? return 0
+    let status: u32 = if prohibited != 0 || kind > 3 { 1 } else { inspect_text(s,limit,kind == 2) }
+    if status != 0 || kind == 0 { return emit_text("{\"status\":$status}",mut dst) }
+    if kind == 2 { return emit_text(column_result(s),mut dst) }
+    if kind == 3 {
+        let doc = std.json.Doc.parse_bytes_with(raw,std.json.ParseOptions { max_depth:64,surrogates:.Reject }) ??
+            return emit_text("{\"status\":4}",mut dst)
+        if !unique(doc.root()) { return emit_text("{\"status\":4}",mut dst) }
+    }
+    let lines: u32 = 1
+    for i in 0..raw.len() { if raw[i] == 10 { lines += 1 } }
+    emit_text("{\"status\":0,\"lines\":$lines}",mut dst)
+}

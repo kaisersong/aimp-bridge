@@ -1,0 +1,113 @@
+namespace aimp
+
+test "signed profile anchor order cannot be supplied by a quote or an input field" {
+    let req="evt_r1_abababababababababababababababab"
+    let res="msg_0123456789012_abcdef123456"
+    let one=ax_parse(obj(["role",q("AXStaticText"),"value",q(req)]))
+    let two=ax_parse(obj(["role",q("AXStaticText"),"value",q(res)]))
+    for app in ["grokbot","lingeebuild","workbuddy"] {
+        let web=ax_parse(obj(["role",q("AXWebArea"),"label",q(desktop_area(app)),"element_index","1"]))
+        let binding=obj(["app",q(app),"anchors",arr([q(sha(q(req))),q(sha(q(res)))])])
+        assert aimp_service_desktop(binding)==1
+        assert desktop_proof([web.clone(),one.clone(),two.clone()],binding)==2
+        assert desktop_proof([web.clone(),two.clone(),one.clone()],binding)!=2
+        assert desktop_proof([web.clone(),two.clone()],binding)!=2
+        assert desktop_proof([web.clone(),one.clone(),one.clone(),two.clone()],binding)!=2
+        let quote=ax_parse(obj(["role",q("AXTextArea"),"value",q(req)]))
+        assert desktop_proof([web.clone(),quote,two.clone()],binding)!=2
+        let ticket="d_3a3a3a3a3a3a3a3a3a3a3a3a"
+        let notice=desktop_notice(ticket)?
+        let line=ax_parse(obj(["role",q("AXStaticText"),"value",q(notice)]))
+        assert desktop_proof([web.clone(),line.clone()],binding,ticket)==3
+        assert desktop_proof([web,line.clone(),line.clone()],binding,ticket)==0
+    }
+}
+
+test "only the expected desktop draft with a unique enabled submit button is actionable" {
+    let app="{\"app\":\"grokbot\"}"
+    let rows:Vec<Ax>=[
+        ax_parse("{\"role\":\"AXWebArea\",\"label\":\"Grok Bot\",\"element_index\":1}"),
+        ax_parse("{\"role\":\"AXHeading\",\"label\":\"Grok Bot\"}"),
+        ax_parse("{\"role\":\"AXButton\",\"label\":\"Grok Bot, 主 Bot\"}"),
+        ax_parse("{\"role\":\"AXTextArea\",\"element_token\":\"edit\",\"label\":\"提示词\",\"placeholder\":\"给 Grok Bot 发消息\",\"enabled\":true}")]
+    assert desktop_editor(rows,app)?=="edit"
+    rows[3].value="test"
+    assert (desktop_editor(rows,app) ?? "busy")=="busy"
+    rows.push(ax_parse("{\"role\":\"AXButton\",\"label\":\"发送消息\",\"element_token\":\"send\",\"enabled\":true}"))
+    assert desktop_editor(rows,app,"test",true)?=="send"
+    assert (desktop_editor(rows,app,"other",true) ?? "busy")=="busy"
+    rows.push(ax_parse("{\"role\":\"AXButton\",\"label\":\"发送消息\",\"element_token\":\"send2\",\"enabled\":true}"))
+    assert (desktop_editor(rows,app,"test",true) ?? "busy")=="busy"
+    assert blocked_row(ax_parse("{\"role\":\"AXButton\",\"label\":\"Approve once\"}"),false)
+    assert blocked_row(ax_parse("{\"role\":\"AXStaticText\",\"value\":\"仍在发送中\"}"),true)
+}
+
+test "independent sample handshake, masked client, length and control frame bounds" {
+    let head="HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+    assert socket_upgrade(head,"dGhlIHNhbXBsZSBub25jZQ==")
+    assert !socket_upgrade(head,"ZmFrZQ==")
+    let mask:Vec<u8>=[55,250,33,61]
+    let bytes=frame_bytes(1,"Hello",mask)?
+    assert std.enc.hex_str(bytes.view_of())=="818537fa213d7f9f4d5158"
+    let first:u64=0
+    assert (frame_end(bytes,mut first) ?? 77)==77
+    let incoming=std.bytes.Bytes.new()
+    let _=incoming.push_hex_decoded("810568656c6c6f")?
+    assert frame_end(incoming,mut first)?==7 && first==2
+    let bad=std.bytes.Bytes.new()
+    let _=bad.push_hex_decoded("097e0080")?
+    assert (frame_end(bad,mut first) ?? 77)==77
+}
+
+test "byte-bound local transport and query metadata" {
+    assert bearer_matches("Authorization: Bearer xyz\r\n","xyz")
+    assert !bearer_matches("Authorization: Bearer xyz\r\nAuthorization: Bearer xyz\r\n","xyz")
+    assert !bearer_matches("Authorization: Bearer xyz\r\n","xy")
+    assert query_param("/events?last_event_id=ev_12","last_event_id")=="ev_12"
+    assert authority_of("https://user@invalid.example/x")==""
+    assert private_host("100.64.0.1:1234")
+    assert private_host("100.127.255.255")
+    assert !private_host("100.128.0.1")
+    assert !private_host("10.42.0.1.invalid.example")
+}
+
+test "only custom DeepSeek V4 chat endpoints get the bounded reasoning option" {
+    for model in ["DeepSeek-V4","vendor/DEEPSEEK_v4.1","deepseek-v4-fast","provider/deepseek-v4_pro"] {
+        assert j(bounded_thinking("custom","openai_legacy",model),"type")=="disabled"
+        assert bounded_thinking("first_party","openai_legacy",model).is_empty()
+        assert bounded_thinking("custom","openai_responses",model).is_empty()
+    }
+    for model in ["deepseek-v40","deepseek-v4x","/deepseek-v4","x/y/deepseek-v4","other",""] {
+        assert bounded_thinking("custom","openai_legacy",model).is_empty()
+    }
+}
+
+test "local agent accepts only complete text with no tool calls" {
+    assert turn_answer("openai_legacy","{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"ok\"}}]}")?=="ok"
+    assert (turn_answer("openai_legacy","{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"content\":\"unsafe\"}}]}") ?? "")==""
+    assert (turn_answer("openai_legacy","{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"tool_calls\":[{}],\"content\":\"unsafe\"}}]}") ?? "")==""
+    assert turn_answer("anthropic","{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"yes\"}]}")?=="yes"
+    assert turn_answer("openai_responses","{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"yes\"}]}]}")?=="yes"
+}
+
+test "launchd arguments identify the native executable and preserve special characters" {
+    let xml=launch_plist("test.label","/tmp/one & two","/tmp/aimp-bridge","/Users/example","")
+    assert xml.contains("<string>/tmp/aimp-bridge</string><string>service</string><string>run</string>")
+    assert xml.contains("one &amp; two") && !xml.contains("cli.js") && !xml.contains("node")
+}
+
+test "SSE history exposes exactly the last 500 events in delivery order" {
+    let history=EventHistory {rows:[],start:0}
+    for i in 0..1037 {push_event(mut history,"$i")}
+    assert history.rows.len()==500
+    for i in 0..500 {assert event_at(history,i)=="${i+537}"}
+}
+
+test "only tracked ordinary text requests may share a service batch" {
+    assert aimp_service_slots("propose",1,"xiaok",1)==2
+    assert aimp_service_slots("propose",0,"xiaok",1)==1
+    assert aimp_service_slots("propose",1,"xiaok",0)==1
+    for target in ["hook","codex","webhook"] {
+        assert aimp_service_slots("propose",1,target,1)==1
+    }
+}

@@ -42,6 +42,25 @@ describe("Phase 1 L1/L2/L3 permission gate & inline attachment integrity", () =>
     expect(permissionTierName("L3")).toBe("approval_gated_exec");
   });
 
+  it("requires L2 for file-bearing discussion but preserves stronger review and approval gates", () => {
+    const inline = [{name:"file.txt",media_type:"text/plain",sha256:"0".repeat(64),content_b64:""}];
+    for (const material of [{ inline_attachments: inline }, {artifacts:[{ref:"fixture",version:1,sha256:"0".repeat(64)}]},
+      {payload:{aimp_file_v1:"fixture"}}]) {
+      for (const act of ["chat","inform","progress","clarify"] as const) {
+        const msg = makeInner(act, material);
+        expect(evaluatePermissionGate("L1",msg)).toMatchObject({allowed:false,requiredTier:"L2",code:"permission_denied_tier_l1"});
+        expect(evaluatePermissionGate("L2",msg)).toMatchObject({allowed:true,requiresLocalReview:true});
+        expect(evaluatePermissionGate("L1",msg,{isSameOwner:true})).toMatchObject({allowed:true,effectiveTier:"L3"});
+      }
+      expect(evaluatePermissionGate("L2",makeInner("request",material))).toMatchObject({allowed:false,requiredTier:"L3"});
+      expect(evaluatePermissionGate("L3",makeInner("request",material))).toMatchObject({allowed:true,deliveryStatusOverride:"held_for_review"});
+      expect(evaluatePermissionGate("L3",makeInner("approve",material))).toMatchObject({allowed:false,code:"cross_user_approval_forbidden"});
+    }
+    expect(evaluatePermissionGate("L1",makeInner("chat",{inline_attachments:[],artifacts:[]})).allowed).toBe(true);
+    expect(evaluatePermissionGate("L1",makeInner("chat",{inline_attachments:inline,payload:{domain:"approval"}})))
+      .toMatchObject({allowed:false,code:"cross_user_approval_forbidden"});
+  });
+
   it("enforces L1/L2/L3 matrix and L3 held_for_review (RL-03)", () => {
     // L1: allows discussion, rejects proposal & execution_intent
     expect(evaluatePermissionGate("L1", makeInner("chat")).allowed).toBe(true);

@@ -1,0 +1,56 @@
+namespace aimp
+
+// Only dimensions and public format identifiers cross this boundary. Keys,
+// certificates, signed URLs and object bytes stay in native library calls.
+priv fn file_bytes() -> u32 { 33_554_432 }
+priv fn file_metadata() -> u32 { 16_384 }
+priv fn file_tokens() -> u32 { 46_080 }
+priv fn file_ttl() -> u32 { 3_600_000 }
+priv fn sealed_bytes() -> u32 { 41_943_040 }
+priv fn file_nonce_bytes() -> u32 { 12 }
+priv fn file_tag_bytes() -> u32 { 16 }
+priv fn file_key_bytes() -> u32 { 32 }
+priv fn file_rsa(alg: u32, bits: u32) -> bool {
+    alg == 1 && (bits == 2048 || bits == 3072)
+}
+
+// This generated record is read without instantiating a guest on --version.
+// Preserve key order in the JWE protected header as well as the AAD domain.
+@export("aimp_file_profile") pub fn aimp_file_profile(mut dst: [u8]) -> u32 {
+    let raw = file_bytes()
+    let meta = file_metadata()
+    let token = file_tokens()
+    let stored = sealed_bytes()
+    let lifetime = file_ttl()
+    let key = file_key_bytes()
+    let nonce = file_nonce_bytes()
+    let tag = file_tag_bytes()
+    let out = "{\"file\":$raw,\"stored\":$stored,\"metadata\":$meta,\"token\":$token,\"lifetime\":$lifetime,"
+    out.push("\"key\":$key,\"nonce\":$nonce,\"tag\":$tag,\"offer\":32768,\"depth\":12,\"pem\":16384,")
+    out.push("\"domain\":\"AIMP-FILE-OBJECT/1\",\"cipher\":\"aes-256-gcm\",\"parts\":5,")
+    out.push("\"header\":{\"alg\":\"RSA-OAEP-256\",\"enc\":\"A256GCM\",\"typ\":\"aimp-file-offer+jwe\"},")
+    out.push("\"reserved\":[\"__proto__\",\"constructor\",\"prototype\"],\"cardLifetime\":86400000,")
+    out.push("\"record\":65536,\"connect\":6000,\"select\":5500,\"request\":60000,\"direct\":90000,")
+    out.push("\"probe\":{\"auth\":12000,\"local\":4000,\"lan\":10000,\"tailscale\":12000,\"r2\":8000}}")
+    emit_text(out,mut dst)
+}
+
+// Use f64 lengths so a Buffer larger than 4GiB cannot wrap into the u32 range.
+@export("aimp_sealed_object") pub fn aimp_sealed_object(open: u32, length: f64, key: u32) -> u32 {
+    let excess = (file_nonce_bytes() + file_tag_bytes()).to_f64()
+    let cap = sealed_bytes().to_f64()
+    if !(length >= 0.0 && length <= cap && length.to_u32().to_f64() == length) { return 0 }
+    if open == 0 { return yn(length+excess <= cap) }
+    yn(open == 1 && length >= excess && key == file_key_bytes())
+}
+
+@export("aimp_offer_key") pub fn aimp_offer_key(open: u32, algo: u32, bits: u32, start: f64, end: f64, now: f64) -> u32 {
+    if !file_rsa(algo,bits) { return 0 }
+    yn(open == 1 || (open == 0 && start <= now && now < end))
+}
+
+@export("aimp_offer_window") pub fn aimp_offer_window(expires: f64, now: f64, sending: u32) -> u32 {
+    if !(now >= 0.0 && expires > now && expires <= 9007199254740991.0 &&
+        expires.to_u64().to_f64() == expires) { return 0 }
+    yn(sending == 0 || (sending == 1 && expires <= now+file_ttl().to_f64()))
+}

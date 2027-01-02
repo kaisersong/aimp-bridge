@@ -81,3 +81,55 @@ test('isolated CLI turns accept final text only',()=>{
   assert.throws(()=>codexAnswer(message));
   assert.throws(()=>codexAnswer('{"type":"item.started","item":{"type":"command_execution"}}\n'+message+'\n'+end));
 });
+
+test('validates each JSONL event before trusting a text-only completion',()=>{
+  const message='{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}';
+  const end='{"type":"turn.completed"}';
+  for(const row of [
+    '{"type":"error","type":"turn.started"}',
+    '{"type":"item.started","item":{"type":"command_execution","t\\u0079pe":"reasoning"}}',
+    '{"type":"turn.started","is_error":true,"is_error":false}',
+  ])assert.throws(()=>codexAnswer(row+'\n'+message+'\n'+end));
+});
+
+test('rejects ambiguous or undecodable webhook responses with one attempt per event',async()=>{
+  let count=0;
+  const variants=[
+    Buffer.from('{"answer":"discarded","a\\u006Eswer":"ok"}'),
+    Buffer.concat([Buffer.from('{"answer":"invalid'),Buffer.from([255]),Buffer.from('"}')]),
+    Buffer.from('{"answer":"ok","event_id":"a","event_id":null}'),
+    Buffer.from('{"answer":"ok\\u0000"}'),
+  ];
+  await server((_req,res)=>{
+    res.writeHead(200,{'Content-Type':'application/json'}).end(variants[count++]);
+  },async url=>{
+    for(const _ of variants)await assert.rejects(postTaskWebhook({...proposal,url}),'invalid response');
+    assert.equal(count,variants.length);
+  });
+});
+
+test('keeps local, shared and reserved IPv4 ranges separate from public webhook addresses',()=>{
+  for(const [a,b,allowed] of [
+    ['100.63.255.255','100.128.0.0',true],['100.64.0.0','100.127.255.255',false],
+    ['172.15.255.255','172.32.0.0',true],['172.16.0.0','172.31.255.255',false],
+    ['198.18.0.0','198.19.255.255',false],['192.0.2.15','198.51.100.3',false],
+    ['203.0.113.12','192.88.99.4',false],['0.1.2.3','255.255.255.255',false],
+  ] as const)for(const ip of [a,b])assert.equal(publicWebhookAddress(ip),allowed,ip);
+  for(const name of ['example.local.','test.internal','example.localhost','invalid..org','name-.com'])
+    assert.throws(()=>validateAimpWebhook('https://'+name,secret));
+  validateAimpWebhook('https://example.org./tasks',secret);
+});
+
+test('a text completion cannot repair malformed events, controls or a failed turn',()=>{
+  const end='{"type":"turn.completed"}';
+  const row=(text:unknown)=>JSON.stringify({type:"item.completed",item:{type:"agent_message",text}});
+  const answer=row('final');
+  for(const prefix of [
+    '{}','null','{"type":"item.completed"}','{"type":"item.started","item":false}',
+    '{"type":"turn.started","is_error":"false"}','{"type":"turn.started","error":"failed"}',
+    '{"type":"turn.completed","item":{"type":"agent_message"}}',row(false),
+  ])assert.throws(()=>codexAnswer([prefix,answer,end].join('\n')));
+  for(const text of ['a\0b','ok\u001b[1m','\u007f','x'.repeat(4001)])
+    assert.throws(()=>codexAnswer([row(text),end].join('\n')));
+  assert.equal(codexAnswer([row('你好\r\nok\t🧪'),end].join('\n')),'你好\r\nok\t🧪');
+});

@@ -1,0 +1,182 @@
+namespace aimp
+
+priv struct Files {
+    s:Session,dir:str,policy:str,only:str,cloud:str,lease:str,guard:str
+}
+
+priv fn file_context(s:Session,policy:str,dir:str="",only:str="",cloud:str="",lease:str="",guard:str="") -> Files fails { BridgeFault } {
+    let scheme=if s.base.starts_with("https://") {"https:"} else {"http:"}
+    let host=nth(relay_host(s.base).split(":"),0)
+    let match_key=s.fp==fingerprint(j(s.key,"publicKeyB64"))
+    ensure(aimp_file_origin(scheme,host,1,1,bit(s.handle==owner_of(s.address)),bit(!j(s.cfg,"relayUrl").is_empty()),bit(match_key))==1,
+        "identity_mismatch")?
+    Files {s:s.clone(),dir:or_text(dir,join_path(s.dir,"files")),policy:policy.clone(),only:only.clone(),cloud:cloud.clone(),lease:lease.clone(),guard:guard.clone()}
+}
+
+priv fn steady_ms() -> u64 needs {std.sys.Clock} {std.sys.Clock.now()/1000000}
+
+priv fn budget_ms(deadline:u64,why:str="timeout") -> u32 needs {std.sys.Clock} fails { BridgeFault } {
+    let at=steady_ms()
+    ensure(at<deadline,why)?
+    if deadline-at>600000 {600000} else {(deadline-at).to_u32()}
+}
+
+priv fn file_hash_value(data:str) -> str fails { BridgeFault } {sha(canonical(data)?)}
+
+priv fn file_record_at(path:str) -> str needs { Platform } fails { BridgeFault } {
+    must(record(path,"",65536)?,"integrity_failed")?
+}
+
+priv fn file_self(s:Session) -> str {
+    obj(["address",q(s.address),"deviceId",q(s.device),"publicKeyB64",raw(s.key,"publicKeyB64")])
+}
+
+priv fn file_identity(peer:str) -> str fails { BridgeFault } {
+    let who=j(peer,"address")
+    ensure(!who.is_empty() && norm(who)==who && wire_id(j(peer,"deviceId")) && !fingerprint(j(peer,"publicKeyB64")).is_empty(),"identity_mismatch")?
+    select_fields(peer,"address,deviceId,publicKeyB64")
+}
+
+priv fn file_message(peer:str,value:str) -> str fails { BridgeFault } {
+    let signer=file_identity(peer)?
+    let prefix=j(txt_signed_prefixes(4096),"file")
+    ensure(!prefix.is_empty() && !value.is_empty(),"integrity_failed")?
+    let message=canonical(obj(["signer",signer,"value",value.clone()]))?
+    "$prefix$message"
+}
+
+priv fn file_sign(s:Session,value:str) -> str needs { Platform } fails { BridgeFault } {
+    current(s)?
+    let signature=sign_data(s.key,file_message(file_self(s),value)?)?
+    current(s)?
+    obj(["value",value.clone(),"signature",q(signature)])
+}
+
+priv fn file_validate(peer:str,data:str) -> str fails { BridgeFault } {
+    let v=raw(data,"value")
+    let signature=j(data,"signature")
+    let ok=verify_data(j(peer,"publicKeyB64"),signature,file_message(peer,v)?)
+    ensure(aimp_file_signature(bit(ok),1,1,1)==1,"integrity_failed")?
+    v
+}
+
+priv fn file_live(ctx:Files,expiry:u64=9007199254740991) needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    current(ctx.s) ?? fail .Issue {why:"identity_mismatch"}
+    let active=ctx.guard.is_empty() || file_guard_live(ctx.guard)
+    let result=aimp_file_binding(1,1,1,bit(active),expiry.to_f64(),now().to_f64())
+    ensure(result!=5,"expired")?
+    ensure(result==1,"denied")?
+}
+
+priv fn file_guard_live(guard:str) -> bool needs {Platform,std.sys.Clock} {
+    let until=num(guard,"until")
+    if until<=now() {return false}
+    if full_hash(j(guard,"ticket")) {return true}
+    x_file_guard(guard)
+}
+
+priv fn file_pin_snapshot(s:Session,peer:str,initial:bool,prior:str="") -> str needs { Platform } fails { BridgeFault } {
+    current(s)?
+    let who=j(peer,"address")
+    let pk=j(peer,"publicKeyB64")
+    let saved=get_pin(s,who)?
+    let value=if saved.is_empty() {""} else {canonical(saved)?}
+    ensure(aimp_file_pin(bit(initial),bit(!prior.is_empty()),bit(!saved.is_empty()),bit(j(saved,"address")==who),
+        bit(j(saved,"publicKeyB64")==pk),bit(j(saved,"keyFingerprint")==fingerprint(pk)),bit(prior==value))>0,"identity_mismatch")?
+    value
+}
+
+priv fn authorize_transfer(ctx:Files,peer:str) -> str needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    let s=ctx.s
+    let deadline=steady_ms()+12000
+    let target=file_identity(peer)?
+    let address=j(target,"address")
+    ensure(aimp_file_pair(s.address,address,bit(s.device!=j(target,"deviceId")))==1,"denied")?
+    let pinned=file_pin_snapshot(s,target,true)?
+    let res=signed(s,"GET",api("friends"),"",budget_ms(deadline)?)?
+    ensure(aimp_file_http(res.code,0)!=2,"denied")?
+    let data=page(res,"auth_unavailable")?
+    let owner=header(res.headers,"x-aimp-account")
+    ensure(aimp_client_read(res.code,bit(raw(data,"friends").starts_with("[")),bit(has(data,"error")),bit(!owner.is_empty()),
+        bit(owner==s.handle))==1,"auth_unavailable")?
+    for person in [file_self(s),target.clone()] {
+        let who=j(person,"address")
+        let r=http("${s.base}${api("resolve",who)}","GET","","",s.proxy,budget_ms(deadline)?)?
+        let status=aimp_file_http(r.code,0)
+        ensure(status!=2,"denied")?
+        ensure(status==1,"auth_unavailable")?
+        let row=page(r,"auth_unavailable")?
+        let key=j(person,"publicKeyB64")
+        let proof=obj(["action",q("file"),"deviceId",raw(person,"deviceId"),"key",q(key),"expected",q(fingerprint(key)),
+            "record",row,"peer",q(who)])
+        ensure(aimp_directory_device(proof)!=0,"identity_mismatch")?
+    }
+    let _=file_pin_snapshot(s,target,false,pinned)?
+    file_live(ctx)?
+    let route=txt_plan(directory_frame(s,data,address),4096)
+    txt_file_permission(j(route,"outbound"),j(route,"return"),32)
+}
+
+priv fn file_auth(ctx:Files,peer:str) -> str needs {Platform,std.sys.Clock,std.sys.Random} {
+    authorize_transfer(ctx,peer) catch {
+        BridgeFault.Issue {why} => {
+            if cli_in(why,"identity_mismatch,denied") {why.clone()}
+            else if cli_in(why,"enrollment_changed,invalid_pins") {"identity_mismatch"} else {"auth_unavailable"}
+        }
+    }
+}
+
+priv fn file_lane(name:str) -> u32 {
+    if name.is_empty() {return 4}
+    for i in 0..4 {if file_route_name(i.to_u32())==name {return i.to_u32()}}
+    5
+}
+
+priv fn transfer_routes(ctx:Files,peer:str,effect:str="") -> u32 {
+    aimp_file_routes(ctx.policy,peer,file_lane(ctx.only),file_lane(effect))
+}
+
+priv fn valid_ips(addresses:str) -> bool needs { Platform } {
+    let rows=items(addresses)
+    if !addresses.starts_with("[") || rows.len()>16 {return false}
+    for ip in rows {if ip_canon(text_of(ip)).is_empty() {return false}}
+    true
+}
+
+priv fn transfer_card(ctx:Files,card:str,role:str) -> str needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    let c=file_validate(raw(raw(card,"value"),"receiver"),card)?
+    let pem=j(c,"cert")
+    let cert=cert_info(pem) ?? fail .Issue {why:"unconfigured"}
+    let port=num(c,"port",4294967296)
+    let ips=valid_ips(raw(c,"lan")) && valid_ips(raw(c,"tailscale"))
+    ensure(port<=4294967295 && aimp_file_card(j(c,"type"),j(c,"policy"),port.to_u32(),bit(ips),1,1,cert.bits,cert.start.to_f64(),
+        cert.end.to_f64(),now().to_f64(),real_field(c,"expires"))==1,"unconfigured")?
+    ensure(file_hash_value(raw(c,role))?==file_hash_value(file_self(ctx.s))?,"identity_mismatch")?
+    c
+}
+
+priv fn create_card(ctx:Files,sender:str,pem:str,port:u32) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Process } fails { BridgeFault } {
+    ensure(keyset(sender)=="address,deviceId,publicKeyB64","unconfigured")?
+    let _=file_identity(sender)?
+    let mask=transfer_routes(ctx,ctx.policy)
+    ensure(mask<=15 && (ctx.only.is_empty() || mask!=0),"unconfigured")?
+    let ips=if mask&6!=0 {listen_ips(mask)?} else {"{\"lan\":[],\"tailscale\":[]}"}
+    let cert=cert_info(pem)?
+    let lifetime=now()+86400000
+    let until=if cert.end<lifetime {cert.end} else {lifetime}
+    let c=obj(["type",q("aimp-file-card/1"),"receiver",file_self(ctx.s),"sender",sender.clone(),"cert",q(pem),
+        "port","$port","policy",q(ctx.policy),"expires","$until","lan",raw(ips,"lan"),"tailscale",raw(ips,"tailscale")])
+    let card=file_sign(ctx.s,c)?
+    let _=transfer_card(ctx,card,"receiver")?
+    card
+}
+
+priv fn file_recheck(ctx:Files,card:str,role:str,route:str) needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    file_live(ctx)?
+    let c=transfer_card(ctx,card,role)?
+    let mask=transfer_routes(ctx,j(c,"policy"),route)
+    ensure(mask!=0 && mask<=15,"denied")?
+    let code=file_auth(ctx,raw(c,if role=="sender" {"receiver"} else {"sender"}))
+    ensure(code=="allowed",code)?
+    file_live(ctx,num(c,"expires"))?
+}

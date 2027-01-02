@@ -1,9 +1,12 @@
+import {privateRecord,readPrivateText} from "../private-record.js";
+import {bloodNumber} from "@aimp-relay/protocol";
 import {createPrivateKey,X509Certificate} from "node:crypto";
-import {existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,renameSync,rmSync,writeFileSync} from "node:fs";
+import {existsSync,lstatSync,readFileSync} from "node:fs";
 import {join} from "node:path";
+import {publishStored} from "./publication.js";
 import {listenDirect} from "../file-direct.js";
 import {listenAddresses,selectEndpoint} from "../file-network.js";
-import {check,digest,hash,hex32,hex64,keys,maxBytes,policy,signedBy,type Card,type Intent,type Receipt,type Signed} from "./contract.js";
+import {check,digest,hash,maxBytes,policy,signedBy,type Card,type Intent,type Receipt,type Signed} from "./contract.js";
 
 type Action="probe"|"status"|"put";
 type Access={
@@ -29,19 +32,14 @@ export async function listenAttachment(access:Access,card:Card,key:string,route:
     for(const host of hosts)servers.push(await listenDirect({
       host,port:c.port,cert:c.cert,key,maxFileBytes:maxBytes,
       async handle(action,header,bytes,remote){
+        // Inspect the original bytes, including nested duplicate keys. Keep
+        // the SDK's compact serialization invariant and platform signatures.
+        check(bloodNumber("attach_request",header,action,route,bound,BigInt(c.expires),
+          bytes.length,action==="put"?hash(bytes):"")===1,"integrity_failed");
         const request:Signed<{intent:Intent;purpose:Action}>=JSON.parse(header);
-        // AIMP file senders use JSON.stringify. Refuse duplicate keys and
-        // non-canonical encodings before interpreting or signing anything.
-        check(JSON.stringify(request)===header&&keys(request.value,"intent,purpose")&&
-          request.value.purpose===action,"integrity_failed");
+        check(JSON.stringify(request)===header,"integrity_failed");
         signedBy(c.sender,request);
         const i=request.value.intent;
-        check(keys(i,"card,expires,id,media,name,route,sha256,size,type,version")&&
-          i.type==="aimp-file/1"&&i.version===1&&i.route===route&&i.card===bound&&hex32(i.id)&&hex64(i.sha256)&&
-          Number.isSafeInteger(i.size)&&i.size>0&&i.size<=maxBytes&&Number.isSafeInteger(i.expires)&&
-          i.expires<=c.expires&&typeof i.name==="string"&&i.name.length<=128&&
-          i.media===(i.name.endsWith(".png")?"image/png":"application/octet-stream"),"integrity_failed");
-        if(action==="put")check(bytes.length===i.size&&hash(bytes)===i.sha256,"integrity_failed");
         const current=()=>check(access.active()&&Date.now()<i.expires,"denied");
         current();
         const src=await selectEndpoint(route,remote,AbortSignal.timeout(5500));
@@ -59,10 +57,11 @@ export async function listenAttachment(access:Access,card:Card,key:string,route:
         const prior=()=>{
           const content=join(dir,"content"),stat=lstatSync(content);
           check(stat.isFile()&&stat.size===i.size&&hash(readFileSync(content))===i.sha256,"integrity_failed");
-          const receipt:Receipt=JSON.parse(readFileSync(join(dir,"receipt.json"),"utf8"));
+          const saved=<T>(file:string)=>privateRecord<T>(readPrivateText(join(dir,file),"integrity_failed"),"integrity_failed");
+          const receipt=saved<Receipt>("receipt.json");
           signedBy(c.receiver,receipt);
-          check(receipt.value.type==="stored"&&receipt.value.id===i.id&&receipt.value.digest===fingerprint&&
-            receipt.value.saved<=i.expires&&digest(JSON.parse(readFileSync(join(dir,"file.json"),"utf8")))===fingerprint,"integrity_failed");
+          check(bloodNumber("file_receipt",JSON.stringify(receipt.value),i.id,fingerprint,BigInt(i.expires))===1&&
+            digest(saved("file.json"))===fingerprint,"integrity_failed");
           return JSON.stringify(receipt);
         };
         if(existsSync(dir))return prior();
@@ -72,14 +71,7 @@ export async function listenAttachment(access:Access,card:Card,key:string,route:
         // bytes and both records together, with no awaits after the final gate.
         if(existsSync(dir))return prior();
         check(access.accept(i,action),"denied");
-        mkdirSync(parent,{recursive:true,mode:0o700});
-        const temp=mkdtempSync(join(parent,".incoming-"));
-        try{
-          for(const [name,data] of [["content",bytes],["file.json",JSON.stringify(i)],["receipt.json",JSON.stringify(receipt)]] as const)
-            writeFileSync(join(temp,name),data,{flag:"wx",mode:0o600});
-          current();renameSync(temp,dir);
-        }finally{rmSync(temp,{force:true,recursive:true})}
-        return JSON.stringify(receipt);
+        return publishStored(parent,i.id,bytes,i,receipt,current)?JSON.stringify(receipt):prior();
       },
     }));
     return servers;

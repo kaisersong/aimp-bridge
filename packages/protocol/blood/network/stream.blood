@@ -1,0 +1,66 @@
+namespace aimp
+
+// A resident process is bound to the operator's original authorization.
+// Return an expired but well-formed lease for read-only diagnostics.
+@export("aimp_host_lease") pub fn aimp_host_lease(input: [u8], from: [u8], to: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let row = doc.root()
+    let sender = std.text.from_utf8_slice(from) ?? return 0
+    let recipient = std.text.from_utf8_slice(to) ?? return 0
+    if field(row,"state") != "authorized" || sender == recipient || sender.is_empty() || recipient.is_empty() ||
+        field(row,"sender") != sender || field(row,"recipient") != recipient || !decision_id(field(row,"revision")) { return 0 }
+    let expires = host_time(row,"expires") ?? return 0
+    if expires == 0 { return 0 }
+    if row.get("not_before") is .Some(_) && (host_time(row,"not_before") ?? return 0) >= expires { return 0 }
+    1
+}
+
+// Never accept a duplicate JSON key, additional payload fields or an event
+// while the host is still computing a proof. The same revision and deadline
+// must be observed after reconnect. 4 means ignore pre-enrollment backlog.
+@export("aimp_host_frame") pub fn aimp_host_frame(state: u32, input: [u8], from: [u8], to: [u8], pinned: [u8], deadline: u64, since: u64, now: u64) -> u32 {
+    if input.len() > 2048 || now > 9_007_199_254_740_991 { return 0 }
+    let doc = strict(input) ?? return 0
+    let row = doc.root()
+    let kind = field(row,"type")
+    if state == 0 && kind == "host.challenge" && object_size(row) == 2 {
+        let nonce = field(row,"challenge")
+        if nonce.len() == 64 && lower_hex(nonce) { return 1 }
+    }
+    if state == 2 && kind == "host.ready" && object_size(row) == 3 {
+        let expected = std.text.from_utf8_slice(pinned) ?? return 0
+        let revision = field(row,"revision")
+        let expires = host_time(row,"expires") ?? return 0
+        if !decision_id(revision) || expires <= now { return 0 }
+        if expected.is_empty() {
+            if deadline != 0 || since != 0 { return 0 }
+        } else if expected != revision || expires != deadline || since >= expires { return 0 }
+        return 2
+    }
+    if state != 3 || kind != "host.wake" || object_size(row) != 8 { return 0 }
+    let sender = std.text.from_utf8_slice(from) ?? return 0
+    let recipient = std.text.from_utf8_slice(to) ?? return 0
+    if field(row,"sender") != sender || field(row,"recipient") != recipient { return 0 }
+    let queued = host_time(row,"queued") ?? return 0
+    let issued = host_time(row,"issued") ?? return 0
+    let expires = host_time(row,"expires") ?? return 0
+    if expires > deadline || !wake_event(field(row,"event"),field(row,"message"),queued,issued,expires,now) { return 0 }
+    if queued < since { return 4 }
+    3
+}
+
+@export("aimp_host_proof") pub fn aimp_host_proof(input: [u8], age: f64) -> u32 {
+    if input.len() > 1024 || !(age >= 0.0 && age <= 10000.0) { return 0 }
+    let doc = strict(input) ?? return 0
+    let row = doc.root()
+    if object_size(row) != 3 || field(row,"type") != "host.proof" ||
+        field(row,"sender").is_empty() || field(row,"sig").is_empty() { return 0 }
+    1
+}
+
+@export("aimp_host_tick") pub fn aimp_host_tick(ready: u32, last: f64, expires: f64, now: f64) -> u32 {
+    if ready == 1 && !(now < expires) { return 3 }
+    let limit = if ready == 1 { 65000.0 } else { 15000.0 }
+    if ready > 1 || !(now >= last && now <= last+limit) { return 2 }
+    1
+}

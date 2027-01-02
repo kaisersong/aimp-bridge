@@ -1,0 +1,55 @@
+namespace aimp
+
+// The policy values used in signed projections, realtime validation and
+// SQL parameters come from the same functions. Types are emitted at build
+// time to keep public constants synchronous on every host.
+priv fn relay_version() -> str { "0.1-draft" }
+priv fn inner_version() -> str { "1.0" }
+priv fn signed_media() -> str { "application/aimp+json" }
+priv fn signer_algorithm() -> str { "ed25519" }
+priv fn envelope_limit() -> u32 { 262_144 }
+priv fn member_limit() -> u32 { 100 }
+priv fn body_limit() -> u32 { 32_768 }
+priv fn mention_limit() -> u32 { 5 }
+priv fn offline_lifetime() -> u32 { 604_800_000 }
+priv fn wake_lifetime() -> u64 { 120_000 }
+
+@export("aimp_protocol_spec") pub fn aimp_protocol_spec(mut dst: [u8]) -> u32 {
+    let version = relay_version()
+    let inner = inner_version()
+    let media = signed_media()
+    let signature = signer_algorithm()
+    let envelope = envelope_limit()
+    let members = member_limit()
+    let body = body_limit()
+    let mentions = mention_limit()
+    let offline = offline_lifetime()
+    let wake = wake_lifetime()
+    let out = "{\"relay\":\"$version\",\"inner\":\"$inner\",\"content\":\"$media\",\"algorithm\":\"$signature\""
+    out.push(",\"envelope\":$envelope,\"offline\":$offline,\"mailbox\":1000")
+    out.push(",\"members\":$members,\"mentions\":$mentions,\"body\":$body")
+    out.push(",\"wake\":$wake,\"lease\":2592000000,\"cooldown\":60000")
+    out.push(",\"future\":60000,\"past\":300000,\"groupAhead\":300000")
+    out.push(",\"defaultTier\":\"L1\",\"tiers\":{\"L1\":\"read_only_qa\",\"L2\":\"collaborative_proposal\",\"L3\":\"approval_gated_exec\"}")
+    out.push(",\"clock\":[\"invalid_timestamp\",\"expires_before_sent\",\"envelope_expired\",\"sent_at_too_far_in_future\",\"sent_at_too_old\"]")
+    out.push(",\"groupClock\":[\"invalid_timestamps\",\"invalid_timestamps\",\"envelope_expired\",\"sent_at_in_future\",\"invalid_timestamps\",\"ttl_exceeds_limit\"]")
+    out.push(",\"group\":[\"invalid_group_document\",null,\"invalid_scope\",\"unsupported_version\",\"unsupported_sig_alg\",")
+    out.push("\"invalid_group_id\",\"invalid_group_address\",\"group_address_mismatch\",\"missing_sender_membership_id\",")
+    out.push("\"invalid_idempotency_key\",\"empty_body\",\"body_too_large\",\"payload_too_large\",\"invalid_group_seq\",")
+    out.push("\"invalid_membership_version\",\"invalid_msg_sha256\",\"invalid_committed_at\",\"invalid_members\",\"unsupported_member_key_alg\"]}")
+    emit_text(out,mut dst)
+}
+
+priv fn group_message_limit(body: u32, size: u32) -> u32 {
+    if body == 0 { return 10 }
+    if body > body_limit() { return 11 }
+    if size > envelope_limit() { return 12 }
+    1
+}
+
+@export("aimp_group_draft") pub fn aimp_group_draft(key: [u8], membership: u32, body: u32, size: u32) -> u32 {
+    let id = std.text.from_utf8_slice(key) ?? return 5
+    if !full_group_id(id) { return 5 }
+    if membership == 0 { return 8 }
+    group_message_limit(body,size)
+}

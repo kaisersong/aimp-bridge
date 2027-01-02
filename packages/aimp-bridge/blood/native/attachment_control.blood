@@ -1,0 +1,154 @@
+namespace aimp
+
+priv fn x_thread(job:str,from:str,to:str,stage:str) -> str {"attach_${job}_${from}_${to}_$stage"}
+priv fn x_label(job:str,from:str,to:str,stage:str) -> str {
+    obj(["job",q(job),"from",q(from),"to",q(to),"stage",q(stage)])
+}
+priv fn x_decode(e:str) -> str fails { BridgeFault } {
+    let p=raw(e,"payload")
+    let text=j(p,"body")
+    let prefix="AIMP-ATTACH/1\n"
+    ensure(text.starts_with(prefix) && text.len()<=172000,"invalid_control")?
+    let f=text[prefix.len()..text.len()].clone()
+    ensure(aimp_control_thread(f,j(p,"thread_id"))==1 && canonical(f)?==f,"invalid_control")?
+    f
+}
+
+priv fn x_check_letter(e:str,f:str,g:str,me:str) needs {std.sys.Clock} fails { BridgeFault } {
+    let p=raw(e,"payload")
+    let h=patch(e,["payload","","sig","","id","","received_at","","queued_at",""])
+    let meta=obj(["head",q(keyset(h)),"fields",q(keyset(p)),"version",raw(e,"aimp_relay"),"media",raw(e,"content_type"),
+        "nonce",raw(e,"nonce"),"key",raw(e,"idempotency_key"),"id",raw(p,"id"),"spec",raw(p,"aimp"),
+        "verb",raw(p,"act"),"level",raw(p,"source_level"),"signature","${j(e,"sig").len()}"])
+    let sender=x_peers(g,j(f,"from"))
+    let bound=j(f,"job")==j(g,"id") && j(f,"to")==me && j(sender,"address")==j(e,"from") &&
+        j(e,"to")==j(x_peers(g,me),"address") && j(p,"from")==agent_uri(j(e,"from")) &&
+        raw(p,"to")==arr([q(agent_uri(j(e,"to")))])
+    ensure(aimp_control_header(meta,bit(bound),bit(j(e,"payload_hash")==file_hash_value(p)?),real_field(g,"start"),real_field(g,"until"),
+        millis(j(e,"sent_at")).to_f64(),millis(j(p,"ts")).to_f64(),millis(j(e,"expires_at")).to_f64(),now().to_f64())==1,"invalid_control")?
+    ensure(verify_envelope(e,j(sender,"publicKeyB64")),"bad_control_signature")?
+}
+
+priv fn x_unwrap(f:str,g:str,dir:str) -> str needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    let stage=j(f,"stage")
+    let from=j(f,"from")
+    let to=j(f,"to")
+    let mode=aimp_control_layout(stage,from,to,"",0)
+    ensure(mode>0,"invalid_control")?
+    let payload=j(f,"data")
+    if mode==2 {
+        let pem=read_text(join_path(dir,"private.pem"),"",16384)?
+        payload=open_offer(pem,payload,true)?
+    }
+    ensure(payload.len()<116000 && canonical(payload)?==payload && keyset(payload)=="grid,label,value" &&
+        canonical(raw(payload,"label"))?==canonical(x_label(j(f,"job"),from,to,stage))?,"invalid_control")?
+    let value=raw(payload,"value")
+    ensure(aimp_control_layout(stage,from,to,keyset(value),1)==mode,"invalid_control")?
+    let grid=if g.is_empty() {raw(value,"grid")} else {g.clone()}
+    ensure(!grid.is_empty() && file_hash_value(grid)?==j(payload,"grid"),"invalid_control")?
+    value
+}
+
+priv fn x_invitation(s:Session,rule:str,e:str) -> str needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    let f=x_decode(e)?
+    ensure(j(f,"stage")=="open","invalid_invitation")?
+    let invite=x_unwrap(f,"","")?
+    let g=raw(invite,"grid")
+    let me=j(f,"to")
+    x_grid(g,now())?
+    ensure(full_hash(j(invite,"goalHash")) && x_bound(s,g,me,rule),"invalid_invitation")?
+    x_check_letter(e,f,g,me)?
+    let _=attachment_cert(j(invite,"cert"),num(g,"until"))?
+    let files="{\"cards\":{},\"materials\":{},\"admitted\":{},\"claims\":{},\"sent\":{},\"stored\":{},\"receipts\":{},\"leases\":{}}"
+    let src=if items(raw(g,"inputs")).is_empty() {"generated"} else {"selected"}
+    obj(["g",g,"me",q(me),"grant",q(file_hash_value(rule)?),"goalHash",raw(invite,"goalHash"),"phase",q("negotiating"),"updated","${now()}",
+        "certs",obj(["k",raw(invite,"cert")]),"pairs","{}","source",q(src),"dispatched","{}","inbound","{}",
+        "files",files,"evidence","{\"reports\":{},\"reviews\":{},\"checks\":{}}","answers","{}"])
+}
+
+priv fn x_take(mut x:Exchange,from:str,stage:str) -> str needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let tid=x_thread(j(x.g,"id"),from,x.me,stage)
+    let peer=j(x_peers(x.g,from),"address")
+    let e=""
+    let n:u32=0
+    for row in inbox(x.r.s)? {
+        let item=raw(row,"outer")
+        if j(item,"from")!=peer || j(item,"to")!=x.r.s.address || j(raw(item,"payload"),"thread_id")!=tid {continue}
+        if n!=0 {ensure(j(item,"sig")==j(e,"sig"),"conflicting_control")?}
+        e=item
+        n+=1
+    }
+    if n==0 {return ""}
+    let f=x_decode(e)?
+    x_check_letter(e,f,x.g,x.me)?
+    let prev=j(raw(x.state,"inbound"),tid)
+    let signature=sha(j(e,"sig"))
+    ensure(aimp_exchange_control(1,n,0,bit(!prev.is_empty()),bit(prev==signature))==2,"conflicting_control")?
+    let value=x_unwrap(f,x.g,x.dir)?
+    if prev.is_empty() {x_set(mut x,"inbound",tid,q(signature))?}
+    value
+}
+
+priv fn x_send(mut x:Exchange,to:str,stage:str,value:str) needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let job=j(x.g,"id")
+    let tid=x_thread(job,x.me,to,stage)
+    let record=raw(raw(x.state,"dispatched"),tid)
+    let action=aimp_exchange_control(0,bit(!record.is_empty()),0,bit(has(record,"id")),0)
+    ensure(action!=0,"uncertain_control")?
+    if action!=2 {return}
+    let mode=aimp_control_layout(stage,x.me,to,keyset(value),1)
+    ensure(mode!=0,"invalid_control")?
+    let label=x_label(job,x.me,to,stage)
+    let payload=obj(["label",label.clone(),"grid",q(file_hash_value(x.g)?),"value",value.clone()])
+    let cert=j(raw(x.state,"certs"),to)
+    let expiry=num(x.g,"until")
+    let _=attachment_cert(cert,expiry)?
+    let data=if mode==1 {canonical(payload)?} else {seal_offer(cert,payload,true)?}
+    let packet=canonical(patch(label,["data",q(data)]))?
+    ensure(packet.len()<=171980 && aimp_control_thread(packet,tid)==1,"invalid_control")?
+    x_allowed(x)?
+    let nonce=random_hex(16)?
+    let from=x.r.s
+    let opts=obj(["thread_id",q(tid),"nonce",q(nonce),"timestamp",q(iso()),"idempotency_key",q("attach_$nonce"),"expires_at",q(stamp(expiry))])
+    let e=envelope(from,j(x_peers(x.g,to),"address"),"deliver","AIMP-ATTACH/1\n$packet",opts)?
+    let row=obj(["nonce",q(nonce)])
+    // Reserve before the first network effect. An incomplete row on restart
+    // cannot authorize regenerating a different ciphertext or a second send.
+    x_set(mut x,"dispatched",tid,row)?
+    let attempt:u32=0
+    loop {
+        ensure(x_current(x),"authorization_changed")?
+        let reason:u32=0
+        let receipt=""
+        let response=signed(from,"POST",api("messageSend"),e) catch {
+            BridgeFault.Issue {why} => {
+                reason=aimp_control_error(0,bit(why=="enrollment_changed"),bit(why=="network_timeout"),
+                    if why.starts_with("network_") {"ECONNRESET"} else {""})
+                Reply {code:0,headers:"",body:""}
+            }
+        }
+        if response.code!=0 {
+            receipt=submission(from,e,response) ?? ""
+            if cli_in(j(receipt,"status"),"waiting,delivered") && aimp_packet_name(j(receipt,"id"))==1 {
+                x_set(mut x,"dispatched",tid,patch(row,["id",raw(receipt,"id")]))?
+                return
+            }
+            if response.code==429 && j(response.body,"error")=="turn_limit_reached" {
+                let control=patch(row,["issues",arr([q("turn_limit_reached")])])
+                x_set(mut x,"dispatched",tid,control)?
+                fail .Issue {why:"turn_limit_reached"}
+            }
+            reason=aimp_control_error(response.code,0,0,"")
+        }
+        let code=nth(["uncertain_control","control_timeout","control_busy","control_unavailable","control_denied","control_conflict","control_network"],reason.to_u64())
+        let issues=items(raw(row,"issues"))
+        issues.push(q(code))
+        row=patch(row,["issues",arr(issues)])
+        x_set(mut x,"dispatched",tid,row)?
+        let delay=aimp_control_retry(reason,attempt,now().to_f64(),expiry.to_f64())
+        ensure(delay>0,code)?
+        std.time.sleep(std.time.millis(delay.to_i64()))
+        attempt+=1
+        x_allowed(x)?
+    }
+}

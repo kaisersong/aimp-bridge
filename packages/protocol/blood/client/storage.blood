@@ -1,0 +1,111 @@
+namespace aimp
+
+// Identifiers arrive as character classes (digit, hex, other lower,
+// upper, hyphen, invalid). No URL, raw signing key, access key, object
+// name, temporary signature or file contents are used by this module.
+priv fn bucket_name(s: str) -> bool {
+    if s.len() < 3 || s.len() > 63 || s.byte(0) == 45 || s.byte(s.len()-1) == 45 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != 45 && !((c >= 97 && c <= 122) || (c >= 48 && c <= 57)) { return false }
+    }
+    true
+}
+
+priv fn access_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 { return false }
+    for i in 0..s.len() { if !file_alnum(s.byte(i)) { return false } }
+    true
+}
+
+// 0 invalid storage, 1 valid, 2 malformed object, 3 invalid duration.
+// A sealed attachment plan has a one hour limit and two distinct objects.
+@export("aimp_r2_config") pub fn aimp_r2_config(raw: [u8], purpose: u32) -> u32 {
+    let doc = strict(raw) ?? return 0
+    let row = doc.root()
+    if purpose > 2 { return 0 }
+    if purpose != 0 {
+        if !full_hash(field(row,"key")) { return 2 }
+        let seconds = host_time(row,"seconds") ?? return 3
+        if seconds < 1 || seconds > 86400 { return 3 }
+        if purpose == 2 {
+            if seconds > 3600 || !bool_field(row,"distinct") { return 3 }
+            if !full_hash(field(row,"receipt")) { return 2 }
+        }
+    }
+    let size = host_time(row,"secret") ?? return 0
+    if field(row,"kind") != "s3" || !decision_id(field(row,"account")) ||
+        !bucket_name(field(row,"bucket")) || !access_id(field(row,"access")) ||
+        size == 0 || (purpose == 0 && (size < 16 || size > 256)) { return 0 }
+    if purpose == 0 && host_time(row,"fields") != .Some(5) { return 0 }
+    1
+}
+
+priv fn grant_ttl(text: str) -> u64 {
+    if text.is_empty() || text.len() > 5 || text.byte(0) == 48 { return 0 }
+    let ttl: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 48 || c > 57 { return 0 }
+        ttl = ttl*10+(c-48).to_u64()
+    }
+    if ttl > 86400 { return 0 }
+    ttl
+}
+
+priv fn grant_date(stamp: str, day: str) -> bool {
+    if stamp.len() != 16 || stamp.byte(8) != 84 || stamp.byte(15) != 90 || day.len() != 8 { return false }
+    for i in 0..15 {
+        if i == 8 { continue }
+        let c = stamp.byte(i)
+        if c < 48 || c > 57 || (i < 8 && day.byte(i) != c) { return false }
+    }
+    true
+}
+
+// R2 verifies the signature. The caller must first verify purpose, origin,
+// shape, scope, time and the write-once header without issuing a request.
+@export("aimp_r2_grant") pub fn aimp_r2_grant(raw: [u8], now: f64) -> u32 {
+    let doc = strict(raw) ?? return 0
+    let g = doc.root()
+    let method = field(g,"method")
+    if (method != "GET" && method != "PUT") || !bool_field(g,"canonical") ||
+        field(g,"protocol") != "https:" || !decision_id(field(g,"account")) ||
+        field(g,"suffix") != ".r2.cloudflarestorage.com" || host_time(g,"parts") != .Some(4) ||
+        !bucket_name(field(g,"bucket")) || field(g,"prefix") != "aimp-v1" || !full_hash(field(g,"key")) { return 0 }
+    if host_time(g,"count") != .Some(6) || field(g,"algorithm") != "AWS4-HMAC-SHA256" ||
+        !access_id(field(g,"access")) || field(g,"region") != "auto/s3/aws4_request" ||
+        !grant_date(field(g,"stamp"),field(g,"day")) || !full_hash(field(g,"signature")) { return 0 }
+    let headers = if method == "GET" { "host" } else { "host;if-none-match" }
+    let ttl = grant_ttl(field(g,"seconds"))
+    if ttl == 0 || field(g,"headers") != headers { return 0 }
+    let start = (host_time(g,"start") ?? return 2).to_f64()
+    if !bool_field(g,"calendar") || !(start <= now+60000.0 && now < start+(ttl*1000).to_f64()) { return 2 }
+    1
+}
+
+// A data object and its receipt require two pairs of matching resources.
+// The host compares opaque object names without passing them to the guest.
+@export("aimp_r2_pair") pub fn aimp_r2_pair(data: u32, proof: u32, same: u32, distinct: u32) -> u32 {
+    if data == 1 && proof == 1 && same == 1 && distinct == 1 { return 1 }
+    0
+}
+
+// 0..8 errors, 9 done without a body, 10 read a bounded body.
+@export("aimp_r2_response") pub fn aimp_r2_response(method: [u8], status: u32) -> u32 {
+    let op = std.text.from_utf8_slice(method) ?? return 0
+    if !cli_in(op,"GET,PUT,HEAD") { return 1 }
+    if status == 404 && op != "PUT" { return 9 }
+    if status < 200 || status >= 300 { return decide_object_failure(status) }
+    if op == "GET" { return if status == 200 { 10 } else { 4 } }
+    if status == 200 || status == 201 || status == 204 { return 9 }
+    0
+}
+
+@export("aimp_r2_failure") pub fn aimp_r2_failure(aborted: u32, code: [u8]) -> u32 {
+    let error = std.text.from_utf8_slice(code) ?? return 0
+    if aborted == 1 || cli_in(error,"ETIMEDOUT,UND_ERR_CONNECT_TIMEOUT") { return 3 }
+    if error == "ECONNREFUSED" { return 7 }
+    if cli_in(error,"ENETUNREACH,EHOSTUNREACH,ENOTFOUND,EAI_AGAIN,ECONNRESET") { return 8 }
+    0
+}

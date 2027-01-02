@@ -1,0 +1,113 @@
+namespace aimp
+
+priv fn confirm_action(flags:str,action:str,summary:str,secret_prompt:str="") -> str needs { Platform, std.sys.Stdio } fails { BridgeFault } {
+    let tty=Platform.tty()
+    ensure(aimp_prompt_mode("confirm",tty,bit(j(flags,"confirm-stdin")=="true"),0)==1,"需要交互式终端确认")?
+    std.sys.Stdio.eprintln(summary)
+    let secret=if secret_prompt.is_empty() {""} else {prompt("$secret_prompt（输入不显示）> ",tty==1)?}
+    ensure(utf16_size(secret)<=256 && prompt("输入 $action 确认，其他输入取消 > ",tty==1)?==action,"已取消")?
+    secret
+}
+
+priv fn described_rule(rule:str) -> str {
+    if rule.is_empty() {return ""}
+    let desktop=raw(rule,"desktop")
+    let url=j(rule,"url")
+    let origin=if url.is_empty() {""} else {"${nth(url.split(":"),0)}://${authority_of(url)}"}
+    obj(["from",raw(rule,"from"),"target",raw(rule,"target"),"keyword",raw(rule,"keyword"),
+        "enabled",raw(rule,"enabled"),"since",q(stamp(num(rule,"since"))),"destination",maybe_text(origin),
+        "ownerBound",js(!j(rule,"ownerLink").is_empty()),"desktop",raw(desktop,"app"),
+        "foreground",if desktop.is_empty() {""} else {js(raw(desktop,"foreground")=="true")}])
+}
+
+priv fn rule_active(s:Session,p:str,enabled:bool=false,grant:str="",expected:str="") needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    current(s)?
+    ensure(aimp_rule_current(bit(authorized(s,p)),1,1,
+        bit(!j(p,"revision").is_empty() && record(policy_file(s.dir))?==p),bit(raw(p,"disabled")!="true"),
+        bit(enabled),bit(!grant.is_empty()),bit(grant==expected),now().to_f64(),millis(j(p,"until")).to_f64())==1,
+        "收件服务未授权或已过期")?
+}
+
+priv fn option_marks(flags:str,preserve:str) -> str {
+    let pairs:Vec<str>=[]
+    for key in keys(flags) {
+        pairs.push(key.clone())
+        pairs.push(if cli_in(key,preserve) {raw(flags,key)} else {js(!j(flags,key).is_empty())})
+    }
+    obj(pairs)
+}
+
+priv fn rule_binding(s:Session,from:str,opts:str,grant:str) -> str needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let outcome=observe_wait(s,j(opts,"bind-wait"),0,false,true)?
+    let answer=raw(outcome,"reply")
+    ensure(aimp_rule_proof(j(outcome,"act"),bit(j(outcome,"to")==from),j(outcome,"task_state"),bit(j(answer,"from")==from),
+        bit(j(answer,"reply_to")==j(outcome,"inner_id")),j(outcome,"delivery_status"))==1,"desktop_proof_required")?
+    let evidence=if grant=="same-account" {"self"} else {"link:$grant"}
+    let _=peer_access(s,from,true,j(answer,"sender_key_id"),evidence)?
+    desktop_binding(j(opts,"desktop"),j(outcome,"inner_id"),j(answer,"envelope_id"),j(opts,"desktop-foreground")=="true")?
+}
+
+priv fn rules_command(o:Options) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let s=session(o.dir)?
+    let opts=o.opts
+    let action=or_text(nth(o.args,0),"list")
+    let from=j(opts,"from")
+    let target=j(opts,"target")
+    let facts=obj(["action",q(action),"from",raw(opts,"from"),"flags",option_marks(opts,"target,desktop,desktop-foreground")])
+    let cmd=aimp_rule_args(facts,s.address,o.args.len().to_u32())
+    ensure(cmd!=0,"invalid_rule_options")?
+    let p=must(record(policy_file(o.dir))?,"请先安装收件服务 service install")?
+    rule_active(s,p)?
+    let file=rules_file(o.dir)
+    let book=record(file)?
+    let rules=policy_rules(s,p,book)?
+    let prior=""
+    let rows:Vec<str>=[]
+    for rule in rules {
+        if cmd==1 {rows.push(described_rule(rule))}
+        else if j(rule,"from")==from {prior=rule.clone()}
+        else {rows.push(rule.clone())}
+    }
+    if cmd==1 {
+        print_line(obj(["address",q(s.address),"until",raw(p,"until"),"rules",arr(rows)]))
+        return 0
+    }
+    let before:u32=if prior.is_empty() {0} else if raw(prior,"enabled")=="true" {2} else {1}
+    let change=aimp_rule_change(cmd,before,target,bit(Platform.kind(model_path())==1))
+    ensure(change!=0,"找不到该规则或状态未改变，请用 rules list 核对")?
+    ensure(change!=6,"xiaok_config_required")?
+    let id=random_hex(16)?
+    let enabled=change==2 || change==3
+    let next=if change==2 {obj(["from",q(from),"id",q(id),"target",q(target),"keyword",raw(opts,"keyword"),
+        "url",raw(opts,"url"),"enabled","true","since","${now()}"])} else {patch(prior,["id",q(id),"enabled",js(enabled)])}
+    let access=if enabled {service_grant(s,from)?} else {""}
+    let grant:u32=if access.is_empty() {0} else if access=="friend" {1} else {2}
+    let admission=aimp_rule_admit(bit(enabled),grant,bit(j(next,"target")=="hook"),1,bit(has(next,"desktop")),bit(has(opts,"desktop")))
+    ensure(admission==1 || admission==6,if admission==2 {"bidirectional_L2_required"} else if admission==4 {"owner_L3_required"} else {"desktop_rebind_required"})?
+    if admission==6 {next=patch(next,["desktop",rule_binding(s,from,opts,access)?])}
+    let secret_prompt=if change==2 && target=="webhook" {"请输入 Webhook 签名密钥，24 至 256 位可打印非空格 ASCII"} else {""}
+    let info=obj(["action",q(action),"receiver",q(s.address),"previous",described_rule(prior),"next",described_rule(next),"url",raw(next,"url")])
+    let explanation=if has(next,"desktop") {
+        let focus=if raw(raw(next,"desktop"),"foreground")=="true" {"允许输入编号时短暂将核对过的窗口切到前台，可能中断当前焦点。"} else {"仅使用后台输入。"}
+        "$focus 仅向已确认的桌面会话投递一次不含正文的编号。该客户端通过本地 MCP 领取新提案并回传结果，目标会话变更或正忙时停止。"
+    } else if j(next,"target")=="hook" {"将新提案正文交给本机原生 Agent，处理结果由 Bridge 原路回传。"}
+    else {"自动处理纯文本提案并原会话回传。"}
+    let secret=confirm_action(opts,action,"$explanation 规则到期时间 ${j(p,"until")}\n$info",secret_prompt)?
+    rule_active(s,p)?
+    let fresh=if enabled {service_grant(s,from)?} else {""}
+    rule_active(s,p,enabled,fresh,access)?
+    next=patch(next,["since","${now()}"])
+    if !secret_prompt.is_empty() {next=patch(next,["secret",q(secret)])}
+    if enabled {next=patch(next,["ownerLink",if grant==2 {q(access)} else {""}])}
+    rule_check(next,s.address)?
+    if cmd!=5 {rows.push(next.clone())}
+    let data=obj(["revision",raw(p,"revision"),"address",q(s.address),"deviceId",q(s.device),"relayUrl",raw(s.cfg,"relayUrl"),"rules",arr(rows)])
+    let _=policy_rules(s,p,data)?
+    lock_index(o.dir)?
+    rule_active(s,p,enabled,fresh,access)?
+    ensure(record(file)?==book,"规则已变更，请重新确认")?
+    save_json(file,data,book.is_empty())?
+    commit()?
+    print_line(patch(described_rule(next),["action",q(action)]))
+    0
+}

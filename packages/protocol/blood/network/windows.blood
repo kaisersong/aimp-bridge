@@ -1,0 +1,82 @@
+namespace aimp
+
+// HTTP replay protection is shared by a device across paths, verbs and restarts.
+// The host supplies trusted time, a hash, and one opaque SQLite row. No host
+// callback, I/O or request body is reachable by this code.
+priv fn window_ms() -> u32 { 300_000 }
+
+@export("aimp_http_window") pub fn aimp_http_window() -> u32 { window_ms() }
+
+@export("aimp_http_current") pub fn aimp_http_current(sent: f64, now: f64) -> u32 {
+    decide_http_current(sent, now)
+}
+
+priv fn decide_http_current(sent: f64, now: f64) -> u32 {
+    let limit = window_ms().to_f64()
+    if sent >= now-limit && sent <= now+limit && now >= 0.0 && now <= 8640000000000000.0 { return 1 }
+    0
+}
+
+// 1 = mirror, 2 = use the durable window only, 3 = cleanup eligible.
+@export("aimp_http_transition") pub fn aimp_http_transition(start: u64, now: u64) -> u32 {
+    if start > 9_007_199_254_740_991 || now > 9_007_199_254_740_991 { return 0 }
+    let overlap = window_ms().to_u64()*2
+    if now < start+overlap { return 1 }
+    if now > start+2*overlap { return 3 }
+    2
+}
+
+priv fn next_window(input: [u8], digest: str, now: u64, expires: u64) -> str {
+    if digest.len() != 64 || !lower_hex(digest) || input.len() > 131_072 ||
+        expires <= now || expires > 9_007_199_254_740_991 || expires > now+2*window_ms().to_u64()+1 { return "unavailable" }
+    let doc = std.json.Doc.parse_bytes_with(input, std.json.ParseOptions {
+        max_depth: 2, surrogates: .Reject
+    }) ?? return "unavailable"
+    let row = doc.root()
+    if !row.is_object() { return "unavailable" }
+    let names = Set.new<str>()
+    let fields = row.fields()
+    let count: u32 = 0
+    let replay = false
+    let output = "{"
+    loop {
+        let .Some(field) = fields.next(row) else { break }
+        let key = field.key_str()
+        let until = field.value.as_u64() ?? return "unavailable"
+        if until > 9_007_199_254_740_991 || key.len() != 64 || !lower_hex(key) ||
+            !names.insert(key.clone()) { return "unavailable" }
+        if until <= now { continue }
+        if key == digest { replay = true }
+        if count < 1024 { output.push("\"$key\":$until,") }
+        count += 1
+    }
+    if replay { return "duplicate" }
+    if count >= 1024 { return "full" }
+    output.push("\"$digest\":$expires}")
+    output
+}
+
+@export("aimp_nonce_bucket") pub fn aimp_nonce_bucket(input: [u8], digest: [u8], now: u64, expires: u64, mut dst: [u8]) -> u32 {
+    let hash = std.text.from_utf8_slice(digest) ?? return 0
+    emit_text(next_window(input,hash,now,expires),mut dst)
+}
+
+// Relative lifetime of an admitted request (mode 0) or a local revocation
+// fence (mode 1). A request can be one window ahead and remain valid for
+// one more. Expire strictly after the last valid millisecond.
+@export("aimp_http_lifetime") pub fn aimp_http_lifetime(mode: u32, sent: f64, now: f64) -> u32 {
+    let span = window_ms()
+    if mode == 1 { return span*2+1 }
+    if mode != 0 || decide_http_current(sent,now) != 1 { return 0 }
+    if sent <= now { return span+1 }
+    let delta = sent-now
+    let whole = delta.to_u32()
+    if whole.to_f64() == delta { return span+whole+1 }
+    span+whole+2
+}
+
+@export("aimp_http_fence") pub fn aimp_http_fence(present: u32, until: f64, now: f64) -> u32 {
+    if present == 0 { return 1 }
+    if present == 1 && until > 0.0 && now >= until { return 1 }
+    0
+}

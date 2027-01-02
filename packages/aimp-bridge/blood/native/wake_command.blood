@@ -1,0 +1,184 @@
+namespace aimp
+
+priv fn register_muse(o:Options,mut host:Window) -> str needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let opt=o.opts
+    private_required(o.dir,true)?
+    ensure(j(opt,"provider")=="muse-mac","invalid_wake_provider")?
+    let sender=norm(j(opt,"from"))
+    let recipient=norm(j(opt,"to"))
+    let base=or_text(j(opt,"relay"),"https://relay.aimp.space")
+    wake_endpoint(sender,recipient,base)?
+    let presence=muse_presence(tail_status()?,[j(opt,"vm"),j(opt,"companion")],now())?
+    window_check(mut host)?
+    let view=host_capture(host)?
+    let rows=muse_anchors(view.rows,sender,recipient)
+    let limit=host_delay("anchors")
+    let first=if rows.len()>limit {rows.len()-limit} else {0}
+    let pins:Vec<str>=[]
+    for i in first..rows.len() {pins.push(q(rows[i]))}
+    let binding=obj(["sender",q(sender),"recipient",q(recipient),"nodes",raw(presence,"nodes"),"anchors",arr(pins)])
+    let _=muse_composer(view,host.target,binding,"")?
+    let kp=new_device()?
+    let _=confirm_action(opt,"BIND","绑定已打开的 Muse 主聊天，$sender → $recipient，$base。两节点离线时，每个有效任务最多发一次固定通知，仅含随机编号和启动核对要求。不会打开设置或读取任务。")?
+    save_json(join_path(o.dir,"host-wake.json"),obj(["provider",q("muse-mac"),"binding",binding,"keys",kp.clone(),"relay",q(base)]),true)?
+    obj(["state",q("bound"),"sender",q(sender),"recipient",q(recipient),"host_key",raw(kp,"publicKeyB64"),"fingerprint",raw(kp,"keyFingerprint")])
+}
+
+priv fn muse_needs_main(w:Wake,host:Window,view:AxFrame,diagnose:bool) -> bool fails { BridgeFault } {
+    if (diagnose || has(w.opts,"locate-main")) && !muse_control(view,host.target)?.is_empty() {return true}
+    let _=muse_composer(view,host.target,w.binding,w.pair)?
+    false
+}
+
+priv fn muse_diagnostic(w:Wake,host:Window,p:str) -> str needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    let frame=host_capture(host) catch {
+        BridgeFault.Issue {why} => {
+            ensure(why=="host_screen_locked",why)?
+            return obj(["state",q("blocked"),"reason",q(why),"offline",raw(p,"offline"),"conversation",q("unobserved")])
+        }
+    }
+    let pane=muse_pane_info(frame,host.target,true)?
+    let input=muse_input(frame.rows,pane)
+    ensure(input.valid,"host_composer_unavailable")?
+    let main=muse_main(input)
+    let scope=if main {muse_pinned(frame.rows,input,w.pair)?} else {3}
+    let mode=if scope==0 {"invalid"} else if scope==1 {"missing"} else if scope==2 {"verified"} else {"unknown"}
+    let issue=""
+    let needs_main=muse_needs_main(w,host,frame,true) catch {
+        BridgeFault.Issue {why} => {
+            ensure(why.starts_with("host_"),"host_provider_failed")?
+            issue=if aimp_muse_diagnostic(bit(main),bit(scope==1),bit(why=="host_conversation_changed"))==1 {"host_history_required"} else {why.clone()}
+            false
+        }
+    }
+    let state=if !issue.is_empty() {"blocked"} else if needs_main {"needs_main"} else {"ready"}
+    obj(["state",q(state),"reason",if issue.is_empty() {""} else {q(issue)},"conversation",q(mode),"offline",raw(p,"offline")])
+}
+
+priv fn check_muse(w:Wake,action:str,mut host:Window) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    if action=="find-history" {
+        exclusive_window(w.dir,"host-window.lock","host_window_busy")?
+        let v=visit(host)
+        return locate_notices(w,mut v)?
+    }
+    let p=pinned_nodes(w.binding)?
+    window_check(mut host)?
+    if has(w.opts,"diagnostics") {return muse_diagnostic(w,host,p)?}
+    let needs_main=muse_needs_main(w,host,host_capture(host)?,false)?
+    let kp=raw(w.data,"keys")
+    obj(["state",q(if needs_main {"needs_main"} else {"ready"}),"sender",q(w.sender),"recipient",q(w.recipient),
+        "relay",q(w.relay),"offline",raw(p,"offline"),"host_key",raw(kp,"publicKeyB64"),"fingerprint",raw(kp,"keyFingerprint"),
+        "notice_pin",raw(w.pair,"pin")])
+}
+
+priv fn issue_wake(w:Wake,mut ch:Channel,event:str,expires:u64) needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    wake_record(w,event,"issued",obj(["queued",raw(event,"queued"),"issued",raw(event,"issued"),"expires",raw(event,"expires")]))?
+    let host=host_application("muse")?
+    let v=visit(host,event,expires)
+    notify_muse(w,mut v,mut ch) catch {
+        BridgeFault.Issue {why} => {
+            driver_end(host)
+            fail .Issue {why}
+        }
+    }
+    driver_end(host)
+}
+
+priv fn wake_stream(w:Wake,mut ch:Channel) needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    connect_stream(w.relay,"",api("hostConnect",w.recipient),mut ch)?
+    let phase:u32=0
+    let deadline=w.deadline
+    ch.last=now()
+    ch.sent=ch.last
+    loop {
+        if deadline>0 && now()>=deadline {return}
+        wake_tick(mut ch,phase==3,deadline)?
+        let frame=socket_text(mut ch,400,true)?
+        if frame.is_empty() {continue}
+        let step=aimp_host_frame(phase,frame,w.sender,w.recipient,j(w.lease,"revision"),deadline,num(w.lease,"not_before"),now())
+        if step==4 {continue}
+        if step==1 {
+            let prefix=j(txt_signed_prefixes(2048),"wake")
+            ensure(!prefix.is_empty(),"invalid_host_key")?
+            let proof=arr([q(w.recipient),q(w.sender),raw(frame,"challenge")])
+            let sig=sign_data(raw(w.data,"keys"),"$prefix$proof")?
+            phase=2
+            write_frame(1,obj(["type",q("host.proof"),"sender",q(w.sender),"sig",q(sig)]))?
+            continue
+        }
+        if step==2 {
+            phase=3
+            deadline=num(frame,"expires")
+            ch.up=true
+            ch.last=now()
+            wake_log(w,"listening",obj(["revision",raw(frame,"revision"),"expires","$deadline"]))?
+            continue
+        }
+        ensure(step==3,"host_wake_unauthorized_or_invalid")?
+        if !wake_reserve(w,frame,deadline)? {continue}
+        let issue=""
+        issue_wake(w,mut ch,frame,deadline) catch {BridgeFault.Issue {why} => {issue=why}}
+        Platform.close()
+        Platform.release()
+        if !issue.is_empty() {
+            let code=if issue.starts_with("host_") {issue.clone()} else {"host_provider_failed"}
+            wake_record(w,frame,"stopped",obj(["code",q(code)]))?
+        }
+        if has(w.opts,"once") {return}
+        if issue.starts_with("socket_") || ch.code==4003 {fail .Issue {why:"socket_closed"}}
+    }
+}
+
+priv fn wake_listen(w:Wake) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let delay=host_delay("reconnect")
+    while w.deadline==0 || now()<w.deadline {
+        let ch=channel()
+        let error=""
+        wake_stream(w,mut ch) catch {BridgeFault.Issue {why} => {error=why}}
+        Platform.disconnect()
+        if error.is_empty() {break}
+        if ch.code==4003 || error=="host_wake_unauthorized_or_invalid" {
+            ensure(!w.lease.is_empty(),"host_wake_unauthorized_or_invalid")?
+            wake_log(w,"lease_rejected")?
+            return 0
+        }
+        ensure(error.starts_with("socket_") || error=="invalid_socket_upgrade",error)?
+        wake_log(w,"disconnected")?
+        if ch.up {delay=host_delay("reconnect")}
+        let t=now()
+        if w.deadline>0 && w.deadline<t+delay {delay=if w.deadline>t {w.deadline-t} else {0}}
+        std.time.sleep(std.time.millis(delay.to_i64()))
+        delay=aimp_wake_timer(1,delay.to_f64()).to_u64()
+    }
+    if w.deadline>0 && now()>=w.deadline {wake_log(w,"lease_expired")?}
+    0
+}
+
+priv fn wake_command(o:Options) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let action=nth(o.args,0)
+    let flags:Vec<str>=[]
+    for key in keys(o.opts) {
+        let value=j(o.opts,key)
+        flags.push(key.clone())
+        flags.push(if value=="true" {"2"} else if value.is_empty() {"0"} else {"1"})
+    }
+    let req=obj(["action",q(action),"flags",obj(flags)])
+    let cmd=aimp_wake_cli(req,o.args.len().to_u32(),bit(std.path.is_abs_in(os_paths(),o.dir)),aimp_wire_id(4,j(o.opts,"notice-pin")))
+    ensure(cmd!=2,"host_history_requires_pinned_navigation")?
+    ensure(cmd!=3,"host_diagnostics_require_pin")?
+    ensure(cmd==1,"wake init|check|find-history|notice-pin|listen|authorize|revoke --data-dir DIR")?
+    if cli_in(action,"authorize,revoke") {return wake_change(o,action)?}
+    if action=="listen" {return wake_listen(wake_profile(o,action)?)?}
+    let w:Option<Wake>=if action=="init" {.None} else {.Some(wake_profile(o,action)?)}
+    verify_muse()?
+    let host=host_application("muse")?
+    let result=""
+    if w is .Some(profile) {
+        result=check_muse(profile,action,mut host) catch {BridgeFault.Issue {why} => {driver_end(host);fail .Issue {why}}}
+    } else {
+        result=register_muse(o,mut host) catch {BridgeFault.Issue {why} => {driver_end(host);fail .Issue {why}}}
+    }
+    driver_end(host)
+    print_line(result)
+    if has(o.opts,"diagnostics") && j(result,"state")!="ready" {2} else {0}
+}

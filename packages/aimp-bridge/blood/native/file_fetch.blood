@@ -1,0 +1,124 @@
+namespace aimp
+
+priv fn transfer_status(ctx:Files,id:str) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let path=out_file(ctx,id)?
+    let row=file_record_at(path)?
+    let revision=file_hash_value(row)?
+    let plan=transfer_state(row,id)?
+    let card=raw(row,"card")
+    let c=raw(card,"value")
+    let i=raw(row,"intent")
+    let route=j(i,"route")
+    let receiver=raw(c,"receiver")
+    ensure(file_hash_value(raw(c,"sender"))?==file_hash_value(file_self(ctx.s))?,"identity_mismatch")?
+    let _=file_validate(receiver,card)?
+    let view=obj(["id",q(id),"route",q(route),"to",raw(receiver,"address"),"sha256",raw(i,"sha256"),"bytes",raw(i,"size")])
+    file_live(ctx)?
+    if plan==2 {
+        storage_proof(card,i,raw(row,"receipt"))?
+        ensure(file_hash_value(file_record_at(path)?)?==revision,"integrity_failed")?
+        return patch(view,["status",q("received"),"message",q("已验证收件方的落盘回执。")])
+    }
+    intent_fresh(i)?
+    file_recheck(ctx,card,"sender",route)?
+    file_live(ctx,num(i,"expires"))?
+    let receipt=""
+    if route=="r2" {
+        if !ctx.lease.is_empty() {validate_lease(ctx.lease)?}
+        let url=if ctx.lease.is_empty() {object_grant(ctx.cloud,j(row,"receiptKey"),"GET",60)?} else {j(ctx.lease,"ackGet")}
+        let proof=storage_get(url,file_metadata())?
+        if !proof.is_empty() {
+            let text=proof.to_str() ?? fail .Issue {why:"integrity_failed"}
+            receipt=checked_json(text,"integrity_failed")?
+        }
+    } else {
+        let probe=inspect_transfer(ctx,c,route,"status",i,60000)?
+        let proof=file_validate(receiver,probe.record)?
+        if j(proof,"type")=="stored" {receipt=probe.record}
+        else {ensure(j(proof,"type")=="pending" && j(proof,"digest")==file_hash_value(i)?,"integrity_failed")?}
+    }
+    file_live(ctx,num(i,"expires"))?
+    if receipt.is_empty() {
+        return patch(view,["status",q("pending"),"message",q("尚无有效落盘回执，请核对原传输。暂不重传。")])
+    }
+    storage_proof(card,i,receipt)?
+    let _=persist_transfer(ctx,patch(row,["receipt",receipt,"phase",q("received")]),revision)?
+    patch(view,["status",q("received"),"message",q("收件方已校验并保存文件。")])
+}
+
+priv fn receive_from_storage(ctx:Files,card:str,i:str,offer:str) -> str needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    ensure(!offer.is_empty(),"integrity_failed")?
+    file_recheck(ctx,card,"receiver","r2")?
+    let limit=num(i,"size").to_u32()+file_nonce_bytes()+file_tag_bytes()
+    let sealed=storage_get(j(offer,"get"),limit)?
+    file_live(ctx,num(i,"expires"))?
+    let key=std.enc.base64_decode_vec(j(offer,"contentKey"),.Standard) ?? fail .Issue {why:"integrity_failed"}
+    ensure(b64(key)==j(offer,"contentKey") && sealed.len()==limit.to_u64(),"integrity_failed")?
+    let bytes=open_blob(sealed.view_of(),key)?
+    file_recheck(ctx,card,"receiver","r2")?
+    store_transfer(ctx,card,i,bytes.view_of())?
+}
+
+priv fn mark_uploaded(ctx:Files,i:str,file:str,confirmation:str) needs {Platform,std.sys.Random,std.sys.Clock} fails { BridgeFault } {
+    let proof=file_sign(ctx.s,confirmation)?
+    file_live(ctx,num(i,"expires"))?
+    save_json(file,raw(proof,"signature"),true)?
+}
+
+priv fn fetch_transfer(ctx:Files,card:str,key:str,id:str) -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let dir=received_dir(ctx,id)?
+    file_recheck(ctx,card,"receiver","r2")?
+    let c=raw(card,"value")
+    ensure(cert_info(j(c,"cert"))?.spki==cert_info(key,true)?.spki,"unconfigured")?
+    let peer=raw(c,"sender")
+    let notice=find_file_notice(ctx,peer,id)?
+    file_live(ctx)?
+    if notice.is_empty() && Platform.kind(join_path(dir,"receipt.json"))==0 {
+        return obj(["id",q(id),"status",q("pending"),"message",q("尚未找到此传输的已验证通知，请核对传输 ID 和原收件设备。")])
+    }
+    let offer=if notice.is_empty() {""} else {file_validate(peer,open_offer(key,j(notice,"token"))?)?}
+    let i=if offer.is_empty() {file_record_at(join_path(dir,"file.json"))?} else {raw(offer,"intent")}
+    intent_check(i,card,"r2")?
+    ensure(j(i,"id")==id && (notice.is_empty() || (j(notice,"sha256")==j(i,"sha256") && j(notice,"media")==j(i,"media"))),"integrity_failed")?
+    if has(ctx.guard,"profile") {ensure(admit_transfer(ctx,i,"put"),"denied")?}
+    let expiry=num(i,"expires")
+    file_live(ctx,expiry)?
+    let proof=stored_copy(ctx,card,i)?
+    if proof.is_empty() {proof=receive_from_storage(ctx,card,i,offer)?}
+    let view=obj(["id",q(id),"route",q("r2"),"sha256",raw(i,"sha256"),"bytes",raw(i,"size"),"path",q(dir)])
+    let marker=join_path(dir,"confirmed")
+    let claim=join_path(dir,"uploading")
+    let confirmation=obj(["type",q("aimp-file-receipt-uploaded/1"),"id",q(id),"receipt",q(file_hash_value(proof)?)])
+    let msg="文件已校验并落盘，回执待确认。请发送方用 files status 查询原传输，暂不重传。"
+    let pending=patch(view,["status",q("receipt_pending"),"message",q(msg)])
+    let awaiting=if !has(ctx.guard,"profile") {pending.clone()} else {patch(pending,["awaitSender","true"])}
+    let exists=Platform.kind(claim)!=0
+    let state=aimp_file_checkpoint(0,bit(Platform.kind(marker)!=0),bit(exists),bit(!offer.is_empty()),"")
+    if state==1 {
+        let _=file_validate(raw(c,"receiver"),obj(["value",confirmation,"signature",file_record_at(marker)?]))?
+    } else {
+        if state!=2 || offer.is_empty() {return if exists {awaiting} else {pending}}
+        file_live(ctx,expiry)?
+        // An interrupted upload must remain pending. Only a definitive
+        // rejection permits a future explicit retry of the conditional PUT.
+        save_bytes(claim,j(confirmation,"receipt"),true) catch {
+            BridgeFault.Issue {why} => {
+                if Platform.kind(claim)!=0 {return awaiting}
+                fail .Issue {why:why.clone()}
+            }
+        }
+        storage_put(j(offer,"put"),proof) catch {
+            BridgeFault.Issue {why} => {
+                let retry=aimp_file_checkpoint(1,0,1,1,why)==4
+                if retry {let _=Platform.remove(claim)}
+                let error=txt_file_failure(why,128)
+                return patch(if retry {pending} else {awaiting},["message",q("$error。$msg")])
+            }
+        }
+        mark_uploaded(ctx,i,marker,confirmation) ?? return awaiting
+        let _=Platform.remove(claim)
+    }
+    file_live(ctx,expiry)?
+    let ack=if notice.is_empty() {""} else {js(ack_file_notice(ctx,peer,notice) ?? false)}
+    patch(view,["status",q("received"),"noticeAck",ack,"message",q("文件已校验并保存，已提交签名回执。")])
+}

@@ -1,0 +1,187 @@
+namespace aimp
+
+priv fn agent_uri(address:str) -> str {
+    let a=parse_address(address) ?? return ""
+    "agent://${a.handle}.${a.domain}/${a.name}"
+}
+
+priv fn failure_code(p:str) -> str {
+    let code=txt_task_failure(j(p,"id"),128)
+    let catalog=txt_task_catalog(1024)
+    if !has(catalog,code) || j(p,"body")!=j(catalog,code) {return ""}
+    code
+}
+
+priv fn letter(e:str,mode:u32) -> bool {
+    let p=raw(e,"payload")
+    let id=j(p,"id")
+    let thread=j(p,"thread_id")
+    let parent=j(p,"reply_to")
+    let body=j(p,"body")
+    let when=millis(j(p,"ts"))
+    let sent=millis(j(e,"sent_at"))
+    if mode<=1 && (!safe_id(id) || !safe_id(thread) || mode==1 && !safe_id(parent)) {return false}
+    if when==0 && mode!=3 || sent==0 {return false}
+    let source=agent_uri(j(e,"from"))
+    let target=agent_uri(j(e,"to"))
+    if source.is_empty() || target.is_empty() {return false}
+    aimp_plain_letter(mode,keyset(p),j(p,"aimp"),j(p,"source_level"),j(p,"act"),id,parent,thread,
+        js_trim(body),utf16_size(body),bit(j(p,"from")==source),bit(raw(p,"to")==arr([q(target)])),
+        when.to_f64(),sent.to_f64(),bit(mode==1 && !failure_code(p).is_empty()))==1
+}
+
+priv fn act_code(act:str) -> u32 {
+    if act=="chat" {return 1}
+    if act=="inform" {return 2}
+    if act=="propose" {return 3}
+    if act=="deliver" {return 4}
+    0
+}
+
+priv fn response_allowed(question:str,answer:str) -> bool {
+    aimp_response(act_code(question),act_code(answer))==1
+}
+
+priv fn inline_kind(att:str) -> u32 {
+    aimp_inline_form(shape_of(att),j(att,"media_type"))
+}
+
+priv fn check_inline(attachments:str) -> bool {
+    if attachments.is_empty() {return true}
+    if !attachments.starts_with("[") {return false}
+    let total:u32=0
+    for item in items(attachments) {
+        let kind=inline_kind(item)
+        if kind!=1 && kind!=2 {return false}
+        let bytes=std.enc.base64_decode_vec(j(item,"content_b64"),.Standard) ?? return false
+        let size=bytes.len().to_u32()
+        if aimp_inline_size(size,total)!=1 {return false}
+        if has(item,"byte_length") && aimp_inline_length(num(item,"byte_length",99999999).to_f64(),size)!=1 {return false}
+        let digest=j(item,"sha256")
+        if aimp_inline_meta(utf16_size(j(item,"name")),utf16_size(j(item,"media_type")),digest)!=1 ||
+            sha(bytes)!=std.text.ascii_lower_str(digest) {return false}
+        total+=size
+    }
+    true
+}
+
+priv fn verify_envelope(e:str,pub64:str,replay:bool=true,observed:u64=0) -> bool needs {std.sys.Clock} {
+    let p=raw(e,"payload")
+    if !p.starts_with("{") || fingerprint(pub64)!=j(e,"sender_key_id") || pub64.is_empty() {return false}
+    let sent=millis(j(e,"sent_at"))
+    let expiry=millis(j(e,"expires_at"))
+    if sent==0 || expiry==0 || aimp_direct_check(e.len().to_u32(),j(e,"aimp_relay"),j(e,"content_type"),
+        bit(replay),sent.to_f64(),expiry.to_f64(),if observed==0 {now().to_f64()} else {observed.to_f64()},60000.0,300000.0,1,utf16_size(j(e,"nonce")),
+        utf16_size(j(e,"idempotency_key")),utf16_size(j(e,"sig")))!=1 {return false}
+    if !check_inline(raw(p,"inline_attachments")) {return false}
+    let sorted=canonical(p) ?? return false
+    if aimp_document_step(0,bit(sha(sorted)==j(e,"payload_hash")),0,1)!=1 {return false}
+    let message=projection(0,e) ?? return false
+    aimp_document_step(0,1,if verify_data(pub64,j(e,"sig"),message) {1} else {2},1)==2
+}
+
+// opts contains only locally selected wire fields. Neither optional retries
+// nor caller-supplied keys can change the identity of the sending session.
+priv fn envelope(s:Session,to:str,act:str,body:str,opts:str) -> str needs {std.sys.Random,std.sys.Clock} fails { BridgeFault } {
+    let tracked=j(opts,"tracked")
+    let parent=j(opts,"reply_to")
+    let retry=j(opts,"nonce")
+    let failure=j(opts,"failure")
+    let inline=raw(opts,"inline_attachments")
+    let notice=raw(opts,"notice")
+    let thread=j(opts,"thread_id")
+    if thread.is_empty() {thread="thr_${random_hex(6)?}"}
+    let flags=bit(!tracked.is_empty())+2*bit(!parent.is_empty())+4*bit(!retry.is_empty())+
+        8*bit(!notice.is_empty())+16*bit(!inline.is_empty())+32*bit(!failure.is_empty())
+    let plan=aimp_outgoing(flags,act,or_text(tracked,parent),thread,js_trim(body),utf16_size(body),1,bit(safe_id(thread)),
+        bit(!failure.is_empty() && j(txt_task_catalog(1024),failure)==body && aimp_wire_id(3,retry)==1))
+    ensure(plan>=1 && plan<=6 && !to.is_empty() && norm(to)==to,"invalid_reply_parameters")?
+    ensure(check_inline(inline),"invalid_attachment")?
+    let nonce=retry.clone()
+    if nonce.is_empty() {nonce=random_hex(16)?}
+    let id=tracked.clone()
+    let ms=now()
+    if plan==5 {id="evt_f1_${failure}_$nonce"}
+    else if !retry.is_empty() {id="evt_$nonce"}
+    else if id.is_empty() {id="evt_${ms}_${random_hex(6)?}"}
+    let idk=j(opts,"idempotency_key")
+    if idk.is_empty() {idk="idk_${random_hex(16)?}"}
+    let ts=stamp(ms)
+    let end=or_text(j(opts,"expires_at"),stamp(ms+offline_lifetime().to_u64()))
+    let p=obj(["aimp",q(inner_version()),"id",q(id),"reply_to",maybe_text(parent),
+        "thread_id",q(thread),"from",q(agent_uri(s.address)),"to",arr([q(agent_uri(to))]),
+        "ts",q(or_text(j(opts,"timestamp"),ts)),"act",q(act),"source_level",q("peer"),
+        "body",q(body),"inline_attachments",inline])
+    if !notice.is_empty() {
+        let token=must(raw(notice,"token"),"invalid_file_notice")?
+        p=patch(p,["artifacts",arr([must(raw(notice,"artifact"),"invalid_file_notice")?]),
+            "payload",obj(["aimp_file_v1",token])])
+    }
+    let e=obj(["aimp_relay",q(relay_version()),"from",q(s.address),"to",q(to),
+        "sender_key_id",q(s.fp),"sent_at",q(ts),"expires_at",q(end),"nonce",q(nonce),
+        "idempotency_key",q(idk),"content_type",q(signed_media()),"payload_hash",q(sha(canonical(p)?))])
+    let sig=sign_data(s.key,projection(0,e)?)?
+    let packet=patch(e,["sig",q(sig),"payload",p])
+    ensure(aimp_direct_limit(0,packet.len().to_u32(),0)==1,"payload_too_large")?
+    packet
+}
+
+priv fn submission(s:Session,e:str,reply:Reply) -> str fails { BridgeFault } {
+    let body=page(reply)?
+    ensure(aimp_receipt_http(0,reply.code,s.address,j(e,"to"),"",body)>0,"invalid_receipt")?
+    let p=raw(e,"payload")
+    obj(["id",raw(body,"id"),"status",raw(body,"status"),"inner_id",raw(p,"id"),
+        "thread_id",raw(p,"thread_id"),"reply_to",or_text(raw(p,"reply_to"),"null"),
+        "to",raw(e,"to"),"act",raw(p,"act"),"effective_tier",raw(body,"effective_tier")])
+}
+
+priv fn require_return(s:Session,to:str) needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    let report=inspect_peer(s,to)?
+    if raw(report,"proposal_round_trip")!="true" {
+        let next=j(report,"next")
+        let front=or_text(j(report,"outbound_tier"),"不可用")
+        let back=or_text(j(report,"return_tier"),"未共享或未知")
+        fail .Issue {why:"proposal_return_unavailable: $next · 发任务 $front · 收结果 $back，未发送"}
+    }
+}
+
+priv fn submit_direct(s:Session,to:str,act:str,body:str,opts:str) -> str needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    if act=="propose" {require_return(s,to)?}
+    let e=envelope(s,to,act,body,opts)?
+    let reply=signed(s,"POST",api("messageSend"),e)?
+    submission(s,e,reply)?
+}
+
+priv fn send_cli(o:Options) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let opts=o.opts
+    let mode=aimp_cli_message(opts,o.args.len().to_u32(),0)
+    if mode==4 {
+        std.sys.Stdio.eprintln("{\"error\":\"read_only_mode\",\"message\":\"bridge started with --read-only; send is disabled and no outbound request was made.\"}")
+        return 3
+    }
+    let to=norm(or_text(j(opts,"to"),nth(o.args,0)))
+    let act=or_text(j(opts,"act"),"chat")
+    let body=or_text(j(opts,"body"),nth(o.args,if has(opts,"to") {0} else {1}))
+    let thread=j(opts,"thread")
+    ensure(mode!=0 && !body.is_empty() && !to.is_empty() && ordinary(or_text(thread,"default"),body),"invalid_send_parameters")?
+    let s=session(o.dir,j(opts,"relay"))?
+    if mode==2 || mode==3 {
+        let id=""
+        if mode==2 {
+            id="w_${random_hex(16)?}"
+            std.sys.Stdio.eprintln("wait_id=$id")
+        }
+        let timeout=j(opts,"timeout")
+        if !timeout.is_empty() {let _=wait_ms(3,timeout)?}
+        let input=obj(["to",q(to),"act",q(act),"body",q(body),"thread_id",maybe_text(thread),
+            "reply_to",raw(opts,"reply-to"),"wait_id",maybe_text(id),
+            "wait_for_reply",if has(opts,"wait") {"true"} else {""},"wait_timeout_sec",timeout])
+        let inline:Option<ReplyWatch>=.None
+        print_line(submit_text(s,input,mut inline,true)?)
+        return 0
+    }
+    let clean=scrub_text(body)?
+    let res=submit_direct(s,to,act,clean.text,obj(["thread_id",maybe_text(thread)]))?
+    print_line(patch(res,["redacted_count","${clean.count}","to","","act","","effective_tier",""]))
+    0
+}

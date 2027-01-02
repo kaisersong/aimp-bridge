@@ -1,0 +1,178 @@
+namespace aimp
+
+priv fn rank_members(g:str) -> str {
+    let members=items(raw(g,"members"))
+    let times:Vec<str>=[]
+    for m in members {
+        let t=millis(j(m,"last_active_at"))
+        times.push(if t==0 {"null"} else {"$t"})
+    }
+    let result=txt_group_rank(obj(["times",arr(times)]),num(g,"member_count").to_u32(),512)
+    if result=="all" {return patch(g,["members",arr(members)])}
+    let rows:Vec<str>=[]
+    for i in result.split(",") {
+        let index=std.num.parse_u64(i) ?? continue
+        if index<members.len() {rows.push(members[index].clone())}
+    }
+    patch(g,["members",arr(rows)])
+}
+
+priv fn group_result(kind:str,row:str,id:str="",member:str="",seq:u64=0,actor:str="") -> u32 fails { BridgeFault } {
+    let n=aimp_group_result(kind,row,id,member,seq,actor)
+    ensure(n>0,"invalid_group_$kind")?
+    n
+}
+
+priv fn group_request(s:Session,kind:str,path:str,body:str="") -> str needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    let res=signed(s,if body.is_empty() {"GET"} else {"POST"},path,body)?
+    let account=header(res.headers,"x-aimp-account")
+    let data=if strict(res.body) is .Some(d) {d.root().encode()} else {""}
+    let code=j(data,"error")
+    let plan=aimp_group_http(kind,res.code,if account.is_empty() {0} else if account==s.handle {1} else {2},
+        bit(!data.is_empty()),bit(has(data,"error")),code)
+    if plan==1 {return data}
+    if plan==2 {return "{\"groups\":[]}"}
+    if plan==3 {return obj(["granted","false","reason",q(txt_group_denial(j(data,"reason"),0,48))])}
+    if plan==4 {return obj(["expired_before_seq",raw(data,"expired_before_seq"),"http_gone","true"])}
+    if kind=="ack" && (res.code==403 || res.code==409) {fail .Issue {why:"group_purged_generation"}}
+    if aimp_group_fallback(res.code,0)==1 {fail .Issue {why:"group_directory_unavailable"}}
+    if plan==5 {fail .Issue {why:code}}
+    if plan==6 {fail .Issue {why:"http_${res.code}"}}
+    fail .Issue {why:"invalid_group_response"}
+}
+
+priv fn groups_authority() -> str {"relay@groups.aimp.space"}
+
+// Stage pins in memory. Write only after validating the full signed roster.
+priv fn group_stage_pin(pins:str,who:str,pk:str,fp:str,revoked:bool) -> str needs {std.sys.Clock} fails { BridgeFault } {
+    let old=raw(pins,who)
+    let effect=aimp_group_pin(bit(!fp.is_empty() && fingerprint(pk)==fp),bit(revoked),bit(!old.is_empty()),
+        bit(j(old,"address")==who),bit(j(old,"keyFingerprint")==fp),bit(j(old,"publicKeyB64")==pk))
+    if effect==1 {return pins.clone()}
+    ensure(effect==2,if who==groups_authority() {"relay_key_fingerprint_mismatch"} else {"roster_member_fingerprint_mismatch"})?
+    patch(pins,[who.clone(),obj(["address",q(who),"keyFingerprint",q(fp),"publicKeyB64",q(pk),"pinnedAt",q(iso())])])
+}
+
+priv fn group_key(s:Session,inline:str="") -> str needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    current(s)?
+    let peer=groups_authority()
+    let saved=get_pin(s,peer)?
+    let data=inline.clone()
+    if j(data,"relay_public_key_b64").is_empty() {
+        if !saved.is_empty() {
+            ensure(pin_matches(saved,peer,j(saved,"keyFingerprint")),"relay_key_fingerprint_mismatch")?
+            return j(saved,"publicKeyB64")
+        }
+        data=group_request(s,"relay",api("groupKey"))?
+        let _=group_result("relay",data)?
+    }
+    let pubkey=j(data,"relay_public_key_b64")
+    let fp=if has(data,"relay_key_fingerprint") {j(data,"relay_key_fingerprint")} else {fingerprint(pubkey)}
+    lock_index(s.dir)?
+    current(s)?
+    let pins=local_pins(s.dir)?
+    let next=group_stage_pin(pins,peer,pubkey,fp,false)?
+    if pins!=next {save_json(join_path(s.dir,"pins.json"),next)?}
+    group_save(s)?
+    pubkey
+}
+
+priv fn group_directory(s:Session) -> Vec<str> needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    let data=group_request(s,"list",api("groupList"))?
+    ensure(raw(data,"groups").starts_with("["),"invalid_group_list")?
+    let groups=items(raw(data,"groups"))
+    let ids:Vec<str>=[]
+    for g in groups {
+        let _=group_result("item",g,"","",0,s.address)?
+        ids.push(raw(g,"group_id"))
+    }
+    let _=group_result("list",obj(["ids",arr(ids)]))?
+    if !groups.is_empty() || has(data,"relay_public_key_b64") {let _=group_key(s,data)?}
+    group_lock(s)?
+    let out:Vec<str>=[]
+    for g in groups {
+        if remember_group(g)? {out.push(g.clone())}
+    }
+    group_save(s)?
+    out
+}
+
+priv fn group_contacts(s:Session) -> str needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    let rows:Vec<str>=[]
+    let groups=group_directory(s) catch {
+        BridgeFault.Issue {why} => {
+            Platform.close()
+            current(s)?
+            if why=="group_directory_unavailable" || aimp_group_fallback(0,bit(why.starts_with("network_")))==1 {
+                return cached_directory(s)?
+            }
+            return "[]"
+        }
+    }
+    for g in groups {
+        if show_group(g)!=0 {rows.push(rank_members(g))}
+    }
+    arr(rows)
+}
+
+priv fn contact_candidate(name:str,address:str) -> str {
+    obj(["kind",q("contact"),"id",q(address),"name",q(name),"address",q(address)])
+}
+
+priv fn group_candidates(s:Session,name:str) -> Vec<str> needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    let entries:Vec<str>=[]
+    let plan=aimp_mcp_contacts(name)
+    if plan==1 {return entries}
+    ensure(plan==2,"invalid_group_selector")?
+    let data=friends(s) ?? fail .Issue {why:"contact_directory_unavailable"}
+    let agents=items(raw(data,"own_agents"))
+    for f in items(raw(data,"friends")) {
+        let handle=j(f,"handle")
+        entries.push(contact_candidate(handle,handle))
+        for a in items(raw(f,"peer_exposed_agents")) {agents.push(a.clone())}
+    }
+    for a in agents {
+        let address=j(a,"address")
+        let at=std.bytes.find_byte(address,0,address.len(),64)
+        if at>0 {entries.push(contact_candidate(address[0..at],address))}
+        entries.push(contact_candidate(address,address))
+    }
+    entries
+}
+
+priv fn group_resolve(s:Session,target:str) -> str needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    let name=norm_label(target)
+    let kind=aimp_target_kind(name)
+    let contacts=group_candidates(s,name)?
+    let groups=group_directory(s)?
+    let hits:Vec<str>=[]
+    let all:Vec<str>=[]
+    let chosen=""
+    let matched:u32=0
+    for g in groups {
+        let candidate=obj(["kind",q("group"),"id",raw(g,"group_id"),"name",raw(g,"name"),
+            "address",raw(g,"group_address"),"short_id",raw(g,"short_id")])
+        all.push(candidate.clone())
+        let row=obj(["id",raw(g,"group_id"),"short",q(norm_label(j(g,"short_id"))),"address",q(norm_label(j(g,"group_address"))),
+            "name",q(norm_label(j(g,"name")))])
+        let mask=txt_target_hits(name,obj(["items",arr([row])]),1)
+        ensure(mask=="0" || mask=="1","invalid_group_selector")?
+        if mask=="1" {chosen=g.clone();matched=matched+1;hits.push(candidate)}
+    }
+    let count:u32=0
+    let address=""
+    for c in contacts {
+        let row=obj(["name",q(norm_label(j(c,"name"))),"peer",q(norm_label(j(c,"address")))])
+        let mask=txt_target_hits(name,obj(["items",arr([row])]),1)
+        ensure(mask=="0" || mask=="1","invalid_group_selector")?
+        all.push(c.clone())
+        if mask=="1" {address=j(c,"address");count=count+1;hits.push(c.clone())}
+    }
+    let step=aimp_target_choice(kind,matched,count)
+    if step==1 {return chosen}
+    if step==2 || step==3 {return obj(["peer",q(if step==2 {address} else {target.clone()})])}
+    let code=if step==4 {"duplicate_group_name"} else if step==5 {"ambiguous_route"} else {"no_exact_match"}
+    fail .Issue {why:obj(["error",q(code),"query",q(target),
+        "hint",q("Use the full group_id, short ID (#short_id), or the exact group name. Fuzzy matching is disabled (GRL-19)."),
+        "candidates",if step==4 || step==5 {arr(hits)} else {arr(all)}])}
+}

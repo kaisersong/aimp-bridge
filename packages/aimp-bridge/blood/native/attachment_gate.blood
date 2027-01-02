@@ -1,0 +1,167 @@
+namespace aimp
+
+priv fn x_resume(r:Receiver,rule:str,grant:str,state:str,parent:u32) -> Exchange fails { BridgeFault } {
+    let g=raw(state,"g")
+    let id=j(g,"id")
+    let me=j(state,"me")
+    ensure(decision_id(id) && (me=="a" || me=="b"),"invalid_journal")?
+    Exchange {r:r.clone(),rule:rule.clone(),grant:grant.clone(),g,me,dir:join_path(x_jobs(r.s.dir),id),state:state.clone(),leases:"{}",parent}
+}
+
+priv fn x_context(x:Exchange,e:str,lease:str="") -> Files needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let route=j(e,"route")
+    ensure(x_current(x) && x_has(raw(x.rule,"routes"),route),"denied")?
+    let pins:Vec<str>=[]
+    let profile=x_rule_path(x.r.s.dir)
+    for path in [profile.clone(),collab_file(x.r.s.dir,false),policy_file(x.r.s.dir),rules_file(x.r.s.dir)] {
+        pins.push(obj(["path",q(path),"digest",q(sha(read_text(path)?))]))
+    }
+    let guard=obj(["until",raw(x.g,"until"),"profile",q(profile),"pins",arr(pins),"parent","${x.parent}",
+        "job",q(x.dir),"grid",q(file_hash_value(x.g)?),"me",q(x.me),"edge",select_fields(e,"from,to,route")])
+    ensure(x_current(x),"denied")?
+    file_context(x.r.s,txt_attach_policy(route,16),join_path(x.dir,"files"),route,"",lease,guard)?
+}
+
+priv fn x_file_guard(guard:str) -> bool needs { Platform } {
+    let parent=num(guard,"parent")
+    if parent==0 || parent>4294967295 || Platform.alive(parent.to_u32())!=1 {return false}
+    let pins=items(raw(guard,"pins"))
+    if pins.len()!=4 {return false}
+    for pin in pins {
+        if sha(read_text(j(pin,"path")) ?? return false)!=j(pin,"digest") {return false}
+    }
+    let s=record(x_path(j(guard,"job"))) ?? return false
+    let phase=aimp_exchange_phase(j(s,"phase"))
+    phase>0 && phase<7 && j(s,"me")==j(guard,"me") &&
+        (file_hash_value(raw(s,"g")) ?? "")==j(guard,"grid")
+}
+
+priv fn x_match(i:str,meta:str) -> bool {
+    !meta.is_empty() && aimp_attach_matches(obj(["intent",i.clone(),"material",meta.clone()]))==1
+}
+
+priv fn x_claims(dir:str,s:str) -> str needs { Platform } fails { BridgeFault } {
+    let path=join_path(dir,"admitted.json")
+    let all=record(path,"{}")?
+    ensure(all.starts_with("{") && keys(all).len()<=64,"invalid_journal")?
+    let prior=x_files(s,"admitted")
+    for k in keys(prior) {
+        ensure(!has(all,k) || j(all,k)==j(prior,k),"conflicting_transfer")?
+    }
+    merge_json(prior,all)
+}
+
+// Direct listeners and the control process may run concurrently. Keep the
+// one-use admission ledger independent of control-message checkpoints.
+priv fn x_admit(ctx:Files,i:str,operation:str) -> bool needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    file_live(ctx)?
+    let guard=ctx.guard
+    let dir=j(guard,"job")
+    let edge=raw(guard,"edge")
+    let me=j(guard,"me")
+    let from=j(edge,"from")
+    let state=record(x_path(dir))?
+    let g=raw(state,"g")
+    let rule=record(x_rule_path(ctx.s.dir))?
+    let r=receiver(ctx.s,record(policy_file(ctx.s.dir))?,true)?
+    let x=x_resume(r,rule,x_active(ctx.s,rule)?,state,num(guard,"parent").to_u32())?
+    ensure(x.dir==dir && file_hash_value(x_card(state,edge))?==j(i,"card"),"authorization_changed")?
+    let topic=""
+    for kind in x_formats(g,from) {
+        if x_match(i,raw(x_material(state,from),kind)) {topic="${x_id(edge)}-$kind";break}
+    }
+    if topic.is_empty() {return false}
+    let phase="ready"
+    if has(g,"mode") {
+        phase=if has(state,"paths") {"unselected"} else {"negotiating"}
+        for e in items(raw(state,"paths")) {if x_id(e)==x_id(edge) {phase="ready"}}
+    }
+    x_allowed(x)?
+    lock_index(ctx.s.dir)?
+    let ledger=x_claims(dir,state)?
+    let used=false
+    for k in keys(ledger) {if j(ledger,k)==j(i,"id") {used=true}}
+    let frame=obj(["edge",edge,"me",q(me),"id",raw(i,"id"),"route",raw(i,"route"),"action",q(operation),
+        "state",q(phase),"live",js(file_guard_live(guard)),"known",raw(ledger,topic),"used",js(used)])
+    let decision=aimp_attach_admit(frame,x_eligible(g))
+    if decision==2 {save_json(join_path(dir,"admitted.json"),patch(ledger,[topic,raw(i,"id")]))?}
+    commit()?
+    decision==1 || decision==2
+}
+
+priv struct ExchangePort {
+    ctx:Files,
+    card:str,
+    ports:Vec<FilePort>,
+    id:str
+}
+
+priv fn x_cards(mut x:Exchange) -> bool needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let optional=has(x.g,"mode")
+    let cert=j(raw(x.state,"certs"),x.me)
+    let direct=false
+    for e in x_filter(x_edges(x.g,raw(x.state,"paths")),"",x.me) {
+        let route=j(e,"route")
+        if !x_has(raw(x.rule,"routes"),route) {continue}
+        let key=x_id(e)
+        if optional && has(x_files(x.state,"unavailable"),key) {continue}
+        let card=x_card(x.state,e)
+        if card.is_empty() {
+            let ctx=x_context(x,e)?
+            let port=Platform.tcp_listen(0x7f000001,0)
+            ensure(port>=1024,"unavailable")?
+            Platform.tcp_stop()
+            card=create_card(ctx,x_peers(x.g,j(e,"from")),cert,port.to_u32())?
+            if optional && route!="r2" && items(raw(raw(card,"value"),route)).is_empty() {
+                x_set_file(mut x,"unavailable",key,"true")?
+                continue
+            }
+            x_set_file(mut x,"cards",key,card)?
+        }
+        x_check_card(card,e,x.g,cert)?
+        if route!="r2" {direct=true}
+    }
+    direct
+}
+
+priv fn x_listen(x:Exchange) needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    x_allowed(x)?
+    let key=read_text(join_path(x.dir,"private.pem"),"",16384)?
+    let sockets:Vec<ExchangePort>=[]
+    for e in x_filter(x_edges(x.g,raw(x.state,"paths")),"",x.me) {
+        let route=j(e,"route")
+        let card=x_card(x.state,e)
+        if route=="r2" || card.is_empty() || !x_has(raw(x.rule,"routes"),route) {continue}
+        x_check_card(card,e,x.g,j(raw(x.state,"certs"),x.me))?
+        let ctx=x_context(x,e)?
+        let ports=listen_files(ctx,card,key,route)?
+        sockets.push(ExchangePort {ctx,card,ports,id:x_id(e)})
+    }
+    ensure(!sockets.is_empty(),"no_shared_route")?
+    print_line("ready")
+    let check:u64=0
+    let selected=""
+    loop {
+        if steady_ms()>=check {
+            if !x_current(x) {break}
+            let current=record(x_path(x.dir))?
+            let phase=aimp_exchange_phase(j(current,"phase"))
+            if phase==0 || phase>=7 {break}
+            if has(current,"paths") && selected.is_empty() {
+                selected=raw(current,"paths")
+                for n in 0..sockets.len() {
+                    let use=false
+                    for e in items(selected) {if x_id(e)==sockets[n].id {use=true}}
+                    if !use {stop_ports(sockets[n].ports);sockets[n].ports=[]}
+                }
+            }
+            check=steady_ms()+600
+        }
+        let traffic=false
+        for server in sockets {
+            if poll_transfer(server.ctx,server.card,server.ports)? {traffic=true}
+        }
+        if !traffic {std.time.sleep(std.time.millis(30))}
+    }
+    for server in sockets {stop_ports(server.ports)}
+}

@@ -1,17 +1,17 @@
+import {signedPrefixes,bloodNumber,bloodText} from "@aimp-relay/protocol";
 import { createHash } from "node:crypto";
 import { redactOutboundSecrets } from "./security.ts";
 
-export const jointPrefix="AIMP-COLLAB/2\n";
+export const jointPrefix=signedPrefixes.joint;
 export const digest=(s:string)=>createHash("sha256").update(s).digest("hex");
 export const jointThread=(id:string,slot:string)=>"collab_"+id+"_"+slot;
 export const slots=["a","b"] as const;
 export type Slot=(typeof slots)[number];
 export const opposite=(slot:Slot):Slot=>slot==="a"?"b":"a";
-export const projectPattern=/^[a-zA-Z0-9_-]{1,64}$/;
-export const packetId=(id:unknown):id is string=>typeof id==="string" && /^msg_[0-9]+_[0-9a-z]+$/.test(id) && id.length<=128;
-export const validText=(text:unknown,max:number):text is string=>typeof text==="string" && text.trim().length>0 &&
-  text.length<=max && !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(text) && !redactOutboundSecrets(text).redactedCount;
-export const exactKeys=(data:object,names:string)=>Object.keys(data).sort().join(",")===names;
+export const packetId=(id:unknown):id is string=>typeof id==="string" && id.length<=128 &&
+  bloodNumber("packet_name",id)===1;
+export const validText=(text:unknown,max:number):text is string=>typeof text==="string" && text.length<=max &&
+  bloodNumber("joint_text",text,max)===1 && !redactOutboundSecrets(text).redactedCount;
 
 // Only an index into this list crosses the host trust boundary. The host
 // selects the division; it cannot add a file, an invented source or routing.
@@ -64,38 +64,26 @@ export type JointFailure={
 };
 export function reviewsDraft(review:string,draft:string,minQuote=8) {
   const compact=(s:string)=>s.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]/gu,"");
-  const source=compact(draft), answer=compact(review);
-  if (answer.length<15 || answer===source || !source) return false;
-  const n=Math.min(minQuote,source.length);
-  for (let i=0;i<=source.length-n;i++) {
-    if (answer.includes(source.slice(i,i+n))) return true;
-  }
-  return false;
+  return bloodNumber("review_quote",Buffer.from(compact(draft),"utf16le"),
+    Buffer.from(compact(review),"utf16le"),minQuote)===1;
 }
 
 export function readOutcome(body:string, coordinator:string, project:string, id:string,slot:Slot,context:string):
   JointResult|JointFailure|undefined {
   const x=readFrame(body,coordinator,project);
-  if (!x || x.id!==id || x.slot!==slot || x.context!==context) return;
-  if (x.kind==="failure" && exactKeys(x,"attempt,code,context,id,kind,slot,step") &&
-      ["timeout","model_error","invalid_output"].includes(x.code) && ["draft","review","result"].includes(x.step) &&
-      (x.attempt===2 || (x.attempt===1 && x.code!=="timeout"))) return x as JointFailure;
-  if (x.kind!=="result" || !exactKeys(x,"context,draft,id,kind,refs,review,revision,slot") ||
-      !validText(x.draft,1100) || !validText(x.review,800) || !validText(x.revision,1400) ||
-      x.draft.trim()===x.revision.trim() || !reviewsDraft(x.review,x.draft)) return;
-  const r=x.refs;
-  if (!r || !exactKeys(r,"draft_id,peer_draft_hash,peer_draft_id,peer_review_id,review_hash,review_id") ||
-      ![r.draft_id,r.peer_draft_id,r.review_id,r.peer_review_id].every(packetId) ||
-      new Set([r.draft_id,r.peer_draft_id,r.review_id,r.peer_review_id]).size!==4 ||
-      ![r.peer_draft_hash,r.review_hash].every(h=>typeof h==="string" && /^[a-f0-9]{64}$/.test(h))) return;
+  if (!x)return;
+  const outcome=bloodNumber("joint_outcome",JSON.stringify(x),id,slot,context);
+  if(outcome===1)return x as JointFailure;
+  if(outcome!==2 || !reviewsDraft(x.review,x.draft) ||
+      [x.draft,x.review,x.revision].some(text=>redactOutboundSecrets(text).redactedCount)) return;
   return x as JointResult;
 }
 
 export function reciprocal(a:JointResult,b:JointResult) {
-  const matches=(own:JointResult,peer:JointResult)=>own.refs.draft_id===peer.refs.peer_draft_id &&
-    own.refs.review_id===peer.refs.peer_review_id && own.refs.peer_draft_hash===digest(peer.draft) &&
-    own.refs.review_hash===digest(peer.review);
-  return a.slot==="a" && b.slot==="b" && a.context===b.context && a.id===b.id && matches(a,b) && matches(b,a);
+  const evidence=({id,slot,context,refs,draft,review}:JointResult)=>({
+    id,slot,context,refs,draftHash:digest(draft),reviewHash:digest(review),
+  });
+  return bloodNumber("reciprocal",JSON.stringify({a:evidence(a),b:evidence(b)}))===1;
 }
 
 // Only verified routing data goes into the evidence table. A result contains
@@ -103,21 +91,12 @@ export function reciprocal(a:JointResult,b:JointResult) {
 // Never ask a model to reconstruct directions from the order of the replies.
 export function jointEvidence(scope:{self:string;a:string;b:string},
   participants:Record<Slot,{assignment:string;result:string;outcome:JointResult}>) {
-  const rows:string[]=[];
-  const seen=new Set<string>();
   if (!reciprocal(participants.a.outcome,participants.b.outcome)) return;
-  for(const phase of ["分工","初稿","互评","修订回传"] as const) {
-    for(const slot of slots) {
-      const {assignment,result,outcome}=participants[slot];
-      const peer=opposite(slot);
-      const from=phase==="分工"?scope.self:scope[slot];
-      const to=phase==="分工"?scope[slot]:phase==="修订回传"?scope.self:scope[peer];
-      const id=phase==="分工"?assignment:phase==="初稿"?outcome.refs.draft_id:
-        phase==="互评"?outcome.refs.review_id:result;
-      if (!packetId(id) || seen.has(id) || /[|\r\n]/.test(from+to)) return;
-      seen.add(id);
-      rows.push(["",phase,from,to,id,""].join("|"));
-    }
-  }
-  return ["|阶段|发送方|接收方|消息编号|","|---|---|---|---|",...rows].join("\n");
+  const {self,a,b}=scope;
+  const records=Object.fromEntries(slots.map(slot=>{
+    const {assignment,result,outcome:{refs}}=participants[slot];
+    return [slot,{assignment,result,draft:refs.draft_id,review:refs.review_id}];
+  }));
+  const table=bloodText("joint_table",16384,JSON.stringify({self,a,b,records}));
+  return table==="!"?undefined:table;
 }

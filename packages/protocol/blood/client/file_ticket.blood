@@ -1,0 +1,57 @@
+namespace aimp
+
+// The owner ticket, paths, signed bytes and credentials stay in the host.
+// Re-evaluate the exact signed projection after asynchronous platform crypto.
+@export("aimp_file_signature") pub fn aimp_file_signature(verified: u32, current: u32, signer: u32, scope: u32) -> u32 {
+    if signer != 1 || scope != 1 { return 2 }
+    if verified != 1 || current != 1 { return 3 }
+    1
+}
+
+// A parsed record is useful only inside its own signed directory and role.
+@export("aimp_file_record") pub fn aimp_file_record(kind: [u8], schema: u32, reference: u32, operation: u32, verified: u32, bound: u32) -> u32 {
+    let name = std.text.from_utf8_slice(kind) ?? return 0
+    if !cli_in(name,"plan,started,finished") { return 0 }
+    if schema == 1 && reference == 1 && operation == 1 && verified == 1 && bound == 1 { return 1 }
+    0
+}
+
+// 0 invalid arguments, 1 open plan, 2 invalid ticket, 3 expired, 4 claimed,
+// 5 dry run, 6 send, 7 query original receipts, 8 fetch the selected object.
+@export("aimp_file_tool") pub fn aimp_file_tool(tool: [u8], shape: u32, phase: u32, role: [u8], owner: u32, expires: f64, now: f64, started: u32) -> u32 {
+    let name = std.text.from_utf8_slice(tool) ?? return 0
+    if shape != 1 || !cli_in(name,"aimp_file_preflight,aimp_file_send,aimp_file_status,aimp_file_fetch") { return 0 }
+    if phase == 0 { return 1 }
+    if phase != 1 || owner != 1 { return 2 }
+    if !(expires > now && now >= 0.0 && expires <= 9007199254740991.0) { return 3 }
+    let action = std.text.from_utf8_slice(role) ?? return 2
+    if action == "fetch" && name == "aimp_file_fetch" { return 8 }
+    if action != "send" || name == "aimp_file_fetch" { return 2 }
+    if name == "aimp_file_status" { return 7 }
+    if started != 0 { return 4 }
+    if name == "aimp_file_preflight" { return 5 }
+    if name == "aimp_file_send" { return 6 }
+    2
+}
+
+@export("aimp_file_prepare") pub fn aimp_file_prepare(role: [u8], rule: [u8], peer_rule: [u8], count: u32, id: u32) -> u32 {
+    let action = std.text.from_utf8_slice(role) ?? return 0
+    let local = transport_mask(std.text.from_utf8_slice(rule) ?? return 0)
+    if local > 15 || count == 0 || count > 32 { return 0 }
+    if action == "send" { return 1 }
+    let peer = transport_mask(std.text.from_utf8_slice(peer_rule) ?? return 0)
+    if action != "fetch" || count != 1 || id != 1 || peer > 15 || (local & peer & 8) == 0 { return 0 }
+    2
+}
+
+// Preserve the original failure per recipient. An unresolved transfer must
+// still be checked against that recipient and the selected file digest.
+@export("aimp_file_recover") pub fn aimp_file_recover(state: [u8], checked: u32, target: u32, content: u32) -> u32 {
+    let status = std.text.from_utf8_slice(state) ?? return 0
+    if checked == 0 {
+        if status == "blocked" || status == "unreachable" { return 1 }
+        return 2
+    }
+    if checked == 1 && target == 1 && content == 1 { return 3 }
+    0
+}

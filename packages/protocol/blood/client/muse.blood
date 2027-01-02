@@ -1,0 +1,174 @@
+namespace aimp
+
+// Three bytes per accessibility row: its platform category and a local
+// 16-bit parent reference (area rows carry their own ref). Missing refs
+// use zero. No tokens, window IDs, positions, titles or chat text cross.
+priv fn ax_ref(data: [u8], at: u64) -> u32 {
+    data[at+1].to_u32()*256 + data[at+2].to_u32()
+}
+
+// One-based row positions keep zero reserved for absence. A read-only
+// check may inspect a failed outbox, but never use it to authorize input.
+@export("aimp_muse_pane") pub fn aimp_muse_pane(data: [u8], app: u32, title: u32, process: u32, window: u32, complete: u32, total: u32, returned: u32, mut dst: [u8]) -> u32 {
+    if app != 1 || title != 1 || process != 1 || window != 1 || complete != 1 || total != 1 ||
+        returned != 1 || data.is_empty() || data.len() > 18000 || data.len()%3 != 0 { return emit_text("{}",mut dst) }
+    let main: u32 = 0
+    let sidebar: u32 = 0
+    let composer: u32 = 0
+    let inputs: u32 = 0
+    let send: u32 = 0
+    let sends: u32 = 0
+    let area: u32 = 0
+    let send_parent: u32 = 0
+    let active = Set.new<u32>()
+    let failed: u32 = 0
+    let pending: u32 = 0
+    let stopped: u32 = 0
+    let modal: u32 = 0
+    let count = data.len()/3
+    for i in 0..count {
+        let at = i*3
+        let kind = data[at]
+        if kind > 15 || kind == 5 { return emit_text("{}",mut dst) }
+        if kind == 0 { continue }
+        let parent = ax_ref(data,at)
+        if kind == 1 || kind == 2 {
+            if main != 0 { return emit_text("{}",mut dst) }
+            main = i.to_u32()+1
+            if kind == 2 {
+                if i == 0 || parent == 0 || data[at-3] != 3 || ax_ref(data,at-3) != parent { return emit_text("{}",mut dst) }
+                sidebar = parent
+            }
+        }
+        if kind == 6 { stopped = 1 }
+        if kind == 7 { pending = 1 }
+        // Button rows, timestamps and render-only changes can appear
+        // between a user notification and its unresolved transport state.
+        // A retry control can outlive the status label during virtualized
+        // reflow. It is evidence of uncertainty, never a delivery target.
+        if (kind == 8 || kind == 15) && active.contains(parent) { failed = 1 }
+        if kind == 15 && parent == 0 { failed = 1 }
+        if kind == 9 { let _ = active.insert(parent) }
+        if kind == 10 { let _ = active.remove(parent) }
+        if kind == 11 {
+            inputs += 1
+            area = parent
+            composer = i.to_u32()+1
+        }
+        if kind == 12 || kind == 13 {
+            sends += 1
+            if kind == 12 { send = i.to_u32()+1; send_parent = parent }
+        }
+        if kind == 14 { modal = 1 }
+    }
+    if main == 0 { return emit_text("{}",mut dst) }
+    if sidebar != 0 {
+        let hits: u32 = 0
+        for i in 0..count {
+            if data[i*3] == 4 && ax_ref(data,i*3) == sidebar { hits += 1 }
+        }
+        if hits != 1 { return emit_text("{}",mut dst) }
+    }
+    if inputs != 1 { composer = 0 }
+    // Legacy adapters omit the button parent. A reported parent cannot
+    // disagree with the verified editor. Never fall back to Return then.
+    if sends > 1 || (sends > 0 && send == 0) || (send_parent != 0 && send_parent != area) { send = 65535 }
+    let block: u32 = 0
+    if pending == 1 || stopped == 1 { block = 1 }
+    if modal == 1 { block = 3 }
+    if failed == 1 { block = 2 }
+    let text = "{\"main\":$main,\"input\":$composer,\"inputs\":$inputs,\"send\":$send,\"modal\":$modal,\"block\":$block,\"pending\":$pending}"
+    emit_text(text,mut dst)
+}
+
+@export("aimp_muse_scope") pub fn aimp_muse_scope(distinct: u32, composer: u32, areas: u32, first: u32, second: u32, ordered: u32) -> u32 {
+    if distinct != 1 || composer != 1 || areas != 1 { return 0 }
+    decide_pin(first,second,ordered)
+}
+
+// The host can compare opaque strings but cannot substitute rolling
+// anchors for an authorized pair. No draft or user text enters Wasm.
+// 1 idle check, 2 exact draft, 3 changed chat, 4 unavailable editor,
+// 5 uncertain draft, 6 a copy of this submission already exists.
+@export("aimp_muse_gate") pub fn aimp_muse_gate(pinned: u32, anchors: u32, pair: u32, editor: u32, main: u32, typed: u32, exact: u32, copies: u32) -> u32 {
+    if pinned > 1 || (pinned == 0 && anchors < 2) { return 3 }
+    if editor != 1 || main != 1 { return 4 }
+    if pinned == 1 && pair != 1 { return 3 }
+    if copies != 0 { return 6 }
+    if typed == 0 { return 1 }
+    if typed == 1 && exact == 1 { return 2 }
+    5
+}
+
+// Result 0 failed/uncertain, 1 keep observing, 2 stable window evidence,
+// 3 still pending at the deadline, 4 first candidate. Never infer remote
+// delivery from the accessibility tree. No result permits another click.
+@export("aimp_muse_observe") pub fn aimp_muse_observe(main: u32, blocked: u32, hits: u32, raw: u32, parent: u32, before: u32, pinned: u32, areas: u32, pending: u32, draft: u32, polls: u32, previous: u32, left: f64) -> u32 {
+    if main != 1 || blocked >= 2 || hits > 1 || pinned > 1 || !(left > 0.0) { return 0 }
+    let mode: u32 = 0
+    if hits == 1 {
+        if raw == 1 { mode = 1 }
+        else if parent == 1 && before == 1 && (pinned == 0 || areas == 1) { mode = 2 }
+        else { return 0 }
+    }
+    let status = decide_posted(mode,pending,draft)
+    if status == 0 || polls > 16 || previous > 1 { return 0 }
+    if previous == 1 {
+        if polls == 0 || status == 1 { return 0 }
+        return status
+    }
+    if status == 2 {
+        if polls < 16 && left >= 2500.0 { return 4 }
+        return 0
+    }
+    if polls < 16 && left >= 2500.0 { return 1 }
+    if status == 3 { return 3 }
+    0
+}
+
+@export("aimp_muse_rest") pub fn aimp_muse_rest(tries: u32, remaining: f64, same: u32, idle: u32) -> u32 {
+    if same != 1 || !(remaining > 0.0) { return 0 }
+    if idle == 1 { return 1 }
+    if tries >= 32 || remaining < 35000.0 { return 0 }
+    2000
+}
+
+// Manual verification is a separate capability. It can only scroll in an
+// already-open background main chat. It can never select a chat or submit.
+// 1 done, 2 need more history, 3 uncertain frame, 4 user active.
+@export("aimp_muse_lookup") pub fn aimp_muse_lookup(main: u32, pair: u32, same: u32, quiet: u32, background: u32) -> u32 {
+    if main != 1 || same != 1 || pair > 1 { return 3 }
+    if pair == 1 { return 1 }
+    if quiet == 1 && background == 1 { return 2 }
+    4
+}
+
+@export("aimp_muse_diagnostic") pub fn aimp_muse_diagnostic(main: u32, missing: u32, mismatch: u32) -> u32 {
+    if main == 1 && missing == 1 && mismatch == 1 { return 1 }
+    0
+}
+
+// The provider may interpolate one opaque event identifier, and nothing
+// from the external task. Keep the exact text used by existing bindings.
+@export("aimp_muse_notice") pub fn aimp_muse_notice(raw: [u8], mut dst: [u8]) -> u32 {
+    let id = std.text.from_utf8_slice(raw) ?? return 0
+    if id.len() != 37 || !id.starts_with("wake_") || !lower_hex(id[5..]) { return emit_text("!",mut dst) }
+    let out = "AIMP 唤醒通知 "
+    out.push(id)
+    out.push("。请确认云虚拟机已就绪，仅回显通知编号和本次系统 boot_id 前 8 位。不要手动收件、启动服务、处理或转发任务。")
+    emit_text(out,mut dst)
+}
+
+// A freshly mounted main pane needs two comparable snapshots before
+// recovering older history. Unknown faults are never treated as reflow.
+// 1 accept, 2 compare column fingerprint, 500 wait in ms, 0 abort.
+@export("aimp_muse_mount") pub fn aimp_muse_mount(state: [u8], lookup: u32, attempt: u32, compared: u32, same: u32) -> u32 {
+    let error = std.text.from_utf8_slice(state) ?? return 0
+    if !cli_in(error,"host_conversation_changed,host_composer_unavailable") || lookup > 1 { return 0 }
+    if lookup == 1 && error == "host_conversation_changed" && attempt >= 2 && attempt <= 12 {
+        if compared == 0 { return 2 }
+        if compared == 1 && same == 1 { return 1 }
+    }
+    if attempt >= 12 { return 0 }
+    500
+}

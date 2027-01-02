@@ -1,0 +1,101 @@
+namespace aimp
+
+// Host wake leases, unauthenticated sockets and closing connections are
+// never delivery evidence. Apply this at every fanout and presence read.
+@export("aimp_socket_inbox") pub fn aimp_socket_inbox(open: u32, authenticated: u32, host: u32, device: u32) -> u32 {
+    if open == 1 && authenticated == 1 && host == 0 && device == 1 { return 1 }
+    0
+}
+
+// Classify the original control bytes before JSON.parse can collapse keys.
+// Before authentication the separate signed first-frame check owns error
+// priority. 1 auth candidate, 2 ping, 3 ack, 4 unsupported.
+@export("aimp_socket_request") pub fn aimp_socket_request(input: [u8], authenticated: u32) -> u32 {
+    if input.len() > 16_384 { return 0 }
+    let doc = strict(input) ?? return 0
+    if authenticated == 0 { return 1 }
+    let row = doc.root()
+    let name = field(row,"type")
+    if name == "ping" { return 2 }
+    if name == "message.ack" {
+        let id = field(row,"id")
+        if !id.is_empty() && utf16_size(id) <= 128 { return 3 }
+    }
+    4
+}
+
+// Bridge receives signed messages and group deliveries on the inbox socket.
+// No acknowledgement before validating the binding, checking the envelope
+// and saving it in the host. 0 ignore, 1 authenticated, 2 message, 3 group,
+// 4 identity mismatch, 5 invalid or ambiguous frame.
+@export("aimp_socket_event") pub fn aimp_socket_event(input: [u8], address: [u8], device: [u8], connected: u32) -> u32 {
+    // Leave room for the enclosing relay frame around a valid envelope.
+    let doc = std.json.Doc.parse_bytes_with(input, std.json.ParseOptions {
+        max_depth: 68, surrogates: .Reject
+    }) ?? return 5
+    if !doc.root().is_object() || !unique(doc.root()) { return 5 }
+    let row = doc.root()
+    let kind = field(row,"type")
+    if kind == "auth.ok" {
+        let target = std.text.from_utf8_slice(address) ?? return 4
+        let key = std.text.from_utf8_slice(device) ?? return 4
+        if connected != 0 || target.is_empty() || key.is_empty() ||
+            field(row,"address") != target || field(row,"device_id") != key { return 4 }
+        return 1
+    }
+    if kind == "group.message" || kind == "group.purge" {
+        if connected != 1 { return 4 }
+        if !group_socket(row,kind) { return 5 }
+        return 3
+    }
+    if kind != "message.new" { return 0 }
+    if connected != 1 { return 4 }
+    let id = field(row,"id")
+    let letter = row.get("envelope") ?? return 4
+    if id.is_empty() || utf16_size(id) > 128 || id != field(letter,"id") { return 4 }
+    let status = field(row,"delivery_status")
+    if status == "held_for_review" || status == "expired" { return 0 }
+    if row.get("delivery_status") is .Some(_) {
+        if status != "waiting" && status != "delivered" { return 5 }
+    }
+    2
+}
+
+// An ACL change can apply to a single peer. Only permanent device errors
+// stop the MCP socket; transient closures use bounded exponential backoff.
+@export("aimp_socket_retry") pub fn aimp_socket_retry(code: u32, reason: [u8], previous: u32) -> u32 {
+    let text = std.text.from_utf8_slice(reason) ?? ""
+    if code == 4003 && (text.contains("key_revoked") || text.contains("device_revoked") ||
+        text.contains("invalid_signature") || text.contains("invalid_auth_signature") ||
+        text.contains("unauthorized_device")) { return 0 }
+    if previous < 1000 { return 1000 }
+    if previous >= 5000 { return 10000 }
+    previous * 2
+}
+
+// Apply the same clock check before verification and at reservation.
+// Reserve through the last inclusive millisecond of the skew window.
+priv fn socket_ttl(sent: f64, now: f64) -> u32 {
+    let span = 60_000u32
+    let delta = sent-now
+    if !(now >= 0.0 && now <= 8640000000000000.0 && delta >= -60000.0 && delta <= 60000.0) { return 0 }
+    if delta <= 0.0 { return span+1 }
+    let whole = delta.to_u32()
+    if whole.to_f64() == delta { return span+whole+1 }
+    span+whole+2
+}
+
+@export("aimp_socket_ttl") pub fn aimp_socket_ttl(sent: f64, now: f64) -> u32 {
+    socket_ttl(sent,now)
+}
+
+// Outcome of the durable admission, after D1 and WebCrypto. No status
+// can resurrect an already closed, replaced or authenticated socket.
+@export("aimp_socket_admission") pub fn aimp_socket_admission(open: u32, pending: u32, same: u32, closed: u32, claim: u32, mut dst: [u8]) -> u32 {
+    if open != 1 || pending != 1 { return emit_text("ignore",mut dst) }
+    if same != 1 || closed != 0 || claim == 403 { return emit_text("key_revoked",mut dst) }
+    if claim == 200 { return emit_text("auth.ok",mut dst) }
+    if claim == 401 { return emit_text("auth_timestamp_out_of_window",mut dst) }
+    if claim == 409 { return emit_text("socket_auth_replayed",mut dst) }
+    emit_text("request_window_unavailable",mut dst)
+}

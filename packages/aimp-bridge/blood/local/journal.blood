@@ -1,0 +1,100 @@
+namespace aimp
+
+// The persisted exchange stays entirely in the local data guest. An
+// absent id after a recorded nonce is an uncertain write, never permission
+// to replace the packet. The client guest consumes exactly the same roles.
+priv fn journal_ticket(key: str, id: str, me: str, outgoing: bool) -> bool {
+    let prefix = "attach_${id}_"
+    if !key.starts_with(prefix) || key.len() < 45 || key.len() > 52 { return false }
+    let a = key.byte(40)
+    let b = key.byte(42)
+    if (a != 97 && a != 98 && a != 107) || (b != 97 && b != 98 && b != 107) ||
+        key.byte(41) != 95 || key.byte(43) != 95 { return false }
+    let from = key[40..41].clone()
+    let to = key[42..43].clone()
+    if (outgoing && me != from) || (!outgoing && me != to) { return false }
+    control_role(key[44..key.len()].clone(),from,to) != 0
+}
+
+priv fn journal_controls(rows: std.json.DocNode, id: str, me: str, outgoing: bool) -> bool {
+    if !rows.is_object() || object_size(rows) > 26 { return false }
+    let it = rows.fields()
+    let nonces = Set.new<str>()
+    loop {
+        let .Some(cell) = it.next(rows) else { break }
+        if !journal_ticket(cell.key_str(),id,me,outgoing) { return false }
+        let value = cell.value
+        if outgoing {
+            let nonce = field(value,"nonce")
+            if !decision_id(nonce) || !nonces.insert(nonce) { return false }
+            if value.get("id") is .Some(v) && !packet_name(v.as_str() ?? return false) { return false }
+            if value.get("issues") is .Some(v) && (!v.is_array() || v.len() > 3) { return false }
+        } else if !full_hash(value.as_str() ?? return false) { return false }
+    }
+    true
+}
+
+priv fn journal_valid(n: std.json.DocNode, id: str) -> bool {
+    let grid = n.get("g") ?? return false
+    let files = n.get("files") ?? return false
+    let leases = files.get("leases") ?? return false
+    let certs = n.get("certs") ?? return false
+    let phase = phase_id(field(n,"phase"))
+    let me = field(n,"me")
+    let coordinator = me == "k"
+    if !decision_id(id) || field(grid,"id") != id || party(me) > 2 || phase == 0 ||
+        (phase == 6 && !coordinator) || !full_hash(field(n,"goalHash")) ||
+        !leases.is_object() || object_size(leases) != 0 || !certs.is_object() { return false }
+    let inputs = grid.get("inputs") ?? return false
+    let generated = inputs.len() == 0
+    if field(n,"source") != (if generated { "generated" } else { "selected" }) { return false }
+    if !coordinator && field(certs,"k").is_empty() { return false }
+    if coordinator && field(n,"goal").is_empty() { return false }
+    if phase == 1 && !coordinator && n.get("goal") is .Some(_) { return false }
+    if phase >= 2 && phase <= 7 {
+        if field(n,"goal").is_empty() || object_size(certs) != 3 { return false }
+        for slot in "k,a,b".split(",") {
+            if field(certs,slot).is_empty() { return false }
+        }
+    }
+    let negotiated = grid.get("mode") is .Some(_)
+    if n.get("paths") is .Some(paths) {
+        if !negotiated || phase < 3 || !paths.is_array() || paths.len() == 0 { return false }
+    } else if negotiated && phase >= 4 && phase <= 7 { return false }
+    let sent = n.get("dispatched") ?? return false
+    let received = n.get("inbound") ?? return false
+    if !journal_controls(sent,id,me,true) || !journal_controls(received,id,me,false) { return false }
+    if n.get("verified") is .Some(code) {
+        if phase < 6 || !full_hash(code.as_str() ?? return false) { return false }
+        let reports = (n.get("evidence") ?? return false).get("reports") ?? return false
+        if reports.get(me) is .None { return false }
+        if coordinator {
+            if object_size(reports) != 3 { return false }
+        } else if received.get("attach_${id}_k_${me}_finish") is .None { return false }
+    } else if phase == 6 || phase == 7 || n.get("summary") is .Some(_) { return false }
+    if phase == 7 {
+        if n.get("failure") is .Some(_) { return false }
+        if coordinator {
+            if field(n,"summary").is_empty() { return false }
+            for to in "a,b".split(",") {
+                let post = sent.get("attach_${id}_k_${to}_finish") ?? return false
+                if !packet_name(field(post,"id")) { return false }
+            }
+        } else {
+            let proof = sent.get("attach_${id}_${me}_k_proof") ?? return false
+            if !packet_name(field(proof,"id")) { return false }
+        }
+    }
+    true
+}
+
+// Authenticate the original UTF-8 and field set before a JavaScript parser
+// can collapse duplicate keys. The host checks signatures and content hashes.
+@export("aimp_local_record") pub fn aimp_local_record(raw: [u8], expected: [u8], mut dst: [u8]) -> u32 {
+    let doc = strict(raw) ?? return emit_text("reject",mut dst)
+    if !expected.is_empty() {
+        let id = std.text.from_utf8_slice(expected) ?? return emit_text("reject",mut dst)
+        if !journal_valid(doc.root(),id) { return emit_text("reject",mut dst) }
+    }
+    emit_text("accept",mut dst)
+}

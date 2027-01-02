@@ -1,0 +1,205 @@
+namespace aimp
+
+priv struct Wake {
+    dir:str,
+    opts:str,
+    data:str,
+    binding:str,
+    sender:str,
+    recipient:str,
+    relay:str,
+    lease:str,
+    pair:str,
+    deadline:u64
+}
+
+priv fn wake_spec(key:str) -> u64 {num(txt_protocol_spec(8192),key)}
+priv fn host_delay(key:str) -> u64 {num(txt_host_schedule(1024),key)}
+priv fn private_required(path:str,dir:bool=false) needs { Platform } fails { BridgeFault } {
+    ensure(Platform.owned(path,bit(dir))==1,"host_private_directory_required")?
+}
+
+priv fn wake_permit(s:Session,sender:str) -> str needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let p=record(policy_file(s.dir))?
+    current(s)?
+    let rule=""
+    for candidate in policy_rules(s,p,record(rules_file(s.dir))?)? {
+        if j(candidate,"from")==sender {rule=candidate.clone()}
+    }
+    let until=millis(j(p,"until"))
+    let gate=aimp_wake_local(bit(authorized(s,p)),bit(raw(p,"disabled")=="true"),bit(!j(p,"revision").is_empty()),
+        millis(j(p,"since")).to_f64(),until.to_f64(),now().to_f64(),bit(raw(rule,"enabled")=="true"),
+        bit(!j(rule,"ownerLink").is_empty()),bit(j(rule,"target")=="hook"),bit(!j(rule,"keyword").is_empty()),num(rule,"since").to_f64())
+    ensure(gate!=0,"host_service_inactive")?
+    ensure(gate==1 && !j(rule,"ownerLink").is_empty(),"host_hook_required")?
+    obj(["link",raw(rule,"ownerLink"),"until","$until","stamp",q(sha(arr([raw(p,"revision"),rule])))])
+}
+
+priv fn wake_change(o:Options,action:str) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let s=session(o.dir)?
+    let sender=norm(j(o.opts,"from"))
+    ensure(!sender.is_empty() && sender!=s.address,"invalid_wake_pair")?
+    let body=obj(["action",q(action),"sender",q(sender)])
+    if action=="authorize" {
+        let key=j(o.opts,"host-key")
+        let fp=fingerprint(key)
+        ensure(!fp.is_empty() && fp!=s.fp,"invalid_host_key")?
+        let permit=wake_permit(s,sender)?
+        let prior=peer_access(s,sender,true)?
+        ensure(aimp_wake_grant(j(permit,"link"),j(prior,"grant"),bit(fp!=j(prior,"pin")))==1,"host_pair_required")?
+        let expires=now()+wake_spec("lease")
+        if expires>num(permit,"until") {expires=num(permit,"until")}
+        let _=confirm_action(o.opts,"AUTHORIZE","仅允许 $sender → ${s.address} 的新文本提案触发外部唤醒，至 ${stamp(expires)}。外部主机 $fp 只能接收事件，不能读取正文或确认投递。")?
+        let _=peer_access(s,sender,true,j(prior,"pin"),j(prior,"grant"))?
+        ensure(wake_permit(s,sender)?==permit,"host_hook_changed")?
+        body=patch(body,["host_key",q(key),"owner_link",raw(permit,"link"),"sender_key",raw(prior,"pin"),"expires","$expires"])
+    } else {
+        let _=confirm_action(o.opts,"REVOKE","关闭 $sender → ${s.address} 的外部主机唤醒。")?
+    }
+    let res=signed(s,"POST",api("hostAuthorize"),body,12000,4096)?
+    ensure(res.code>=200 && res.code<300,"host_wake_change_failed")?
+    let mode=aimp_wake_receipt(res.body,action,sender,s.address,num(body,"expires"))
+    ensure(mode==1 || mode==2,"invalid_host_wake_result")?
+    print_line(obj(["state",q(if mode==1 {"authorized"} else {"revoked"}),"sender",q(sender),"recipient",q(s.address),
+        "revision",if mode==1 {raw(res.body,"revision")} else {""},"expires",if mode==1 {raw(res.body,"expires")} else {""}]))
+    0
+}
+
+priv fn wake_endpoint(sender:str,recipient:str,base:str) fails { BridgeFault } {
+    ensure(!sender.is_empty() && !recipient.is_empty() && sender!=recipient && sender==norm(sender) && recipient==norm(recipient) &&
+        base.starts_with("https://") && !relay_host(base).is_empty(),"invalid_host_wake_endpoint")?
+}
+
+priv fn notice_event_row(rows:Vec<str>,id:str) -> str needs { Platform } fails { BridgeFault } {
+    let session=""
+    let found=""
+    let entries:Vec<str>=[]
+    let cycle:u64=0
+    let original:u64=0
+    for row in rows {
+        if j(row,"state")=="listening" {session=row.clone();cycle+=1;continue}
+        if j(row,"event").is_empty() {session="";continue}
+        if j(row,"event")!=id {continue}
+        ensure(!session.is_empty() && (original==0 || original==cycle),"host_notice_proof_unavailable")?
+        original=cycle
+        found=session.clone()
+        entries.push(row.clone())
+    }
+    let rec=query("SELECT message,at FROM wake_log WHERE event=?",[id.clone()],2)?
+    ensure(rec.len()==1 && !found.is_empty(),"host_notice_proof_unavailable")?
+    let at=std.num.parse_u64(rec[0][1]) ?? fail .Issue {why:"host_notice_proof_unavailable"}
+    obj(["id",q(id),"session",found,"entries",arr(entries),"reserved",obj(["message",q(rec[0][0]),"at","$at"])])
+}
+
+priv fn notice_verify(w:Wake) -> str needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let issue="host_notice_proof_unavailable"
+    let pin=j(w.opts,"notice-pin")
+    let file=join_path(w.dir,"host-wake.json")
+    let audit=join_path(w.dir,"host-audit.jsonl")
+    let db=join_path(w.dir,"reply-index.sqlite")
+    let lease_file=j(w.opts,"lease-file")
+    private_required(w.dir,true)?
+    for path in [file.clone(),audit.clone(),db.clone(),lease_file.clone()] {private_required(path)?}
+    let t=now()
+    ensure(!w.lease.is_empty() && record(file)?==w.data && record(lease_file)?==w.lease && num(w.lease,"expires")>t,issue)?
+    let text=read_text(audit,"",8388608)?
+    ensure(text.ends_with("\n"),issue)?
+    let rows:Vec<str>=[]
+    let seen:Vec<str>=[]
+    let control=""
+    let all_events=Set.new<str>()
+    let events=Set.new<str>()
+    for line in js_trim(text).split("\n") {
+        let row=checked_json(line,issue)?
+        ensure(num(row,"at",NO_SLOT)<NO_SLOT && !j(row,"state").is_empty(),issue)?
+        rows.push(row.clone())
+        if j(row,"state")=="listening" {control=row.clone();events=Set.new<str>();continue}
+        if j(row,"event").is_empty() {control="";continue}
+        ensure(!control.is_empty(),issue)?
+        if events.insert(j(row,"event")) {ensure(all_events.insert(j(row,"event")),issue)?}
+        if j(row,"state")=="visible" && j(control,"revision")==j(w.lease,"revision") &&
+            num(control,"expires")==num(w.lease,"expires") {seen.push(row)}
+    }
+    let host=sha(arr([raw(raw(w.data,"keys"),"keyFingerprint"),w.binding.clone(),q(w.relay)]))
+    let i=seen.len()
+    while i>=2 {
+        i-=1
+        let a=seen[i-1]
+        let b=seen[i]
+        let hash=sha(arr([q("aimp.host.notice-pair.v1"),q(host),w.lease.clone(),arr([a.clone(),b.clone()])]))
+        if !pin.is_empty() && hash!=pin {continue}
+        let first=j(a,"event")
+        let second=j(b,"event")
+        database(db,true)?
+        let left=notice_event_row(rows,first)?
+        let right=notice_event_row(rows,second)?
+        Platform.close()
+        let input=obj(["now","$t","expires",raw(w.lease,"expires"),"revision",raw(w.lease,"revision"),"a",left,"b",right])
+        ensure(aimp_notice_pair(input,wake_spec("lease"))==1,issue)?
+        return obj(["pin",q(hash),"events",arr([q(first),q(second)])])
+    }
+    fail .Issue {why:issue}
+}
+
+priv fn wake_profile(o:Options,action:str) -> Wake needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let dir=o.dir
+    let file=join_path(dir,"host-wake.json")
+    private_required(dir,true)?
+    private_required(file)?
+    let data=record(file)?
+    let keys=raw(data,"keys")
+    let binding=raw(data,"binding")
+    let sender=j(binding,"sender")
+    let recipient=j(binding,"recipient")
+    let base=j(data,"relay")
+    let _=signing_seed(keys)?
+    ensure(j(data,"provider")=="muse-mac" && j(keys,"keyFingerprint")==fingerprint(j(keys,"publicKeyB64")),"invalid_wake_config")?
+    wake_endpoint(sender,recipient,base)?
+    let path=j(o.opts,"lease-file")
+    let lease=""
+    if has(o.opts,"lease-file") {
+        ensure(std.path.is_abs_in(os_paths(),path),"invalid_host_lease")?
+        private_required(path)?
+        lease=record(path)?
+        let frame=obj(["state",raw(lease,"state"),"sender",raw(lease,"sender"),"recipient",raw(lease,"recipient"),
+            "revision",raw(lease,"revision"),"expires",raw(lease,"expires"),"not_before",raw(lease,"not_before")])
+        ensure(frame.len()<=4096 && aimp_host_lease(frame,sender,recipient)==1,"invalid_host_lease")?
+    }
+    let deadline=num(lease,"expires")
+    let w=Wake {dir:dir.clone(),opts:o.opts.clone(),data,binding,sender,recipient,relay:base,lease,pair:"",deadline}
+    if action=="notice-pin" || has(o.opts,"notice-pin") {w.pair=notice_verify(w)?}
+    w
+}
+
+priv fn wake_log(w:Wake,state:str,extra:str="{}") needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let path=join_path(w.dir,"host-audit.jsonl")
+    if Platform.kind(path)==0 {save_bytes(path,"",true)?}
+    private_required(path)?
+    let line=merge_json(obj(["at","${now()}","state",q(state)]),extra)
+    ensure(Platform.size(path)<8388608 && Platform.append(path,"$line\n")==1,"host_audit_unavailable")?
+    print_line(line)
+}
+
+priv fn wake_record(w:Wake,e:str,state:str,extra:str="{}") needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    wake_log(w,state,merge_json(obj(["event",raw(e,"event"),"message",raw(e,"message")]),extra))?
+}
+
+priv fn wake_reserve(w:Wake,event:str,expires:u64) -> bool needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let t=now()
+    let ids=items(raw(w.pair,"events"))
+    let duration=wake_spec("lease")
+    let retention=host_delay("retention")
+    let cooldown=wake_spec("cooldown")
+    ensure(duration>0 && retention>0 && cooldown>0,"invalid_wake_config")?
+    lock_index(w.dir)?
+    execute("CREATE TABLE IF NOT EXISTS wake_log(event TEXT PRIMARY KEY,message TEXT UNIQUE,at INTEGER NOT NULL)")?
+    execute("DELETE FROM wake_log WHERE at<? AND (at<? OR event NOT IN (?,?))",["${t-retention}","${t-duration}",text_of(nth(ids,0)),text_of(nth(ids,1))])?
+    let ok=aimp_host_frame(3,event,w.sender,w.recipient,j(w.lease,"revision"),expires,num(w.lease,"not_before"),t)==3
+    let reserved=false
+    if ok && scalar("SELECT 1 FROM wake_log WHERE at>? LIMIT 1",["${t-cooldown}"])?.is_empty() {
+        execute("INSERT OR IGNORE INTO wake_log VALUES(?,?,?)",[j(event,"event"),j(event,"message"),"$t"])?
+        reserved=Platform.changes()==1
+    }
+    commit()?
+    reserved
+}

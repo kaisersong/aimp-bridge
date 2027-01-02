@@ -1,0 +1,66 @@
+namespace aimp
+
+// Host JSON.parse checks the array grammar on the exact UTF-8 input. Walk
+// original bytes before trusting decoded rows: duplicate and escaped keys
+// are no longer visible in the JS object. Each complete row has one fewer
+// available nesting level than the outer array. No text is returned.
+priv fn local_row(raw: [u8]) -> bool {
+    let doc = std.json.Doc.parse_bytes_with(raw,std.json.ParseOptions {
+        max_depth: 63, surrogates: .Reject
+    }) ?? return false
+    unique(doc.root())
+}
+
+// Scan the interior of one array in small batches. A row can span many
+// calls. Its open/escape flags and depth fit into nine bits. Finishing a
+// split row asks the host to check that entire original row in isolation.
+@export("aimp_local_rows") pub fn aimp_local_rows(raw: [u8], state: u32, last: u32, mut dst: [u8]) -> u32 {
+    if raw.is_empty() || raw.len() > 262144 || state > 511 || last > 1 || dst.len() != 12 { return 0 }
+    let depth = state >> 3
+    let quoted = (state & 1) != 0
+    let escape = (state & 2) != 0
+    let split = (state & 4) != 0
+    if (!split && state != 0) || (escape && !quoted) { return 0 }
+    let used: u64 = 0
+    let rows: u32 = 0
+    let next: u32 = 0
+    let check: u32 = 0
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if quoted {
+            if escape { escape = false }
+            else if c == 92 { escape = true }
+            else if c == 34 { quoted = false }
+        } else if c == 34 { quoted = true }
+        else if c == 91 || c == 123 {
+            depth += 1
+            if depth > 63 { return 0 }
+        } else if c == 93 || c == 125 {
+            if depth == 0 { return 0 }
+            depth -= 1
+        } else if c == 44 && depth == 0 {
+            if split { check = 1; used = i+1; break }
+            if !local_row(raw[used..i]) { return 0 }
+            used = i+1
+            rows += 1
+            if rows == 1024 { break }
+        }
+    }
+    if check == 0 && rows < 1024 {
+        if last == 1 {
+            if quoted || depth != 0 { return 0 }
+            if split { check = 1 }
+            else if !local_row(raw[used..raw.len()]) { return 0 }
+            used = raw.len()
+        } else if used == 0 {
+            next = (depth << 3) | 4
+            if quoted { next |= 1 }
+            if escape { next |= 2 }
+            used = raw.len()
+        }
+    }
+    write_be(mut dst,0,used.to_u32())
+    write_be(mut dst,4,next)
+    write_be(mut dst,8,check)
+    12
+}

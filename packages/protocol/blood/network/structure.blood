@@ -1,0 +1,13 @@
+namespace aimp
+
+// Parse the original bytes before JSON.parse can discard a duplicate. Nested
+// objects, arrays and escaped key spellings follow the same policy everywhere.
+// 0 invalid document, 1 unambiguous, 2 duplicate key.
+@export("aimp_json_structure") pub fn aimp_json_structure(input: [u8]) -> u32 {
+    if input.is_empty() || input.len() > 1_048_576 { return 0 }
+    let doc = std.json.Doc.parse_bytes_with(input, std.json.ParseOptions {
+        max_depth: 64, surrogates: .Reject
+    }) ?? return 0
+    if unique(doc.root()) { return 1 }
+    2
+}

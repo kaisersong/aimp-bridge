@@ -1,0 +1,43 @@
+namespace aimp
+
+// Consent verbs available to the local CLI. Only approval of an incoming
+// owner link can request the pairing code. No actor-provided code or reason
+// is needed for this decision.
+@export("aimp_consent_command") pub fn aimp_consent_command(owner: u32, kind: [u8], argc: u32, reason: u32, mut dst: [u8]) -> u32 {
+    let verb = std.text.from_utf8_slice(kind) ?? return emit_text("invalid",mut dst)
+    if verb == "list" && argc <= 1 && reason == 0 { return emit_text("list",mut dst) }
+    if owner == 1 {
+        if argc == 2 && reason == 0 && cli_in(verb,"request,accept,decline,withdraw,revoke") { return emit_text(verb,mut dst) }
+    } else if owner == 0 {
+        if verb == "request-both" { return emit_text("request_both",mut dst) }
+        if verb == "accept-both" { return emit_text("accept_both",mut dst) }
+        if verb == "decline-both" { return emit_text("decline_both",mut dst) }
+        if verb == "withdraw-both" { return emit_text("withdraw_both",mut dst) }
+        if cli_in(verb,"request,accept,decline,withdraw,lower") { return emit_text(verb,mut dst) }
+    }
+    emit_text("invalid",mut dst)
+}
+
+// 1 public receipt, 2 pairing proof, 3 known public refusal. Keep arbitrary
+// diagnostic text, mismatched account headers and partial responses private.
+@export("aimp_consent_transport") pub fn aimp_consent_transport(owner: u32, http: u32, account: u32, proof: u32, reason: [u8]) -> u32 {
+    if owner > 1 || account > 1 { return 0 }
+    if http == 200 {
+        if proof == 1 || (owner == 1 && proof == 2) { return proof }
+        return 0
+    }
+    if http < 400 || http >= 600 { return 0 }
+    let key = std.text.from_utf8_slice(reason) ?? return 0
+    if decide_client_error(http,reason) == 1 { return 3 }
+    if owner == 1 {
+        if cli_in(key,"invalid_peer,invalid_owner_link,invalid_owner_link_action,owner_link_unavailable,owner_link_state_changed,owner_link_code_invalid") { return 3 }
+    } else if cli_in(key,"permission_state_changed,invalid_permission_request,invalid_bilateral_request,invalid_decision,invalid_downgrade") { return 3 }
+    0
+}
+
+@export("aimp_owner_contact") pub fn aimp_owner_contact(state: [u8], peer: [u8], same: u32) -> u32 {
+    let handle = std.text.from_utf8_slice(peer) ?? return 0
+    let status = std.text.from_utf8_slice(state) ?? return 0
+    if same == 0 && status == "active" && label(handle,false) { return 1 }
+    0
+}

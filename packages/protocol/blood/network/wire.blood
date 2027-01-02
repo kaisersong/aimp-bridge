@@ -1,0 +1,93 @@
+namespace aimp
+
+priv fn request_id(id: str) -> bool {
+    id.len() == 39 && id.starts_with("evt_r1_") && lower_hex(id[7..39])
+}
+
+@export("aimp_wire_id") pub fn aimp_wire_id(kind: u32, input: [u8]) -> u32 {
+    let id = std.text.from_utf8_slice(input) ?? return 0
+    if kind == 0 && wire_id(id) { return 1 }
+    if kind == 1 && request_id(id) { return 1 }
+    if kind == 2 && id.len() == 34 && id.starts_with("w_") && lower_hex(id[2..34]) { return 1 }
+    if kind == 3 && id.len() == 32 && lower_hex(id) { return 1 }
+    if kind == 4 && id.len() == 64 && lower_hex(id) { return 1 }
+    0
+}
+
+// A bridge answering a plain question must never consume a structured
+// collaboration, transfer, or attachment as free text. The Relay uses the
+// same predicate before even consulting the host's lease.
+priv fn reserved_frame(thread: str, start: str) -> bool {
+    thread.starts_with("collab_") || thread.starts_with("attach_") ||
+        thread.starts_with("file_") || start.starts_with("AIMP-COLLAB/") ||
+        start.starts_with("AIMP-ATTACH/") || start.starts_with("AIMP-FILE/")
+}
+
+priv fn text_thread(thread: str, start: str) -> bool {
+    wire_id(thread) && !reserved_frame(thread,start)
+}
+
+@export("aimp_text_thread") pub fn aimp_text_thread(thread: [u8], start: [u8]) -> u32 {
+    decide_text_thread(thread, start)
+}
+
+priv fn decide_text_thread(thread: [u8], start: [u8]) -> u32 {
+    let t = std.text.from_utf8_slice(thread) ?? return 0
+    let b = std.text.from_utf8_slice(start) ?? return 0
+    if text_thread(t,b) { return 1 }
+    0
+}
+
+// mode 0 ordinary request, 1 signed reference, 2 external wake, 3 service proposal,
+// 4 authorized collaboration (reserved thread allowed only in this mode). The host
+// performs platform date parsing, UTF-16 length and exact URI comparisons.
+@export("aimp_plain_letter") pub fn aimp_plain_letter(mode: u32, keys: [u8], version: [u8], source: [u8], act: [u8], id: [u8], parent: [u8], thread: [u8], start: [u8], units: u32, sender: u32, recipient: u32, when: f64, sent: f64, failure: u32) -> u32 {
+    if mode > 4 || units > 4000 || start.is_empty() || sender != 1 || recipient != 1 { return 0 }
+    if mode != 3 && !(when <= sent && sent-when <= 300000.0) { return 0 }
+    if mode == 4 {
+        let name = std.text.from_utf8_slice(thread) ?? return 0
+        if !wire_id(name) { return 0 }
+    } else if decide_text_thread(thread,start) != 1 { return 0 }
+    let shape = std.text.from_utf8_slice(keys) ?? return 0
+    let spec = std.text.from_utf8_slice(version) ?? return 0
+    let level = std.text.from_utf8_slice(source) ?? return 0
+    let verb = std.text.from_utf8_slice(act) ?? return 0
+    let ticket = std.text.from_utf8_slice(id) ?? return 0
+    if spec != "1.0" || level != "peer" { return 0 }
+    if mode == 3 {
+        if verb != "propose" || ticket.is_empty() || utf16_size(ticket) > 128 { return 0 }
+    } else if !wire_id(ticket) { return 0 }
+    if mode == 1 {
+        if shape != "act,aimp,body,from,id,reply_to,source_level,thread_id,to,ts" { return 0 }
+        let reference = std.text.from_utf8_slice(parent) ?? return 0
+        if !request_id(reference) || ticket == reference { return 0 }
+    } else if shape != "act,aimp,body,from,id,source_level,thread_id,to,ts" { return 0 }
+    if ticket.starts_with("evt_f1_") && !(mode == 1 && verb == "deliver" && failure == 1) { return 0 }
+    if mode == 4 && !(verb == "propose" || verb == "deliver") { return 0 }
+    if mode == 2 && !(verb == "propose" && request_id(ticket)) { return 0 }
+    1
+}
+
+// A host proof cannot stand in for either device. Database membership and
+// the lease revision are checked again after asynchronous signature checks.
+@export("aimp_host_relation") pub fn aimp_host_relation(distinct: u32, same_domain: u32, same_account: u32, local_link: u32, expires: u64, now: u64) -> u32 {
+    if distinct != 1 || same_domain != 1 || expires <= now || same_account != local_link { return 0 }
+    if same_account == 1 { return 1 }
+    if same_account == 0 { return 2 }
+    0
+}
+
+@export("aimp_host_change") pub fn aimp_host_change(action: [u8], keys: [u8], key: [u8], expires: u64, now: u64, duration: u32) -> u32 {
+    let op = std.text.from_utf8_slice(action) ?? return 0
+    let fields = std.text.from_utf8_slice(keys) ?? return 0
+    if op == "revoke" && fields == "action,sender" { return 1 }
+    if op != "authorize" || fields != "action,expires,host_key,owner_link,sender,sender_key" ||
+        expires <= now || expires-now > duration.to_u64() || key.len() != 44 || key[43] != 61 { return 0 }
+    for i in 0..43 {
+        let c = key[i]
+        if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 43 || c == 47) {
+            return 0
+        }
+    }
+    2
+}

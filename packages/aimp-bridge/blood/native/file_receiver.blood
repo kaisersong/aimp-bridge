@@ -1,0 +1,68 @@
+namespace aimp
+
+priv fn answer_transfer(ctx:Files,card:str,port:FilePort,remote:str) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let scoped=!ctx.guard.is_empty()
+    let req=direct_read(1,remote,steady_ms()+60000,if scoped {1048576} else {file_bytes()})?
+    let c=raw(card,"value")
+    if scoped {
+        let digest=if req.action=="put" {sha(req.body.view_of())} else {""}
+        ensure(aimp_attach_request(req.text,req.action,port.route,file_hash_value(card)?,num(c,"expires"),
+            req.body.len().to_u32(),digest)==1,"integrity_failed")?
+    }
+    let signed_request=checked_json(req.text,"integrity_failed")?
+    ensure(!scoped || signed_request==req.text,"integrity_failed")?
+    let request=file_validate(raw(c,"sender"),signed_request)?
+    let i=raw(request,"intent")
+    ensure(j(request,"purpose")==req.action,"integrity_failed")?
+    intent_check(i,card,port.route)?
+    if port.route=="local" {ensure(remote=="127.0.0.1","denied")?}
+    else {
+        let endpoint=file_endpoint(c,port.route,remote,true) ?? fail .Issue {why:"denied"}
+        ensure(endpoint.source==port.host,"denied")?
+    }
+    file_recheck(ctx,card,"receiver",port.route)?
+    file_live(ctx,num(i,"expires"))?
+    if scoped {ensure(admit_transfer(ctx,i,req.action),"denied")?}
+    let digest=file_hash_value(i)?
+    if req.action=="probe" {return file_sign(ctx.s,obj(["type",q("ready"),"digest",q(digest)]))?}
+    if req.action=="put" {return store_transfer(ctx,card,i,req.body.view_of())?}
+    let prior=stored_copy(ctx,card,i)?
+    if !prior.is_empty() {return prior}
+    file_sign(ctx.s,obj(["type",q("pending"),"digest",q(digest)]))?
+}
+
+priv fn admit_transfer(ctx:Files,i:str,operation:str) -> bool needs { Platform, std.sys.Clock, std.sys.Random } {
+    x_admit(ctx,i,operation) ?? {Platform.close();return false}
+}
+
+priv fn poll_transfer(ctx:Files,card:str,ports:Vec<FilePort>) -> bool needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let traffic=false
+    for port in ports {
+        let n=Platform.tls_accept(port.socket,5000)
+        if n==0 {continue}
+        let remote=take_text(n,"unavailable")?
+        traffic=true
+        let code:u32=200
+        let response=answer_transfer(ctx,card,port,remote) catch {
+            BridgeFault.Issue {why} => {
+                Platform.close()
+                code=403
+                txt_file_io_error(3,0,"",why,32)
+            }
+        }
+        tls_answer(code,response) ?? ()
+        Platform.tls_close(1)
+    }
+    traffic
+}
+
+priv fn serve_transfer(ctx:Files,card:str,key:str,only:str) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let ports=listen_files(ctx,card,key,only)?
+    let c=raw(card,"value")
+    print_line(obj(["status",q("listening"),"only",q(or_text(only,"all")),"listeners","${ports.len()}","from",raw(raw(c,"sender"),"address")]))
+    while now()<num(c,"expires") {
+        if !poll_transfer(ctx,card,ports)? {std.time.sleep(std.time.millis(30))}
+    }
+    stop_ports(ports)
+    0
+}

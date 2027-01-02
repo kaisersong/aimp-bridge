@@ -1,0 +1,201 @@
+namespace aimp
+
+priv fn flag_shapes(flags:str,require_value:bool=true) -> str {
+    let out:Vec<str>=[]
+    for key in keys(flags) {
+        out.push(key.clone())
+        out.push(js(!require_value || !j(flags,key).is_empty()))
+    }
+    obj(out)
+}
+
+priv fn membership(s:Session,a:str,b:str) -> str fails { BridgeFault } {
+    let req=obj(["self",q(s.address),"handle",q(s.handle),"agentName",raw(s.cfg,"agentName"),"a",q(a),"b",q(b)])
+    ensure(aimp_collab_members(req)==1,"invalid_collaboration_members")?
+    req
+}
+
+// Both an initiator and a participant bind two independent owner links and
+// the exact enrolled device keys. No local receiver is needed to initiate.
+priv fn participants(s:Session,a:str,b:str,local:str="") -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let members=membership(s,a,b)?
+    let data=friends(s)?
+    let contacts=items(raw(data,"friends"))
+    let links:Vec<str>=[]
+    let devices:Vec<str>=[]
+    let rows:Vec<str>=[]
+    let bound=items(raw(local,"links"))
+    for peer in [a.clone(),b.clone()] {
+        let id=nth(bound,links.len())
+        if bound.is_empty() {
+            for c in contacts {
+                if j(c,"handle")==owner_of(peer) {id=raw(raw(c,"owner_link"),"id");break}
+            }
+        }
+        links.push(must(id,"collab_link_required")?)
+    }
+    let proof=patch(members,["friends",raw(data,"friends"),"left",links[0].clone(),"right",links[1].clone()])
+    ensure(aimp_collab_links(proof)==1,"collab_link_required")?
+    for peer in [a.clone(),b.clone()] {
+        let pin=get_pin(s,peer)?
+        let device=select_key(s,peer,obj(["action",q("participant"),"pin",pin.clone()]))?
+        devices.push(peer.clone())
+        devices.push(device.clone())
+        rows.push(arr([q(peer),raw(device,"device_id"),raw(device,"key_fingerprint")]))
+    }
+    current(s)?
+    let binding=sha(arr(rows))
+    let stamp=sha(arr([s.cfg.clone(),q(s.fp),arr(links),q(binding)]))
+    obj(["devices",obj(devices),"links",arr(links),"binding",q(binding),"stamp",q(stamp)])
+}
+
+priv fn collab_file(dir:str,many:bool) -> str {
+    join_path(dir,if many {"collab-groups.json"} else {"collab-policy.json"})
+}
+
+priv fn local_collab(s:Session,a:str,b:str,tag:str) -> str needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let _=membership(s,a,b)?
+    let p=record(policy_file(s.dir))?
+    let t=now()
+    let floor=millis(j(p,"since"))
+    let until=millis(j(p,"until"))
+    let issue="collab_local_grant_unavailable"
+    ensure(!j(p,"revision").is_empty() && !j(p,"dist").is_empty() && authorized(s,p) &&
+        raw(p,"disabled")!="true" && floor>0 && floor<=t && t<until,issue)?
+    let rules=policy_rules(s,p,record(rules_file(s.dir))?)?
+    let left=""
+    let right=""
+    for r in rules {
+        if j(r,"from")==a {left=r.clone()}
+        if j(r,"from")==b {right=r.clone()}
+    }
+    ensure(!left.is_empty() && !right.is_empty() && aimp_collab_rules(obj(["a",left.clone(),"b",right.clone(),"keyword",maybe_text(tag)]),t)==1,issue)?
+    for rule in [left.clone(),right.clone()] {
+        if floor<num(rule,"since") {floor=num(rule,"since")}
+    }
+    let local=sha(arr([raw(s.cfg,"relayUrl"),q(s.device),q(s.address),q(s.fp),p,arr([left.clone(),right.clone()])]))
+    obj(["local",q(local),"since","$floor","until","$until","links",arr([raw(left,"ownerLink"),raw(right,"ownerLink")])])
+}
+
+priv fn collab_registry(data:str) -> Vec<str> fails { BridgeFault } {
+    let entries=or_text(data,"[]")
+    ensure(aimp_collab_registry(obj(["entries",entries.clone()]))==1,"invalid_group_registry")?
+    items(entries)
+}
+
+priv fn local_grant(s:Session,grant:str) -> str needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let state=local_collab(s,j(grant,"coordinator"),j(grant,"peer"),j(grant,"keyword"))?
+    ensure(aimp_collab_grant(obj(["grant",grant.clone(),"current",state.clone()]),now())==1,"collab_inactive")?
+    state
+}
+
+priv fn collab_policies(s:Session) -> Vec<str> needs { Platform, std.sys.Clock } {
+    let output:Vec<str>=[]
+    let grant=record(collab_file(s.dir,false)) ?? ""
+    if !grant.is_empty() && !has(grant,"keyword") && !((local_grant(s,grant) ?? "").is_empty()) {output.push(grant)}
+    let groups=collab_registry(read_text(collab_file(s.dir,true)) ?? "") ?? []
+    for row in groups {if !((local_grant(s,row) ?? "").is_empty()) {output.push(row.clone())}}
+    output
+}
+
+priv fn collab_current(s:Session,grant:str) -> bool needs { Platform, std.sys.Clock } {
+    for row in collab_policies(s) {
+        if j(row,"coordinator")==j(grant,"coordinator") && j(row,"peer")==j(grant,"peer") {return row==grant}
+    }
+    false
+}
+
+priv fn collab_authorize(s:Session,grant:str) -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let local=local_grant(s,grant)?
+    let live=participants(s,j(grant,"coordinator"),j(grant,"peer"),local)?
+    ensure(j(live,"binding")==j(grant,"participants") && collab_current(s,grant),"collab_inactive")?
+    live
+}
+
+priv fn collab_status(grant:str,stale:bool) -> str {
+    let enabled=!grant.is_empty()
+    let state=if enabled {"active"} else if stale {"stale"} else {"disabled"}
+    patch(select_fields(grant,"id,target,coordinator,peer,since,until,keyword"),["enabled",js(enabled),"state",q(state)])
+}
+
+priv fn new_collab(o:Options,s:Session,action:str,a:str,b:str,tag:str) -> str needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let why="请检查本人关联、双向 L3、协调人收件关键词与伙伴的无关键词规则"
+    let initial=local_collab(s,a,b,tag) ?? fail .Issue {why}
+    let first=participants(s,a,b,initial) ?? fail .Issue {why}
+    let text=if tag.is_empty() {"允许三方自动协作，替换本机现有协作组。仅处理启用后的新文本任务。允许使用模型，在此组内分享任务文本、讨论和结果。\n"}
+        else {"新增本人协作组，允许两端直接交换带此项目标记的任务、初稿与评语，并把修订稿回传协调人。保留其他组。\n"}
+    text.push(obj(["receiver",q(s.address),"coordinator",q(a),"peer",q(b),"keyword",maybe_text(tag),"target",q("xiaok"),
+        "until",q(stamp(num(initial,"until")))]))
+    let _=confirm_action(o.opts,action,text)?
+    let later=participants(s,a,b,initial)?
+    ensure(j(later,"binding")==j(first,"binding") && local_collab(s,a,b,tag)?==initial,"授权已变化，请重新确认")?
+    let g=obj(["id",q(random_hex(16)?),"target",q("xiaok"),"coordinator",q(a),"peer",q(b),"keyword",maybe_text(tag),
+        "since","${now()}","until",raw(initial,"until"),"local",raw(initial,"local"),"participants",raw(first,"binding")])
+    let _=local_grant(s,g)?
+    g
+}
+
+priv fn replace_checked(path:str,before:str,after:str) needs { Platform, std.sys.Random } fails { BridgeFault } {
+    let stage="$path.tmp"
+    save_bytes(stage,after,true)?
+    let same=(read_text(path) ?? "!") == before && before!="!"
+    if same && !after.is_empty() && Platform.rename(stage,path)==1 {return}
+    let ok=same && after.is_empty() && Platform.remove(path)==1
+    let _=Platform.remove(stage)
+    ensure(ok,"local_state_changed")?
+}
+
+priv fn collab_command(o:Options) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let action=or_text(nth(o.args,0),"status")
+    let cmd=aimp_collab_command(obj(["action",q(action),"flags",flag_shapes(o.opts)]),o.args.len().to_u32())
+    ensure(cmd!=0,"invalid_collab_command")?
+    let path=collab_file(o.dir,cmd>=4)
+    let before=read_text(path)?
+    if cmd==1 && before.is_empty() {print_line(collab_status("",false));return 0}
+    let a=j(o.opts,"coordinator")
+    let b=j(o.opts,"peer")
+    let tag=j(o.opts,"keyword")
+    if cmd<4 {
+        let grant=""
+        if cmd==1 {
+            let candidate=checked_json(before) ?? ""
+            if !candidate.is_empty() && !has(candidate,"keyword") {
+                let valid=collab_authorize(session(o.dir)?,candidate) ?? ""
+                if !valid.is_empty() {grant=candidate}
+            }
+        } else {
+            if cmd==3 {grant=new_collab(o,session(o.dir)?,action,a,b,"")?}
+            else {
+                ensure(!before.is_empty(),"本机未启用协作组")?
+                let _=confirm_action(o.opts,action,"关闭本机三方协作。保留现有好友权限与单独的自动处理规则。")?
+            }
+            replace_checked(path,before,grant)?
+        }
+        print_line(collab_status(grant,cmd==1))
+        return 0
+    }
+    let rows=collab_registry(before)?
+    let next:Vec<str>=[]
+    let found=false
+    for row in rows {
+        if cmd==4 {
+            let live=collab_authorize(session(o.dir)?,row) ?? ""
+            let state=if live.is_empty() {"stale"} else {"active"}
+            next.push(patch(select_fields(row,"id,coordinator,peer,keyword,since,until"),["state",q(state)]))
+        } else if j(row,"coordinator")==a && j(row,"peer")==b {found=true}
+        else {next.push(row.clone())}
+    }
+    if cmd==4 {print_line(obj(["groups",arr(next)]));return 0}
+    let plan=aimp_collab_change(bit(cmd==5),bit(found),rows.len().to_u32())
+    if cmd==5 {
+        ensure(plan==1,"协作组不存在")?
+        let _=confirm_action(o.opts,action,"仅移除这组协作授权，保留单独的自动处理规则。\n$a · $b")?
+    } else {
+        ensure(plan==2,"协作组已存在或达到上限，替换前请先确认移除旧组")?
+        next.push(new_collab(o,session(o.dir)?,action,a,b,tag)?)
+    }
+    let _=collab_registry(arr(next))?
+    replace_checked(path,before,arr(next))?
+    print_line(obj(["action",q(action),"coordinator",q(a),"peer",q(b),"keyword",maybe_text(tag),"enabled",js(cmd==6)]))
+    0
+}

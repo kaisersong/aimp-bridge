@@ -1,11 +1,12 @@
-import { checkedPlan } from "./blood-engine.ts";
+import {OperatorNotice} from "./diagnostics.ts";
+import { projectDirectory } from "./blood-engine.ts";
 import { parseArgs } from "node:util";
 import {
-  bloodBilateral, bloodDiagnose, parseFederatedAddress,
+  bloodNumber, bloodText, parseFederatedAddress,
   type FederatedAddress, type PermissionTier,
 } from "@aimp-relay/protocol";
 import { AimpBridgeClient, resolveRelayUrl, type FriendDirectory } from "./client.ts";
-import { BridgeStore, type BridgeConfig } from "./store.ts";
+import { BridgeStore } from "./store.ts";
 
 const usage = "aimp-bridge preflight <address> --flow proposal-return [--json] [--data-dir <dir>]";
 const warning = "检查仅反映刚才读到的授权。它不验证收件设备，也不能确认对方启用了自动回复。降低权限可以阻止新的不合规发送，已排队或已送达的消息可能仍可见。";
@@ -22,7 +23,7 @@ const advice = {
 };
 
 type TierCheck = "tier_matched" | "tier_insufficient";
-type Diagnosis = {
+export type Diagnosis = {
   outbound: TierCheck | "unsupported" | "unknown" | "unavailable";
   return?: TierCheck | "return_not_shared";
   next: keyof typeof advice;
@@ -30,130 +31,49 @@ type Diagnosis = {
   return_tier?: PermissionTier | null;
   proposal_round_trip?: boolean;
 };
-type Friends = Awaited<ReturnType<AimpBridgeClient["listFriends"]>>["friends"];
-const unknown: Diagnosis = { outbound: "unknown", next: "check_enrollment" };
-const unavailable: Diagnosis = { outbound: "unavailable", next: "check_contact" };
-const unsupported: Diagnosis = { outbound: "unsupported", next: "check_usage" };
-
-// Validate the target relationship before evaluating either direction. An empty
-// array means no exposure. An absent array is an incomplete, unusable response.
-function tierFor(
-  friend: Friends[number],
-  direction: "peer_exposed_agents" | "my_exposed_agents",
-  target: FederatedAddress,
-): PermissionTier | undefined {
-  const agents = friend[direction];
-  if (!Array.isArray(agents)) throw new Error("missing_exposures");
-  const seen = new Set<string>();
-  let tier: PermissionTier | undefined;
-  for (const row of agents) {
-    const address = parseFederatedAddress(row.address);
-    if (address.handle !== target.handle || address.domain !== target.domain ||
-        row.agent_id !== address.agentName ||
-        (direction === "peer_exposed_agents" && !("owner_handle" in row)) ||
-        ("owner_handle" in row && row.owner_handle !== address.handle) ||
-        !["L1", "L2", "L3"].includes(row.tier) || seen.has(address.normalized)) {
-      throw new Error("inconsistent_exposure");
-    }
-    seen.add(address.normalized);
-    if (address.normalized === target.normalized) tier = row.tier;
-  }
-  return tier;
+type Observation = {
+  flow:"proposal-return"; device:"unchecked"; acceptance:"unknown"; automation:"unknown"; proposal_round_trip:boolean;
+};
+function frame(status:0):Observation;
+function frame(status:1|2):Observation & Diagnosis;
+function frame(status:0|1|2) {
+  return JSON.parse(bloodText("preflight_frame",384,status));
 }
+export type ProposalPlan = Diagnosis & {
+  proposal_round_trip: boolean;
+  relationship?: "friend" | "same_account" | "linked_owner";
+  bilateral?: {
+    status: "not_supported" | "return_not_shared" | "already_sufficient" | "pending" | "local_confirmation_required";
+    requested_minimum: "L2" | "L3"; scope: "account_to_exposed_agent"; applied: false;
+    outbound?: {from:string;to:string;current:PermissionTier;after:PermissionTier};
+    return?: {from:string;to:string;current:PermissionTier;after:PermissionTier};
+    owner_action?: string[]; requires_reason?:true; requires_both_owners?:true;
+  };
+};
 
-function tierNumber(tier?: PermissionTier | null) {
-  return tier ? ["L1","L2","L3"].indexOf(tier) + 1 : 0;
-}
-
-export function diagnose(friends: Friends, self: FederatedAddress, peer: FederatedAddress): Diagnosis {
-  const matches = friends.filter(f => f.handle.toLowerCase() === peer.handle);
-  if (matches.length > 1) return unknown;
-  const friend = matches[0];
-  if (!friend || friend.status === "pending_inviter_confirm" || friend.status === "removed") return unavailable;
-  if (friend.handle !== peer.handle || friend.status !== "active") return unknown;
-
-  const forward = tierFor(friend, "peer_exposed_agents", peer);
-  if (!forward) return unavailable;
-  const reverse = tierFor(friend, "my_exposed_agents", self);
-  const link = friend.owner_link?.status !== "active" ? 0 : /^[a-f0-9]{32}$/.test(friend.owner_link.id) ? 1 : 2;
-  const decision = bloodDiagnose(tierNumber(forward), tierNumber(reverse), link);
-  if (decision === 0) return unknown;
-  if (decision === 1) return unavailable;
-  const outbound = decision < 5 ? "tier_insufficient" : "tier_matched";
-  const back = decision === 2 || decision === 5 ? "return_not_shared" :
-    decision === 3 || decision === 6 ? "tier_insufficient" : "tier_matched";
-  const next: Diagnosis["next"] = decision < 5 ? "request_access_to_peer_agent" :
-    decision === 5 ? "review_my_sharing" : decision === 6 ? "peer_requests_access_to_my_agent" : "local_review";
-  return { outbound, return:back, next, outbound_tier:forward, return_tier:reverse??null,
-    proposal_round_trip:decision===7 };
-}
-
-// A read-only plan for the authenticated device. Only a local owner can submit
-// the request. No free-form reason, credential or pairing code goes into it.
-export function proposalRoute(data:FriendDirectory, from:string, to:string, requested?:"L2"|"L3") {
-  return portableRoute(data,from,to,requested,Date.now());
-}
-
-function portableRoute(data:FriendDirectory, from:string, to:string, requested:"L2"|"L3"|undefined, now:number) {
-  const self=parseFederatedAddress(from), peer=parseFederatedAddress(to);
-  if (self.domain!==peer.domain || self.normalized===peer.normalized) return {...unsupported,proposal_round_trip:false};
-  if (self.handle===peer.handle) {
-    if (!Array.isArray(data.own_agents)) return {...unknown,proposal_round_trip:false};
-    if (![self,peer].every(endpoint=>data.own_agents!.filter(row=>row.address===endpoint.normalized &&
-          row.agent_id===endpoint.agentName && row.tier==="L3").length===1)) return {...unavailable,proposal_round_trip:false};
-    return {outbound:"tier_matched",return:"tier_matched",next:"local_review",outbound_tier:"L3",return_tier:"L3",
-      proposal_round_trip:true,relationship:"same_account"} as const;
-  }
-  let d:Diagnosis;
-  try { d=diagnose(data.friends,self,peer); }
-  catch { return {...unknown,proposal_round_trip:false}; }
-  if (!d.outbound_tier) return {...d,proposal_round_trip:false};
-  const f=data.friends.find(row=>row.handle===peer.handle)!;
-  const linked=f.owner_link?.status==="active";
-  const pending=(f.bilateral_requests??[]).filter(r=>r.status==="pending" && r.expires_at>now &&
-    ((r.requester_handle===self.handle && r.recipient_handle===peer.handle &&
-      (r.requester_agent===self.agentName || r.recipient_agent===peer.agentName)) ||
-     (r.recipient_handle===self.handle && r.requester_handle===peer.handle &&
-      (r.recipient_agent===self.agentName || r.requester_agent===peer.agentName))));
-  const single=f.permission_requests?.some(r=>r.status==="pending" && r.expires_at>now &&
-    ((r.owner_handle===self.handle && r.agent_id===self.agentName) ||
-     (r.owner_handle===peer.handle && r.agent_id===peer.agentName)));
-  const tier=requested??"L2";
-  const state = (["not_supported","return_not_shared","already_sufficient","not_supported",
-    "pending","local_confirmation_required"] as const)[bloodBilateral(
-      tierNumber(d.outbound_tier),tierNumber(d.return_tier),Number(tier==="L3"),
-      Number(data.bilateral_v1===true && !linked),Number(!!(pending.length || single)),
-    )] ?? "not_supported";
-  const next:Diagnosis["next"]=d.proposal_round_trip?d.next:state==="pending"?"await_decision":
-    state==="local_confirmation_required"?"request_bilateral":d.next;
-  return {...d, next, relationship:linked?"linked_owner":"friend", bilateral:{
-    status:state, requested_minimum:tier, scope:"account_to_exposed_agent", applied:false,
-    ...(state==="local_confirmation_required"?{
-      outbound:{from:self.handle,to:peer.normalized,current:d.outbound_tier,after:d.outbound_tier>tier?d.outbound_tier:tier},
-      return:{from:peer.handle,to:self.normalized,current:d.return_tier,after:d.return_tier && d.return_tier>tier?d.return_tier:tier},
-      owner_action:["permissions","request-both",peer.handle,peer.agentName,tier],
-      requires_reason:true, requires_both_owners:true,
-    }:{})
-  }};
+// Selection, bilateral request precedence and the two directions are a single
+// pure projection. A malformed directory or failed engine never permits a send.
+export function proposalRoute(data:FriendDirectory, from:string, to:string, requested:"L2"|"L3"="L2"):ProposalPlan {
+  const self=parseFederatedAddress(from).normalized;
+  const peer=parseFederatedAddress(to).normalized;
+  return projectDirectory(Buffer.from(JSON.stringify({data,self,peer,requested,now:Date.now()}))) as ProposalPlan;
 }
 
 export function taskGate(client:AimpBridgeClient, target:string, relay?:string, requested?:"L2"|"L3") {
   const cfg=client.store.requireConfig();
   const self=parseFederatedAddress(cfg.address),peer=parseFederatedAddress(target);
   const key=client.store.requireKeyPair().keyFingerprint;
-  if (!key || !cfg.deviceId?.trim() || !cfg.relayUrl.trim() || self.handle!==cfg.handle ||
-      resolveRelayUrl(relay,cfg.relayUrl)!==cfg.relayUrl.replace(/\/$/,"")) throw Error("invalid_enrollment");
-  const check=(c:BridgeConfig,k:string)=>c.address===cfg.address && c.handle===cfg.handle &&
-      c.deviceId===cfg.deviceId && c.relayUrl===cfg.relayUrl && k===key &&
-      resolveRelayUrl(undefined,c.relayUrl)===resolveRelayUrl(cfg.relayUrl);
-  const current=()=>{if (!check(client.store.requireConfig(),client.store.requireKeyPair().keyFingerprint)) throw Error("enrollment_changed");};
+  const origin=cfg.relayUrl.replace(/\/$/,"");
+  if (bloodNumber("preflight_binding",Number(!!key),Number(!!cfg.deviceId?.trim()),Number(!!cfg.relayUrl.trim()),
+      Number(self.handle===cfg.handle),Number(resolveRelayUrl(relay,cfg.relayUrl)===origin),
+      Number(resolveRelayUrl(undefined,cfg.relayUrl)===origin))!==1) throw Error("invalid_enrollment");
+  const {check,ensure:current}=client.pinEnrollment(undefined,cfg,key);
   const inspect=async(signal?:AbortSignal)=>{
-    if (self.domain!==peer.domain || self.normalized===peer.normalized) return {...unsupported,proposal_round_trip:false};
+    if (bloodNumber("pair",self.normalized,peer.normalized)!==1) return frame(2);
+    current();
     const data=await client.listFriends(cfg.relayUrl,check,signal);
     current();
-    const now = Date.now();
-    const portable = portableRoute(data,self.normalized,peer.normalized,requested,now);
-    return checkedPlan(data,self.normalized,peer.normalized,requested ?? "L2",now,portable);
+    return proposalRoute(data,self.normalized,peer.normalized,requested);
   };
   return {inspect,check,current,relay:cfg.relayUrl};
 }
@@ -161,9 +81,8 @@ export function taskGate(client:AimpBridgeClient, target:string, relay?:string, 
 export async function proposalReport(client:AimpBridgeClient, recipient:string, relay?:string, requested?:"L2"|"L3") {
   const observed_from=new Date().toISOString();
   const result=await Promise.resolve().then(()=>taskGate(client,recipient,relay,requested).inspect())
-    .catch(()=>({...unknown,proposal_round_trip:false}));
-  return {flow:"proposal-return",recipient,observed_from,observed_until:new Date().toISOString(),...result,
-    device:"unchecked",acceptance:"unknown",automation:"unknown",warning};
+    .catch(()=>frame(1));
+  return {...frame(0),recipient,observed_from,observed_until:new Date().toISOString(),...result,warning};
 }
 
 async function inspect(args: string[]): Promise<Diagnosis & {bilateral?:{status:string}}> {
@@ -178,13 +97,12 @@ async function inspect(args: string[]): Promise<Diagnosis & {bilateral?:{status:
         json: { type: "boolean" },
       },
     });
-    if (positionals.length !== 1 || values.flow?.length !== 1 || values.flow[0] !== "proposal-return" ||
-        (values["data-dir"] && values["data-dir"].length !== 1)) return unsupported;
     dataDir = values["data-dir"]?.[0];
-    if (dataDir !== undefined && !dataDir.trim()) return unsupported;
+    if (bloodNumber("preflight_options",positionals.length,values.flow?.length??0,
+        values.flow?.[0]??"",values["data-dir"]?.length??0,Number(!!dataDir?.trim()))!==1) return frame(2);
     peer = parseFederatedAddress(positionals[0]!);
   } catch {
-    return unsupported;
+    return frame(2);
   }
 
   const store = new BridgeStore(dataDir, { create: false });
@@ -195,11 +113,8 @@ async function inspect(args: string[]): Promise<Diagnosis & {bilateral?:{status:
 export async function runPreflight(args: string[]) {
   const observed_from = new Date().toISOString();
   // Never print the raw server error, a signed request or a partial snapshot.
-  const result = await inspect(args).catch(() => unknown);
-  return {
-    flow: "proposal-return", observed_from, observed_until: new Date().toISOString(),
-    ...result, proposal_round_trip:result.proposal_round_trip===true, device: "unchecked", acceptance: "unknown", automation:"unknown", warning,
-  };
+  const result = await inspect(args).catch(()=>frame(1));
+  return {...frame(0),observed_from,observed_until:new Date().toISOString(),...result,warning};
 }
 
 type Report = Awaited<ReturnType<typeof runPreflight>>;
@@ -235,14 +150,14 @@ export async function preflightCli(args: string[]): Promise<void> {
   }
   const report = await runPreflight(args);
   console.log(args.includes("--json") ? JSON.stringify(report) : formatPreflight(report));
-  if (report.outbound === "unsupported") process.exitCode = 2;
-  if (report.outbound === "unknown") process.exitCode = 1;
+  const code=bloodNumber("preflight_exit",report.outbound);
+  if(code) process.exitCode=code;
 }
 
 export async function requireTaskReturn(client:AimpBridgeClient,recipient:string,relay?:string) {
   const gate=taskGate(client,recipient,relay);
   const report=await gate.inspect();
-  if (!report.proposal_round_trip) throw Error("proposal_return_unavailable: "+report.next+
+  if (!report.proposal_round_trip) throw new OperatorNotice("proposal_return_unavailable: "+report.next+
     " · 发任务 "+(report.outbound_tier??"不可用")+" · 收结果 "+(report.return_tier??"未共享或未知")+"，未发送");
   return {checkEnrollment:gate.check,relayUrlOverride:gate.relay};
 }

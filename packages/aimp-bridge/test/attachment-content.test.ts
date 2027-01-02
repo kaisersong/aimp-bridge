@@ -215,3 +215,77 @@ it("distinguishes missing returns from separate LANs and one-way user originals"
   expect(uncoveredPaths({...g,mode:"auto"},partial)).toEqual([]);
   expect(uncoveredPaths({...g,inputs:["txt"]},partial.filter(e=>e.from==="k")).map(idOf)).toEqual(["k-a-r2"]);
 });
+
+it("exhausts both recipients' independently reachable routes in auto and verification mode",async()=>{
+  const ordered=["lan","tailscale","r2"] as const;
+  let checked=0;
+  for(const mode of ["auto","verify"] as const)for(let allowed=1;allowed<8;allowed++){
+    const g=fakeGrid(mode);
+    g.routes=ordered.filter((_,i)=>allowed & (1<<i)).reverse();
+    for(let a=0;a<8;a++)for(let b=0;b<8;b++){
+      const expected:string[]=[],tried:string[]=[],actual:string[]=[];
+      let complete=true;
+      for(const [to,available] of [["a",a],["b",b]] as const){
+        let reached=false;
+        for(const [index,r] of ordered.entries()){
+          if(!(allowed & (1<<index)))continue;
+          tried.push(to+"-"+r);
+          if(available & (1<<index)){
+            reached=true;expected.push(to+"-"+r);
+            if(mode==="auto")break;
+          }
+        }
+        if(!reached){complete=false;break}
+      }
+      const work=selectPaths(g,"k",async e=>{
+        actual.push(e.to+"-"+e.route);
+        return !!((e.to==="a"?a:b) & (1<<ordered.indexOf(e.route)));
+      });
+      if(complete)expect((await work).map(e=>e.to+"-"+e.route)).toEqual(expected);
+      else await expect(work).rejects.toThrow("no_shared_route");
+      expect(actual).toEqual(tried);
+      checked++;
+    }
+  }
+  expect(checked).toBe(896);
+});
+
+it("never routes the owner's originals onward between analysts",async()=>{
+  const g=fakeGrid("auto");
+  g.inputs=["png","txt"];
+  const decisions:Partial<Record<Slot,Edge[]>>={};
+  for(const s of slots)decisions[s]=await selectPaths(g,s,async()=>true);
+  expect(decisions.a).toEqual([]);
+  expect(decisions.b).toEqual([]);
+  expect(agreePaths(g,decisions,"a",g.routes,()=>true).map(idOf)).toEqual(["k-a-lan","k-b-lan"]);
+  decisions.a=[{from:"a",to:"b",route:"r2"}];
+  expect(()=>agreePaths(g,decisions,"k",g.routes,()=>true)).toThrow("invalid_route_plan");
+});
+
+it("scans roles by Unicode code point and keeps empty labels separate from common text",()=>{
+  const name="𠮷".repeat(32);
+  const text="共六期。"+name+"（Ａ）：第３期为唯一最高，Ｂ：逐期下降，协作者 B 第1期最高。A:。A:核对。公共。";
+  expect(assignmentFor(text,"a")).toEqual({
+    goal:"共六期。公共",assignment:{source:"a",brief:"第3期为唯一最高。。核对",periods:6,requiredPeak:3}
+  });
+  expect(assignmentFor(text,"b").assignment).toEqual({
+    source:"b",brief:"逐期下降。第1期最高",periods:6,requiredPeak:1,trend:"decreasing"
+  });
+  expect(assignmentFor(text,"k")).toEqual({assignment:{source:"k"},goal:"共六期。公共"});
+  const tooLong=name+"x（a）：第三期最高。";
+  expect(assignmentFor(tooLong,"a")).toEqual({assignment:{source:"a"},goal:tooLong});
+  expect(assignmentFor("共六期。共八期。A:各自设计四期，峰值安排在第二期。","a").assignment).toMatchObject({periods:4,requiredPeak:2});
+  expect(()=>assignmentFor("共六期。共八期。A:第2期最高。","a")).toThrow("series_role_conflict");
+  expect(assignmentFor("A:第2期为最高点之一，B:勿逐期上升","a").assignment.requiredPeak).toBeUndefined();
+});
+
+it("preserves exact Unicode quotes and does not turn normalized attribution into advice",()=>{
+  const original="𠮷".repeat(99)+"🔷";
+  expect(reviewExcerpt({by:"b",from:"a",analysis:"工单ＩＤ。\r\n"+original+"数据不一致。"}))
+    .toBe("B 核对 A 原文节选「"+original+"…」");
+  expect(reviewExcerpt({by:"k",from:"a",analysis:"未检测到明显偏差。建议分级。异议！"}))
+    .toBe("小K 核对 A 原文节选「异议！」");
+  const sentence="评审意见已附上。第２组要复查⁉保留原值。";
+  expect(independentAdvice("Ｂ同意。\r\n"+sentence+"\n全员签字。")).toBe(sentence+"\n已省略转述各方意见的语句，意见归属以原文为准。");
+  expect(independentAdvice("API 回退。\r\n"+sentence)).toBe("API 回退。\r\n"+sentence);
+});

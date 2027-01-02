@@ -1,5 +1,6 @@
 Package {
     name: "aimp"
+    caps: []
     ffi: Ffi {
         symbols: [
             "aimp_abi",
@@ -13,9 +14,12 @@ Package {
             "aimp_path",
             "aimp_retry",
             "aimp_brake",
-            "aimp_language",
-            "aimp_plan",
+            "aimp_language", "aimp_pin", "aimp_presence", "aimp_posted",
+            "aimp_plan", "aimp_grant", "aimp_contacts",
             "aimp_valid",
+            "aimp_receipt_http", "aimp_receipt_code", "aimp_client_read", "aimp_ack_count",
+            "aimp_preflight_binding", "aimp_preflight_options", "aimp_preflight_frame", "aimp_preflight_exit",
+            "aimp_native_dispatch", "aimp_native_target", "aimp_native_identity",
             "aimp_address", "aimp_method", "aimp_pair", "aimp_get"
         ]
     }

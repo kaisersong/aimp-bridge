@@ -1,0 +1,124 @@
+namespace aimp
+
+priv fn x_root(dir:str) -> str {join_path(dir,"attachment-inbox")}
+priv fn x_rule_path(dir:str) -> str {join_path(x_root(dir),"authorization.json")}
+priv fn x_jobs(dir:str) -> str {join_path(x_root(dir),"jobs")}
+priv fn x_path(dir:str) -> str {join_path(dir,"exchange.json")}
+priv fn x_job_ids(dir:str) -> Vec<str> needs { Platform } fails { BridgeFault } {
+    let out:Vec<str>=[]
+    let root=x_jobs(dir)
+    if Platform.kind(root)==0 {return out}
+    let names=take_text(Platform.entries(root),"invalid_journal")?
+    for id in names.split("\0") {
+        if decision_id(id) && Platform.kind(x_path(join_path(root,id)))!=0 {out.push(id.clone())}
+    }
+    out
+}
+priv fn x_group(s:Session,a:str,b:str) -> str needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let p=record(collab_file(s.dir,false))?
+    ensure(!has(p,"keyword") && j(p,"coordinator")==a && j(p,"peer")==b,"collab_inactive")?
+    let _=local_grant(s,p)?
+    p
+}
+priv fn x_active(s:Session,rule:str) -> str needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let p=x_group(s,j(rule,"coordinator"),j(rule,"peer"))?
+    ensure(aimp_exchange_rule(obj(["rule",rule.clone(),"policy",p.clone()]),now().to_f64())==1,"authorization_changed")?
+    p
+}
+priv fn x_bound(s:Session,g:str,me:str,rule:str) -> bool {
+    let other=j(rule,"peer")
+    let same=(file_hash_value(x_peers(g,me)) ?? "")==(file_hash_value(file_self(s)) ?? "!")
+    aimp_exchange_binding(me,bit(j(x_peers(g,"k"),"address")==j(rule,"coordinator")),bit(same),bit(j(x_peers(g,"a"),"address")==other),
+        bit(j(x_peers(g,"b"),"address")==other),real_field(rule,"since"),real_field(g,"start"),real_field(g,"until"),real_field(rule,"until"),
+        bit(has(g,"mode")),x_mask(raw(g,"routes")),x_mask(raw(rule,"routes")))==1
+}
+priv fn x_current(x:Exchange) -> bool needs { Platform, std.sys.Clock } {
+    if now()>=num(x.g,"until") || !still_enabled(x.r) || Platform.alive(x.parent)!=1 || !x_bound(x.r.s,x.g,x.me,x.rule) {return false}
+    let rule=record(x_rule_path(x.r.s.dir)) ?? return false
+    rule==x.rule && (x_active(x.r.s,rule) ?? "")==x.grant && (file_hash_value(rule) ?? "")==j(x.state,"grant")
+}
+priv fn x_allowed(x:Exchange) needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    ensure(x_current(x),"authorization_changed")?
+    let live=collab_authorize(x.r.s,x.grant)?
+    for who in x_other(x.me) {
+        let p=x_peers(x.g,who)
+        let dev=raw(raw(live,"devices"),j(p,"address"))
+        ensure(!dev.is_empty() && j(dev,"device_id")==j(p,"deviceId") &&
+            j(dev,"public_key_b64")==j(p,"publicKeyB64"),"authorization_changed")?
+    }
+    ensure(x_current(x),"authorization_changed")?
+}
+
+priv fn x_change_rule(s:Session,o:Options,action:str,prior:str) -> str needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let file=x_rule_path(s.dir)
+    let next=""
+    let flags=o.opts
+    if action=="enable" {
+        let a=must(j(flags,"coordinator"),"missing_coordinator")?
+        let b=must(j(flags,"peer"),"missing_peer")?
+        let allowed=if has(flags,"routes") {j(flags,"routes")} else {"lan,tailscale,r2"}
+        let routes=std.json.encode(allowed.split(","))
+        ensure(aimp_exchange_routes(obj(["routes",routes.clone()]))==1,"invalid_attachment_routes")?
+        let grant=x_group(s,a,b) ?? fail .Issue {why:"需已确认本人三方组、双向 L3、有效设备和自动处理规则"}
+        let _=collab_authorize(s,grant)?
+        let details=obj(["self",q(s.address),"coordinator",q(a),"peer",q(b),"routes",routes.clone(),"until",q(stamp(num(grant,"until")))])
+        let _=confirm_action(flags,action,"仅允许下列三方自动生成和交换图表，或接收发起人的 TXT、Markdown、JSON、CSV、PNG 并分析（每种限一份），每份至多 1 MiB。允许收件、解密、向已配置的无工具模型提交材料摘要并向组内发送分析。新任务最长 45 分钟，仅在允许范围内自动选路，替换旧附件授权。\n$details")?
+        let _=collab_authorize(s,grant)?
+        next=obj(["id",q(random_hex(16)?),"group",raw(grant,"id"),"coordinator",q(a),"peer",q(b),"since","${now()}","until",raw(grant,"until"),"routes",routes])
+        ensure(x_active(s,next)?==grant,"authorization_changed")?
+    } else {
+        let _=confirm_action(flags,action,"关闭自动附件处理并停止后续任务，不改变已有文字规则和权限。")?
+    }
+    mkdirs(x_root(s.dir))?
+    let lock="$file.lock"
+    save_bytes(lock,"",true)?
+    x_write_rule(s,file,next,prior) catch {
+        BridgeFault.Issue {why} => {let _=Platform.remove(lock);fail .Issue {why}}
+    }
+    let _=Platform.remove(lock)
+    obj(["state",q(if next.is_empty() {"disabled"} else {"active"}),"routes",raw(next,"routes")])
+}
+priv fn x_write_rule(s:Session,file:str,next:str,prior:str) needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    current(s)?
+    ensure(record(file)?==prior,"authorization_changed")?
+    if next.is_empty() {
+        if !prior.is_empty() {ensure(Platform.remove(file)==1,"disable_failed")?}
+    } else {
+        let _=x_active(s,next)?
+        save_json(file,next,prior.is_empty())?
+    }
+}
+priv fn x_command(o:Options) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let s=session(o.dir)?
+    let action=if o.args.is_empty() {"status"} else {nth(o.args,0)}
+    let usage="attachments enable --coordinator ADDRESS --peer ADDRESS [--routes lan,tailscale,r2] | disable | status [--id JOB]"
+    ensure(o.args.len()<=1 && cli_in(action,"enable,disable,status"),usage)?
+    for k in keys(o.opts) {
+        ensure(cli_in(k,"data-dir,confirm-stdin") || action=="status" && k=="id" ||
+            action=="enable" && cli_in(k,"coordinator,peer,routes"),usage)?
+    }
+    let prior=record(x_rule_path(s.dir))?
+    if action!="status" {
+        print_line(x_change_rule(s,o,action,prior)?)
+        return 0
+    }
+    let rule=if prior.is_empty() {""} else {x_active(s,prior) ?? ""}
+    let enabled=!rule.is_empty() && !(collab_authorize(s,rule) ?? "").is_empty()
+    let state=if enabled {"active"} else if !prior.is_empty() {"stale"} else {"disabled"}
+    let routes=if rule.is_empty() {""} else {raw(prior,"routes")}
+    let jobs:Vec<str>=[]
+    let ids:Vec<str>=if has(o.opts,"id") {[j(o.opts,"id")]} else {x_job_ids(s.dir)?}
+    for id in ids {
+        ensure(decision_id(id),"invalid_attachment_id")?
+        let row=x_view(x_load(join_path(x_jobs(s.dir),id),id)?)?
+        let pos=jobs.len()
+        if pos<10 {jobs.push(row.clone())}
+        while pos>0 && num(jobs[pos-1],"created")<num(row,"created") {
+            if pos<10 {jobs[pos]=jobs[pos-1].clone()}
+            pos-=1
+        }
+        if pos<10 {jobs[pos]=row.clone()}
+    }
+    print_line(obj(["state",q(state),"routes",routes,"jobs",arr(jobs)]))
+    0
+}

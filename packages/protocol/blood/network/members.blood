@@ -1,0 +1,219 @@
+namespace aimp
+
+// Canonicalize before querying device rows. Bound the SQL projection by
+// the actual membership cap even when a long request repeats a single ID.
+@export("aimp_group_claimants") pub fn aimp_group_claimants(input: [u8], mut dst: [u8]) -> u32 {
+    let doc = strict(input) ?? return emit_text("[]",mut dst)
+    let rows = doc.root().get("wanted") ?? return emit_text("[]",mut dst)
+    if !rows.is_array() || rows.len() > 1000 { return emit_text("[]",mut dst) }
+    let it = rows.elems()
+    let seen = Set.new<str>()
+    let out = "["
+    let n: u32 = 0
+    loop {
+        let .Some(row) = it.next(rows) else { break }
+        let value = row.as_str() ?? return emit_text("[]",mut dst)
+        let id = std.text.ascii_lower_str(js_trim(value))
+        if !label(id,true) || reserved(id) { return emit_text("[]",mut dst) }
+        if !seen.insert(id.clone()) { continue }
+        if n >= member_limit() { return emit_text("[]",mut dst) }
+        if n > 0 { out.push(",") }
+        out.push("\"$id\"")
+        n += 1
+    }
+    out.push("]")
+    emit_text(out,mut dst)
+}
+
+// SQL returns only the requested names. Require a one-to-one assignment,
+// the authenticated owner and the local domain for every selected device.
+@export("aimp_group_devices") pub fn aimp_group_devices(input: [u8], mut dst: [u8]) -> u32 {
+    let doc = strict(input) ?? return emit_text("[]",mut dst)
+    let data = doc.root()
+    let wanted = data.get("wanted") ?? return emit_text("[]",mut dst)
+    let active = data.get("active") ?? return emit_text("[]",mut dst)
+    if !wanted.is_array() || !active.is_array() || wanted.len() != active.len() ||
+        wanted.len() > member_limit().to_u64() { return emit_text("[]",mut dst) }
+    let owner = field(data,"owner")
+    let domain = field(data,"domain")
+    let batch = active.elems()
+    let names = Set.new<str>()
+    loop {
+        let .Some(row) = batch.next(active) else { break }
+        let address = field(row,"address")
+        let peer = parse_address(address) ?? return emit_text("[]",mut dst)
+        if peer.address != address || peer.name != field(row,"agent_id") || peer.handle != owner ||
+            peer.domain != domain || !names.insert(peer.name) { return emit_text("[]",mut dst) }
+    }
+    let it = wanted.elems()
+    let seen = Set.new<str>()
+    let result = "["
+    let n: u32 = 0
+    loop {
+        let .Some(item) = it.next(wanted) else { break }
+        let id = item.as_str() ?? return emit_text("[]",mut dst)
+        if !names.contains(id) || !seen.insert(id.clone()) { return emit_text("[]",mut dst) }
+        let rows = active.elems()
+        let index: u32 = 0
+        loop {
+            let .Some(row) = rows.next(active) else { return emit_text("[]",mut dst) }
+            if field(row,"agent_id") == id {
+                if n > 0 { result.push(",") }
+                result.push("$index")
+                break
+            }
+            index += 1
+        }
+        n += 1
+    }
+    result.push("]")
+    emit_text(result,mut dst)
+}
+
+// 0 accept invite, 1 add own agents, 2 leave by membership id. Existing
+// members cannot be revived by a second invite. Never expand a malformed
+// subset into an implicit request to leave every membership.
+@export("aimp_group_selection") pub fn aimp_group_selection(action: u32, owner: u32, input: [u8], mut dst: [u8]) -> u32 {
+    let doc = strict(input) ?? return emit_text("denied",mut dst)
+    let filter = doc.root().get("filter") ?? return emit_text("denied",mut dst)
+    let rows = doc.root().get("rows") ?? return emit_text("denied",mut dst)
+    if !filter.is_array() || !rows.is_array() || action > 2 || owner > 1 { return emit_text("denied",mut dst) }
+    let it = filter.elems()
+    let keys = Set.new<str>()
+    let wanted: u32 = 0
+    let any = false
+    loop {
+        let .Some(item) = it.next(filter) else { break }
+        let id = item.as_str() ?? return emit_text("denied",mut dst)
+        if id.is_empty() { return emit_text("denied",mut dst) }
+        if keys.insert(id) { wanted += 1 }
+        any = true
+    }
+    if action == 1 && owner == 0 && !any { return emit_text("denied",mut dst) }
+    let candidates = rows.elems()
+    let index: u32 = 0
+    let result = "["
+    let added: u32 = 0
+    loop {
+        let .Some(row) = candidates.next(rows) else { break }
+        let id = row.as_str() ?? return emit_text("denied",mut dst)
+        let include = if action == 2 { !any || keys.contains(id) } else { !keys.contains(id) }
+        if include {
+            if added > 0 { result.push(",") }
+            result.push("$index")
+            added += 1
+        }
+        index += 1
+    }
+    if action == 2 && (added == 0 || (any && added != wanted)) { return emit_text("denied",mut dst) }
+    result.push("]")
+    emit_text(result,mut dst)
+}
+
+@export("aimp_group_invite") pub fn aimp_group_invite(state: [u8], target: u32, expires: f64, now: f64) -> u32 {
+    let status = std.text.from_utf8_slice(state) ?? return 0
+    if target == 1 && status == "pending" && expires > now && now > 0.0 && expires <= 9007199254740991.0 { return 1 }
+    0
+}
+
+// Produce exactly one view over a single D1 snapshot. Each row carries
+// two independent equality facts (authenticated owner and device address).
+// No identity, invitation token or private roster enters the guest.
+@export("aimp_group_detail") pub fn aimp_group_detail(audience: u32, owner: u32, count: u32, rows: [u8], mut dst: [u8]) -> u32 {
+    if (audience != 1 && audience != 2) || owner > 1 || count > member_limit() || count.to_u64() != rows.len() {
+        return emit_text("denied",mut dst)
+    }
+    let admin = audience == 2 && owner == 1
+    let answer = if admin { "2[" } else { "1[" }
+    let selected: u32 = 0
+    for at in 0..rows.len() {
+        let facts = rows[at]
+        if facts > 3 || facts == 2 || (audience == 2 && facts == 3) { return emit_text("denied",mut dst) }
+        if (audience == 1 && facts == 3) || (audience == 2 && facts == 1) {
+            if selected > 0 { answer.push(",") }
+            answer.push("$at")
+            selected += 1
+        }
+    }
+    if (!admin && selected == 0) || (audience == 1 && selected != 1) { return emit_text("denied",mut dst) }
+    answer.push("]")
+    emit_text(answer,mut dst)
+}
+
+@export("aimp_group_wake") pub fn aimp_group_wake(value: [u8]) -> u32 {
+    let mode = std.text.from_utf8_slice(value) ?? return 0
+    if mode == "mention_only" { return 2 }
+    if mode == "silent" { return 1 }
+    0
+}
+
+// Never let incomplete device auth fall through to the web owner view.
+@export("aimp_group_audience") pub fn aimp_group_audience(mode: [u8], device: u32) -> u32 {
+    let kind = std.text.from_utf8_slice(mode) ?? return 0
+    if kind == "device" && device == 1 { return 1 }
+    if kind == "owner" && device == 0 { return 2 }
+    0
+}
+
+// Verify the SQL read's scope before exposing derived group state. Bits are
+// visibility, pause and mention-only wake for the first selected agent.
+@export("aimp_group_overview") pub fn aimp_group_overview(audience: u32, status: [u8], owner: u32, selected: u32, paused: u32, mode: [u8]) -> u32 {
+    let state = std.text.from_utf8_slice(status) ?? return 0
+    if selected > member_limit() || paused > 1 { return 0 }
+    if audience == 1 {
+        if state != "active" || selected != 1 { return 0 }
+    } else if audience == 2 {
+        if (state != "active" && state != "frozen") || (owner != 1 && selected == 0) { return 0 }
+    } else { return 0 }
+    let wake = std.text.from_utf8_slice(mode) ?? return 0
+    if wake == "mention_only" && selected > 0 { return 5+paused*2 }
+    1+paused*2
+}
+
+// 0 no selector, 1 use the invitation id, 2 match the digest AND
+// any supplied id. A supplied but empty credential is ambiguous.
+@export("aimp_group_selector") pub fn aimp_group_selector(id: u32, token: u32) -> u32 {
+    if token > 1 || id > 1 { return 0 }
+    if token == 1 { return 2 }
+    id
+}
+
+// Resolve the authenticated owner, available slots and reciprocal
+// friendship within one read. The D1 write repeats all predicates.
+@export("aimp_group_offer") pub fn aimp_group_offer(target: [u8], same: u32, owner: u32, state: [u8], size: u32, peer: [u8]) -> u32 {
+    let name = std.text.from_utf8_slice(target) ?? return 2
+    if !label(name,false) || same != 0 { return 2 }
+    let status = std.text.from_utf8_slice(state) ?? return 3
+    if status != "active" || owner != 1 { return 3 }
+    if size >= member_limit() { return 4 }
+    let friend = std.text.from_utf8_slice(peer) ?? return 5
+    if friend != "active" { return 5 }
+    1
+}
+
+// Request shape checks run before any operation that reads account data.
+// Only direct addition or invitation acceptance permits a wake mode.
+@export("aimp_group_join") pub fn aimp_group_join(kind: [u8], selector: u32, count: u32, mode: [u8], supplied: u32) -> u32 {
+    let route = std.text.from_utf8_slice(kind) ?? return 0
+    if route == "group.create" {
+        if count > 0 && count <= member_limit() && supplied == 0 && selector == 0 { return 1 }
+        return 3
+    }
+    if route == "group.accept" {
+        if selector != 1 && selector != 2 { return 4 }
+    } else if route != "group.members" || selector != 0 { return 0 }
+    if count == 0 || count > 1000 { return 5 }
+    if supplied == 0 { return 1 }
+    let wake = std.text.from_utf8_slice(mode) ?? return 0
+    if wake == "mention_only" { return 2 }
+    if wake == "silent" { return 1 }
+    6
+}
+
+// Accept success only when every requested membership, the version and
+// its audit were written. A repeated invite must never claim a new result.
+@export("aimp_group_admission") pub fn aimp_group_admission(invitation: u32, size: u32, total: u32, joined: u32, changed: u32, consumed: u32, audited: u32) -> u32 {
+    if invitation > 1 || size < 1 || size > member_limit() || total != 3+invitation ||
+        changed != 1 || consumed != invitation || joined != size || audited != 1 { return 0 }
+    1
+}

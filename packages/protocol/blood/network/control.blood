@@ -1,0 +1,127 @@
+namespace aimp
+
+// Both the native fast path and the full host use these method and
+// capability gates. No HTTP endpoints, bearer tokens or task data cross them.
+priv fn mcp_method_code(name: str) -> u32 {
+    if name == "initialize" { return 1 }
+    if name == "tools/list" { return 2 }
+    if name == "resources/list" { return 3 }
+    if name == "ping" || name == "notifications/initialized" { return 4 }
+    if name == "tools/call" { return 5 }
+    if name == "notifications/cancelled" { return 6 }
+    if name == "resources/subscribe" { return 7 }
+    if name == "resources/unsubscribe" { return 8 }
+    if name == "resources/read" { return 9 }
+    if name.starts_with("resources/") { return 10 }
+    0
+}
+
+priv fn mcp_gate(name: str, readonly: u32, redirect: bool) -> u32 {
+    if redirect { return 7 }
+    if readonly == 1 && (name == "aimp_send" || name == "aimp_file_send") { return 6 }
+    9
+}
+
+priv fn mcp_id(value: std.json.DocNode) -> bool {
+    if value.as_str() is .Some(_) { return true }
+    let number = value.as_f64() ?? return false
+    let n = if number < 0.0 { 0.0 - number } else { number }
+    n <= 9007199254740991.0 && n.to_u64().to_f64() == n
+}
+
+// 1 request, 2 notification. A response-shaped object, an absent id on
+// any tool invocation or an id-bearing cancellation has no side effects.
+priv fn mcp_envelope(req: std.json.DocNode) -> u32 {
+    if !req.is_object() || field(req,"jsonrpc") != "2.0" ||
+        req.get("result") is .Some(_) || req.get("error") is .Some(_) { return 0 }
+    let method = field(req,"method")
+    if js_trim(method).is_empty() { return 0 }
+    let args = req.get("params")
+    if args is .Some(p) && !p.is_object() { return 0 }
+    if method == "tools/call" {
+        let params = args ?? return 0
+        if js_trim(field(params,"name")).is_empty() { return 0 }
+        if params.get("arguments") is .Some(a) && !a.is_object() { return 0 }
+    }
+    if method.starts_with("notifications/") {
+        if req.get("id") is .Some(_) { return 0 }
+        if method == "notifications/cancelled" {
+            let p = args ?? return 0
+            if !mcp_id(p.get("requestId") ?? return 0) { return 0 }
+        }
+        return 2
+    }
+    if mcp_id(req.get("id") ?? return 0) { return 1 }
+    0
+}
+
+// Inspect only a stateless prefix of a local stdio conversation. Stateful
+// requests go to the full transport once, with the original bytes intact.
+// 0 invalid, 1..4 metadata, 5 signed preflight, 6 read-only denial,
+// 7 forbidden relay override, 8 invalid parameters, 9 select full host,
+// 10 invalid JSON-RPC envelope (syntax and duplicate fields use 0).
+@export("aimp_method") pub fn aimp_method(input: [u8], readonly: u32) -> u32 {
+    if readonly > 1 { return 0 }
+    if input.is_empty() || input.len() > 4096 { return 0 }
+    let doc = std.json.Doc.parse_bytes_with(input, std.json.ParseOptions {
+        max_depth: 64, surrogates: .Reject
+    }) ?? return 0
+    let req = doc.root()
+    if !unique(req) { return 0 }
+    if mcp_envelope(req) == 0 { return 10 }
+    let method = mcp_method_code(field(req,"method"))
+    if method >= 1 && method <= 4 { return method }
+    if method != 5 { return 9 }
+    let params = req.get("params") ?? return 9
+    let name = field(params,"name")
+    let args = params.get("arguments")
+    let redirect = false
+    if args is .Some(a) && a.get("relay_url") is .Some(_) { redirect = true }
+    let gate = mcp_gate(name,readonly,redirect)
+    if gate != 9 { return gate }
+    if name != "aimp_status" { return 9 }
+    let obj = args ?? return 9
+    if obj.get("preflight") is .None && obj.get("request_tier") is .None { return 9 }
+    if field(obj,"preflight") != "proposal-return" || js_trim(field(obj,"recipient")).is_empty() { return 8 }
+    if obj.get("request_tier") is .Some(_) && field(obj,"request_tier") != "L2" && field(obj,"request_tier") != "L3" { return 8 }
+    let it = obj.fields()
+    loop {
+        let .Some(item) = it.next(obj) else { break }
+        let key = item.key_str()
+        if key != "preflight" && key != "recipient" && key != "request_tier" { return 8 }
+    }
+    5
+}
+
+// No directory query for cross-relay or self targets.
+@export("aimp_pair") pub fn aimp_pair(local: [u8], other: [u8]) -> u32 {
+    decide_pair(local, other)
+}
+
+priv fn decide_pair(local: [u8], other: [u8]) -> u32 {
+    if local.len() > 1024 || other.len() > 1024 { return 0 }
+    let from = std.text.from_utf8_slice(local) ?? return 0
+    let to = std.text.from_utf8_slice(other) ?? return 0
+    let me = parse_address(from) ?? return 0
+    let peer = parse_address(to) ?? return 0
+    if me.domain != peer.domain || me.address == peer.address { return 0 }
+    1
+}
+
+// The only signing domains used by the standalone read-only transport.
+// Caller supplies validated path, random nonce, and wall clock. System crypto
+// owns the device key. This entry never accepts a method, request body or URL.
+@export("aimp_get") pub fn aimp_get(path: [u8], nonce: [u8], now: u64, mut dst: [u8]) -> u32 {
+    if path.len() > 1024 || nonce.len() != 24 || now == 0 { return 0 }
+    let value = std.text.from_utf8_slice(path) ?? return 0
+    let salt = std.text.from_utf8_slice(nonce) ?? return 0
+    if value != "/aimp/v1/friends" && !(value.starts_with("/aimp/v1/messages/") && value.contains("/status?recipient=")) { return 0 }
+    for c in path {
+        if c < 33 || c > 126 || c == 124 || c == 35 || c == 92 { return 0 }
+    }
+    for c in nonce {
+        if (c < 97 || c > 102) && (c < 48 || c > 57) { return 0 }
+    }
+    let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    write_output("AIMP-RELAY/1/http-req\0GET|$value|$now|$salt|$empty",mut dst)
+}

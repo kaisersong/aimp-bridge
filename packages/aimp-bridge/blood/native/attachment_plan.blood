@@ -1,0 +1,114 @@
+namespace aimp
+
+// Local participant in the existing three-party protocol. The coordinator
+// chooses inputs and can narrow a schedule, never widen local authority.
+priv struct Exchange {
+    r:Receiver,rule:str,grant:str,g:str,me:str,dir:str,state:str,leases:str,parent:u32
+}
+
+priv fn x_peers(g:str,slot:str) -> str {raw(raw(g,"peers"),slot)}
+priv fn x_other(me:str) -> Vec<str> {["k",other_slot(me)]}
+priv fn x_link(from:str,to:str,route:str) -> str {obj(["from",q(from),"to",q(to),"route",q(route)])}
+priv fn x_id(e:str) -> str {"${j(e,"from")}-${j(e,"to")}-${j(e,"route")}"}
+priv fn x_key(t:str) -> str {"${x_id(t)}-${j(t,"kind")}"}
+priv fn x_files(state:str,topic:str) -> str {raw(raw(state,"files"),topic)}
+priv fn x_material(state:str,slot:str) -> str {raw(x_files(state,"materials"),slot)}
+priv fn x_card(state:str,e:str) -> str {raw(x_files(state,"cards"),x_id(e))}
+priv fn x_has(input:str,value:str) -> bool {
+    for val in items(input) {if text_of(val)==value {return true}}
+    false
+}
+priv fn x_mask(routes:str) -> u32 {
+    let mask:u32=0
+    for rt in items(routes) {
+        let r=lane(text_of(rt))
+        if r<3 {mask=mask | (1u32<<r)}
+    }
+    mask
+}
+priv fn x_grid(g:str,t:u64) fails { BridgeFault } {
+    for slot in ["k","a","b"] {
+        let key=j(x_peers(g,slot),"publicKeyB64")
+        let bytes=std.enc.base64_decode_vec(key,.Standard) ?? fail .Issue {why:"invalid_invitation"}
+        ensure(bytes.len()==32 && b64(bytes)==key,"invalid_invitation")?
+    }
+    ensure(aimp_attach_grid(g,1,1,t.to_f64())==1,"invalid_invitation")?
+}
+priv fn x_formats(g:str,who:str) -> Vec<str> {
+    let inputs=items(raw(g,"inputs"))
+    let action=aimp_attach_formats(party(who),inputs.len().to_u32())
+    let values:Vec<str>=[]
+    if action==1 {for k in inputs {values.push(text_of(k))}}
+    if action==2 {return ["csv","png"]}
+    values
+}
+priv fn x_material_check(g:str,who:str,data:str) fails { BridgeFault } {
+    let frame=obj(["formats",std.json.encode(x_formats(g,who)),"material",data.clone()])
+    ensure(aimp_exchange_materials(who,frame)==1,"invalid_attachment")?
+}
+priv fn x_eligible(g:str) -> u32 {
+    aimp_attach_edges(x_mask(raw(g,"routes")),bit(j(g,"lan")=="peers"),bit(!items(raw(g,"inputs")).is_empty()))
+}
+priv fn x_bit(e:str) -> u32 {path_bit(lane(j(e,"route")),party(j(e,"from")),party(j(e,"to")))}
+priv fn x_edges(g:str,paths:str="") -> Vec<str> {
+    if !paths.is_empty() {return items(paths)}
+    let links:Vec<str>=[]
+    let mask=x_eligible(g)
+    for kind in items(raw(g,"routes")) {
+        for from in ["k","a","b"] {
+            for to in ["k","a","b"] {
+                let e=x_link(from,to,text_of(kind))
+                if x_bit(e)&mask!=0 {links.push(e)}
+            }
+        }
+    }
+    links
+}
+priv fn x_filter(work:Vec<str>,from:str="",to:str="") -> Vec<str> {
+    let out:Vec<str>=[]
+    for e in work {
+        if (from.is_empty() || j(e,"from")==from) && (to.is_empty() || j(e,"to")==to) {out.push(e.clone())}
+    }
+    out
+}
+priv fn x_work(g:str,paths:str="") -> Vec<str> {
+    let work:Vec<str>=[]
+    for e in x_edges(g,paths) {
+        for kind in x_formats(g,j(e,"from")) {work.push(patch(e,["kind",q(kind)]))}
+    }
+    work
+}
+priv fn x_agree(g:str,me:str,state:str,choices:str,permitted:str) -> str fails { BridgeFault } {
+    let linked:u32=0
+    let all=x_edges(g)
+    for e in all {
+        if (j(e,"from")==me || j(e,"to")==me) && x_has(permitted,j(e,"route")) && !x_card(state,e).is_empty() {
+            linked=linked | x_bit(e)
+        }
+    }
+    ensure(choices.len()<=8192,"invalid_route_plan")?
+    let selected=aimp_attach_agree(choices,x_eligible(g),party(me),x_mask(permitted),linked,bit(j(g,"mode")=="verify"),x_mask(raw(g,"routes")))
+    ensure(selected<0x10000000,nth(["","invalid_route_plan","unauthorized_route","invalid_route_count","requested_route_unavailable"],(selected>>28).to_u64()))?
+    let paths:Vec<str>=[]
+    for e in all {if selected&x_bit(e)!=0 {paths.push(e.clone())}}
+    arr(paths)
+}
+priv fn x_schedule(state:str) -> Vec<str> {x_work(raw(state,"g"),raw(state,"paths"))}
+
+priv fn x_check_card(card:str,e:str,g:str,cert:str) fails { BridgeFault } {
+    let c=file_validate(x_peers(g,j(e,"to")),card)?
+    ensure(file_hash_value(raw(c,"sender"))?==file_hash_value(x_peers(g,j(e,"from")))? &&
+        file_hash_value(raw(c,"receiver"))?==file_hash_value(x_peers(g,j(e,"to")))? && j(c,"cert")==cert &&
+        aimp_attach_card(c,j(e,"route"),1,num(g,"until"))==1,"invalid_card")?
+}
+
+priv fn x_packet(g:str,t:str,p:str,card:str,proof:bool) fails { BridgeFault } {
+    let i=raw(p,"intent")
+    let matched=card.is_empty() || j(i,"card")==file_hash_value(card)?
+    let shape=select_fields(p,"intent,path,messageId")
+    ensure(aimp_attach_manifest(shape,j(t,"route"),j(t,"kind"),bit(matched),num(g,"start"))==1,"invalid_manifest")?
+    if proof {
+        let value=file_validate(x_peers(g,j(t,"to")),raw(p,"receipt"))?
+        ensure(aimp_attach_proof(value,j(i,"id"),file_hash_value(i)?,num(g,"start"),num(i,"expires"),num(g,"until"))==1,"invalid_receipt")?
+    }
+}

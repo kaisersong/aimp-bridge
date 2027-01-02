@@ -1,0 +1,171 @@
+namespace aimp
+
+priv struct DirectFrame {action:str,text:str,body:std.bytes.Bytes}
+priv struct FilePort {socket:u32,route:str,host:str}
+priv struct Probe {target:FileTarget,record:str}
+
+priv fn direct_read(id:u32,remote:str,end:u64,limit:u32) -> DirectFrame needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    let incoming=std.bytes.Bytes.new()
+    let offset:u64=0
+    let total:u64=0
+    let meta:u64=0
+    let action=""
+    let header_limit=if id==1 {steady_ms()+5000} else {end}
+    loop {
+        let remaining=budget_ms(if offset==0 && header_limit<end {header_limit} else {end})?
+        let n=Platform.tls_get(id,remaining)
+        ensure(n!=0,"timeout")?
+        let slice=take_bytes(n,"integrity_failed")?
+        let before=incoming.len()
+        incoming.push_bytes(slice.view_of())
+        if offset==0 {
+            offset=http_boundary(incoming,if before>3 {before-3} else {0})
+            if offset==0 {ensure(incoming.len()<=4096,"integrity_failed")?;continue}
+            ensure(offset<=4096,"integrity_failed")?
+            let text=std.text.from_utf8_slice(incoming.view_range(0,offset)) ?? fail .Issue {why:"integrity_failed"}
+            let lines=text.split("\r\n")
+            let first=lines[0].split(" ")
+            let seen=Set.new<str>()
+            for i in 1..lines.len() {
+                let line=lines[i]
+                if line.is_empty() {continue}
+                let p=std.bytes.find_byte(line,0,line.len(),58)
+                ensure(p>0 && p<line.len() && !line.contains("\0") && !line.contains("\r") && !line.contains("\n"),"integrity_failed")?
+                let name=std.text.ascii_lower_str(line[0..p].clone())
+                for k in 0..p {ensure(std.text.is_ascii_alnum(name.byte(k)) || name.byte(k)==45,"integrity_failed")?}
+                ensure(seen.insert(name.clone()) && !cli_in(name,"transfer-encoding,content-encoding,expect"),"integrity_failed")?
+            }
+            ensure(first.len()>=3 && seen.contains("content-length"),"integrity_failed")?
+            let size=header(text,"content-length")
+            if id==0 {
+                ensure(first[0]=="HTTP/1.1" || first[0]=="HTTP/1.0","integrity_failed")?
+                action=first[1].clone()
+                meta=aimp_file_frame("reply","",size,limit).to_u64()
+            } else {
+                ensure(first.len()==3 && first[2]=="HTTP/1.1","denied")?
+                let verdict=aimp_file_request(aimp_socket_class(remote,ip_family(remote)),first[0],first[1],0)
+                ensure(verdict>0 && verdict<=3,if verdict==5 {"unsupported"} else {"denied"})?
+                action=nth(["","probe","put","status"],verdict.to_u64())
+                meta=aimp_file_frame(action,header(text,"x-aimp-header-bytes"),size,limit).to_u64()
+            }
+            total=std.num.parse_u64(size) ?? fail .Issue {why:"integrity_failed"}
+            ensure(meta!=0 && meta<=total,"integrity_failed")?
+        }
+        if incoming.len()>=offset+total {
+            ensure(incoming.len()==offset+total,"integrity_failed")?
+            let text=std.text.from_utf8_slice(incoming.view_range(offset,offset+meta)) ?? fail .Issue {why:"integrity_failed"}
+            incoming.consume(offset+meta)
+            return DirectFrame {action,text,body:incoming}
+        }
+    }
+}
+
+priv fn direct_write(id:u32,data:[u8],until:u64) needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    let state=Platform.tls_put(id,data,budget_ms(until)?)
+    ensure(state==1,if state==0 {"timeout"} else {"unknown"})?
+}
+
+priv fn tls_failure(result:i64) -> str {
+    let code=if result== -2 {"ECONNREFUSED"} else if result== -3 {"EHOSTUNREACH"} else {""}
+    txt_file_io_error(bit(result<= -5),bit(result== -4 || result== -5),code,"",32)
+}
+
+priv fn direct_exchange(ctx:Files,t:FileTarget,action:str,i:str,data:[u8],until:u64) -> str needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let channel=aimp_file_channel(aimp_socket_class(t.host,ip_family(t.host)),aimp_socket_class(t.source,ip_family(t.source)),
+        bit(ip_family(t.host)==ip_family(t.source)),t.port,bit(t.fp.len()==95))
+    ensure(channel==1,if channel==2 {"identity_mismatch"} else {"unconfigured"})?
+    let request=file_sign(ctx.s,obj(["purpose",q(action),"intent",i.clone()]))?
+    let length=request.len()+data.len()
+    ensure(action!="reply" && aimp_file_frame(action,"${request.len()}","$length",file_bytes())>0,"integrity_failed")?
+    file_live(ctx,num(i,"expires"))?
+    let count=Platform.tls_connect(t.source,t.host,t.port,budget_ms(until)?)
+    if count<0 {fail .Issue {why:tls_failure(count)}}
+    let cert=parse_cert_info(take_text(count,"identity_mismatch")?)?
+    ensure(aimp_file_pinned(bit(cert.fp==t.fp),cert.start.to_f64(),cert.end.to_f64(),now().to_f64())==1,"identity_mismatch")?
+    file_live(ctx,num(i,"expires"))?
+    let server=if ip_family(t.host)==6 {"[${t.host}]"} else {t.host.clone()}
+    let head="POST /aimp-file/v1/$action HTTP/1.1\r\nHost: $server:${t.port}\r\nContent-Type: application/octet-stream\r\nContent-Length: $length\r\nX-Aimp-Header-Bytes: ${request.len()}\r\nConnection: close\r\n\r\n"
+    direct_write(0,head,until)?
+    direct_write(0,request,until)?
+    if !data.is_empty() {direct_write(0,data,until)?}
+    let reply=direct_read(0,"",until,file_bytes())?
+    if reply.action!="200" {fail .Issue {why:txt_file_io_error(3,0,"",reply.text,32)}}
+    checked_json(reply.text,"integrity_failed")?
+}
+
+priv fn request_file(ctx:Files,t:FileTarget,action:str,i:str,data:[u8],until:u64) -> str needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let reply=direct_exchange(ctx,t,action,i,data,until) catch {
+        BridgeFault.Issue {why} => {Platform.tls_close(0);fail .Issue {why:why.clone()}}
+    }
+    Platform.tls_close(0)
+    reply
+}
+
+priv fn probe_address(ctx:Files,c:str,route:str,ip:str,action:str,i:str,end:u64) -> Probe needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Process } fails { BridgeFault } {
+    let target=file_endpoint(c,route,ip)?
+    let reply=request_file(ctx,target,action,i,"",end)?
+    Probe {target,record:reply}
+}
+
+priv fn inspect_transfer(ctx:Files,c:str,route:str,action:str,i:str,timeout:u64) -> Probe needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Process } fails { BridgeFault } {
+    ensure(action=="probe" || action=="status","integrity_failed")?
+    let ips:Vec<str>=if route=="local" {[q("127.0.0.1")]} else {items(raw(c,route))}
+    let end=steady_ms()+timeout
+    let reason=if route=="lan" {"lan_not_found"} else {"peer_not_found"}
+    let seen=Set.new<str>()
+    for n in 0..ips.len() {
+        let ip=text_of(ips[n])
+        if !seen.insert(ip.clone()) {continue}
+        let left=budget_ms(end)?.to_u64()
+        let per=ips.len()-n
+        let slice=steady_ms()+(left+per-1)/per
+        let probe=probe_address(ctx,c,route,ip,action,i,slice) catch {
+            BridgeFault.Issue {why} => {
+                if aimp_file_alternate(why,action)==0 {fail .Issue {why:why.clone()}}
+                reason=why.clone()
+                continue
+            }
+        }
+        let _=budget_ms(end)?
+        return probe
+    }
+    fail .Issue {why:reason}
+}
+
+priv fn tls_answer(code:u32,text:str) needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    let n=text.len()
+    ensure(aimp_file_frame("reply","","$n",file_bytes())>0,"integrity_failed")?
+    let label=if code==200 {"OK"} else {"Forbidden"}
+    let head="HTTP/1.1 $code $label\r\nContent-Type: application/octet-stream\r\nContent-Length: $n\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    direct_write(1,"$head$text",steady_ms()+5000)?
+}
+
+priv fn stop_ports(ports:Vec<FilePort>) needs { Platform } {
+    for port in ports {Platform.tls_close(port.socket)}
+}
+
+priv fn listen_files(ctx:Files,card:str,pem:str,only:str="") -> Vec<FilePort> needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Process } fails { BridgeFault } {
+    let c=transfer_card(ctx,card,"receiver")?
+    let mask=transfer_routes(ctx,j(c,"policy"),only)
+    ensure(mask>0 && mask<=15,"denied")?
+    let current=if mask&6!=0 {listen_ips(mask)?} else {"{}"}
+    let ports:Vec<FilePort>=[]
+    for n in 0..3 {
+        if mask&(1u32<<n.to_u32())==0 {continue}
+        let route=file_route_name(n.to_u32())
+        let hosts:Vec<str>=if n==0 {[q("127.0.0.1")]} else {items(raw(current,route))}
+        for host in hosts {
+            let address=text_of(host)
+            let present=n==0
+            for entry in items(raw(c,route)) {if host==entry {present=true}}
+            if !present {continue}
+            let number=num(c,"port").to_u32()
+            if aimp_file_listen(aimp_socket_class(address,ip_family(address)),number,file_bytes())!=1 {stop_ports(ports);fail .Issue {why:"unconfigured"}}
+            let sock=Platform.tls_listen(address,number,j(c,"cert"),pem)
+            if sock<2 {stop_ports(ports);fail .Issue {why:if sock== -2 {"unconfigured"} else {"unavailable"}}}
+            ports.push(FilePort {socket:sock.to_u32(),host:address.clone(),route:route.clone()})
+        }
+    }
+    ensure(!ports.is_empty(),"unavailable")?
+    ports
+}

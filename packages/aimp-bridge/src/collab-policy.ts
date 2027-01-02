@@ -1,13 +1,17 @@
+import {collaborationEvidence} from "./store.ts";
+import {authorizedReceiver} from "./service-identity.ts";
+import {readPrivateText,privateRecord} from "./private-record.ts";
+import { selectDevice } from "./device-directory.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  MAX_OFFLINE_TTL_MS, parseFederatedAddress, toAimpAgentUri, verifyRelayEnvelope,
+  bloodNumber, bloodReal, documentSnapshot, sameWire, textEnvelope, parseFederatedAddress, verifyRelayEnvelope,
   type RelayEnvelope,
 } from "@aimp-relay/protocol";
 import { resolveRelayUrl, type AimpBridgeClient, type FriendDirectory } from "./client.ts";
 import { confirmLocal } from "./confirm-local.ts";
-import { authorization, RuleBook } from "./rules.ts";
+import { RuleBook } from "./rules.ts";
 import type { ServicePolicy } from "./service.ts";
 
 export type CollabPolicy = {
@@ -19,8 +23,7 @@ type Client = AimpBridgeClient;
 const pathFor = (client:Client) => join(client.store.dataDir,"collab-policy.json");
 const groupPath = (client:Client) => join(client.store.dataDir,"collab-groups.json");
 const digest = (v:unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
-const read = (path:string) => existsSync(path) ? readFileSync(path,"utf8") : "";
-const uid = /^[a-f0-9]{32}$/;
+const read = (path:string) => existsSync(path) ? readPrivateText(path,"invalid_local_record") : "";
 
 // Hash only the local authorization and its dependencies. No pairing codes,
 // service paths, signing keys or webhook secrets are copied to the grant.
@@ -29,20 +32,19 @@ function localState(client:Client, coordinator:string, peer:string, keyword?:str
   const config=store.requireConfig();
   const self=parseFederatedAddress(config.address);
   const members=[coordinator,peer].map(parseFederatedAddress);
-  if (self.handle!==config.handle || self.normalized!==config.address || !config.deviceId || !config.relayUrl ||
-      members.some((m,i)=>m.domain!==self.domain || m.normalized!==[coordinator,peer][i]) ||
-      new Set([self.handle,...members.map(m=>m.handle)]).size!==3 ||
+  if (!config.deviceId || !config.relayUrl || !memberSet(config,coordinator,peer) ||
       resolveRelayUrl(undefined,config.relayUrl)!==resolveRelayUrl(config.relayUrl)) return;
-  const service:ServicePolicy=JSON.parse(read(join(store.dataDir,"service.json"))||"null");
+  const service:ServicePolicy=privateRecord(read(join(store.dataDir,"service.json"))||"null","invalid_service_policy");
   const now=Date.now();
-  if (!service?.revision || !service.dist || service.disabled || service.address!==config.address ||
+  if (!service?.revision || !service.dist || service.disabled || !authorizedReceiver(client,service,config) ||
       !(Date.parse(service.since)<=now && now<Date.parse(service.until))) return;
   const rules=new RuleBook(store.dataDir,service,config).read();
-  if (keyword!==undefined && (typeof keyword!=="string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(keyword))) return;
   const selected=members.map(m=>rules.find(r=>r.from===m.normalized));
   const links=selected.map(r=>r?.ownerLink);
-  if (!selected.every((r,i)=>r?.enabled && r.target==="xiaok" && r.keyword===(i===0 ? keyword : undefined) && r.since<=now &&
-        r.ownerLink && uid.test(r.ownerLink)) || links[0]===links[1]) return;
+  const shape=selected.map(rule=>rule?{
+    enabled:rule.enabled,target:rule.target,ownerLink:rule.ownerLink,keyword:rule.keyword,since:rule.since,
+  }:null);
+  if(!bloodNumber("collab_rules",JSON.stringify({a:shape[0],b:shape[1],keyword}),BigInt(now)))return;
   const fingerprint=store.requireKeyPair().keyFingerprint;
   if (!fingerprint) return;
   const local=digest([config.relayUrl,config.deviceId,config.address,fingerprint,service,selected]);
@@ -53,27 +55,15 @@ function localState(client:Client, coordinator:string, peer:string, keyword?:str
 type Local = NonNullable<ReturnType<typeof localState>>;
 
 type GroupIdentity=Pick<Local,"config"|"fingerprint"|"members"|"self">;
-function eligible(directory:FriendDirectory, state:GroupIdentity, links:Local["links"]) {
-  return state.members.every((member,index)=>{
-    const matches=directory.friends.filter(f=>f.handle===member.handle);
-    const friend=matches[0], link=friend?.owner_link;
-    if (matches.length!==1 || friend?.status!=="active" || !link || link.status!=="active" || link.expires_at!==null ||
-        ![member.handle,state.self.handle].includes(link.requester) || link.id!==links[index]) return false;
-    const inbound=friend.my_exposed_agents?.filter(a=>a.address===state.config.address);
-    const outbound=friend.peer_exposed_agents?.filter(a=>a.address===member.normalized);
-    return inbound?.length===1 && inbound[0]?.agent_id===state.self.agentName &&
-      outbound?.length===1 && outbound[0]?.agent_id===member.agentName && outbound[0].owner_handle===member.handle &&
-      authorization(directory,state.config.address,member.normalized)?.ownerLink===link.id;
-  });
+function memberSet(config:GroupIdentity["config"],a:string,b:string) {
+  const {address:self,handle,agentName}=config;
+  return bloodNumber("collab_members",JSON.stringify({self,a,b,handle,agentName}))===1;
 }
 
-function activeKey(device:Device, address:string) {
-  const row=device as Device & {status?:string; revoked_at?:string; address?:string};
-  if (!row.device_id || (row.status!==undefined && row.status!=="active") || row.revoked_at!=null ||
-      (row.address!==undefined && row.address!==address)) return false;
-  const key=Buffer.from(row.public_key_b64,"base64");
-  return key.length===32 && key.toString("base64")===row.public_key_b64 &&
-    "SHA256:"+createHash("sha256").update(key).digest("base64")===row.key_fingerprint;
+function eligible(directory:FriendDirectory,state:GroupIdentity,links:Local["links"]) {
+  const [a,b]=state.members.map(m=>m.normalized);
+  const [left,right]=links;
+  return bloodNumber("collab_links",JSON.stringify({self:state.config.address,a,b,left,right,friends:directory.friends}))===1;
 }
 
 async function participants(client:Client, state:GroupIdentity & {links?:Local["links"]}) {
@@ -84,19 +74,14 @@ async function participants(client:Client, state:GroupIdentity & {links?:Local["
     Promise.all(members.map(m=>client.resolveAddress(m.normalized,config.relayUrl))),
   ]);
   const links=state.links ?? members.map(m=>directory.friends.find(f=>f.handle===m.handle)?.owner_link?.id);
-  if (links.length!==2 || links[0]===links[1] || !links.every(key=>typeof key==="string" && uid.test(key)) ||
-      !eligible(directory,state,links)) return;
+  if (!eligible(directory,state,links))return;
   const pins=client.store.loadPins();
   const devices=new Map<string,Device>();
   for (const [i,record] of records.entries()) {
     const address=members[i]!.normalized;
-    if (record.address!==address || record.aimp_uri!==toAimpAgentUri(address)) return;
-    const pin=pins[address];
-    // Never choose an arbitrary key for a multi-device address.
-    const candidates=record.devices.filter(d=>activeKey(d,address) && (!pin ||
-      (pin.address===address && pin.publicKeyB64===d.public_key_b64 && pin.keyFingerprint===d.key_fingerprint)));
-    if (candidates.length!==1) return;
-    devices.set(address,candidates[0]!);
+    const device=selectDevice(record,address,{action:"participant",pin:pins[address]});
+    if (!device) return;
+    devices.set(address,device);
   }
   const binding=digest([...devices].map(([address,d])=>[address,d.device_id,d.key_fingerprint]));
   return {binding,devices,links};
@@ -109,10 +94,7 @@ export async function coordinatorBinding(client:Client, a:string, b:string) {
   const fingerprint=client.store.requireKeyPair().keyFingerprint;
   const self=parseFederatedAddress(config.address);
   const members=[a,b].map(parseFederatedAddress);
-  if (!fingerprint || !config.deviceId || !config.relayUrl || self.handle!==config.handle ||
-      self.agentName!==config.agentName || self.normalized!==config.address ||
-      members.some((m,i)=>m.domain!==self.domain || m.normalized!==[a,b][i]) ||
-      new Set([self.handle,...members.map(m=>m.handle)]).size!==3 ||
+  if (!fingerprint || !config.deviceId || !config.relayUrl || !memberSet(config,a,b) ||
       resolveRelayUrl(undefined,config.relayUrl)!==resolveRelayUrl(config.relayUrl)) return;
   const live=await participants(client,{config,fingerprint,self,members});
   if (!live || digest(config)!==digest(client.store.requireConfig()) ||
@@ -122,19 +104,17 @@ export async function coordinatorBinding(client:Client, a:string, b:string) {
 
 function readGroups(raw:string):Grant[] {
   if (!raw) return [];
-  const grants:Grant[]=JSON.parse(raw);
-  if (!Array.isArray(grants) || grants.length>32 ||
-      grants.some(g=>!g || typeof g.keyword!=="string" || !g.keyword || !uid.test(g.id)) ||
-      new Set(grants.map(g=>JSON.stringify([g.coordinator,g.peer]))).size!==grants.length) throw Error("invalid group registry");
+  const grants:Grant[]=privateRecord(raw);
+  if (!bloodNumber("collab_registry",JSON.stringify({entries:grants}))) throw Error("invalid group registry");
   return grants;
 }
 
 function unpack(client:Client, grant:Grant) {
   const {id,target,coordinator,peer,since,until,keyword}=grant;
-  if (typeof id!=="string" || !uid.test(id) || target!=="xiaok" ||
-      !Number.isSafeInteger(since) || !(since<=Date.now() && Date.now()<until)) return;
   const state=localState(client,coordinator,peer,keyword);
-  if (!state || state.local!==grant.local || state.until!==until || since<state.since) return;
+  if (!state) return;
+  const current={local:state.local,since:state.since,until:state.until};
+  if (!bloodNumber("collab_grant",JSON.stringify({grant,current}),BigInt(Date.now()))) return;
   return {grant,state,policy:{id,target,coordinator,peer,since,until,...(keyword?{keyword}:{})}};
 }
 
@@ -143,7 +123,7 @@ function readGrant(client:Client, coordinator?:string, peer?:string) {
   try {
     const raw=read(pathFor(client));
     if (raw) {
-      const grant:Grant=JSON.parse(raw);
+      const grant:Grant=privateRecord(raw);
       if (grant.keyword===undefined && (!coordinator || (grant.coordinator===coordinator && grant.peer===peer))) {
         const legacy=unpack(client,grant);
         if (legacy) return legacy;
@@ -154,6 +134,13 @@ function readGrant(client:Client, coordinator?:string, peer?:string) {
     const grant=readGroups(read(groupPath(client))).find(g=>g.coordinator===coordinator && g.peer===peer);
     if (grant) return unpack(client,grant);
   } catch { /* Fail closed */ }
+}
+
+// A grant may be replaced during an awaited directory or signature read.
+// Check the entire original snapshot, including device and owner bindings.
+function stillGranted(client:Client, expected:Grant) {
+  const current=readGrant(client,expected.coordinator,expected.peer)?.grant;
+  return !!current && digest(current)===digest(expected);
 }
 
 // The idle poll path does no network I/O. It never confers authority to act.
@@ -172,18 +159,11 @@ export function readCollabPolicies(client:Client):CollabPolicy[] {
   return active;
 }
 
-function inScope(e:RelayEnvelope, grant:Grant, self:string, now:number) {
-  const p=e.payload;
-  if (e.to!==self || (e.from!==grant.coordinator && e.from!==grant.peer) ||
-      !p || p.aimp!=="1.0" || p.source_level!=="peer" || !["propose","deliver"].includes(p.act) ||
-      Object.keys(p).sort().join(",")!=="act,aimp,body,from,id,source_level,thread_id,to,ts" ||
-      p.from!==toAimpAgentUri(e.from) || !Array.isArray(p.to) || p.to.length!==1 || p.to[0]!==toAimpAgentUri(self) ||
-      typeof p.body!=="string" || !p.body.trim() || p.body.length>4000 ||
-      typeof p.id!=="string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(p.id) ||
-      typeof p.thread_id!=="string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(p.thread_id)) return false;
-  const sent=Date.parse(e.sent_at), created=Date.parse(p.ts), expires=Date.parse(e.expires_at);
-  return grant.since<=created && created<=sent && sent-created<=300000 && sent<=now &&
-    now<expires && expires-sent<=MAX_OFFLINE_TTL_MS;
+export function inCollabScope(e:RelayEnvelope, grant:CollabPolicy, self:string, now:number) {
+  if (!textEnvelope(e,"collab"))return false;
+  return bloodNumber("collab_window",Number(e.to===self),Number(e.from===grant.coordinator || e.from===grant.peer),
+    bloodReal(grant.since),bloodReal(Date.parse(e.payload.ts)),bloodReal(Date.parse(e.sent_at)),
+    bloodReal(now),bloodReal(Date.parse(e.expires_at)),bloodReal(grant.until))===1;
 }
 
 // The collaboration engine additionally validates its own framing, role,
@@ -193,24 +173,31 @@ export async function authorizeCollab(client:Client, coordinator:string, peer:st
   if (!data || data.grant.coordinator!==coordinator || data.grant.peer!==peer) return;
   const {grant,state,policy}=data;
   const self=state.config.address;
-  if (e && !inScope(e,grant,self,Date.now())) return;
+  const source=e;
+  if (e!==undefined) {
+    try { e=documentSnapshot(e); } catch { return; }
+    if (!e || !inCollabScope(e,grant,self,Date.now())) return;
+  }
+  const wire=JSON.stringify(e);
+  const unchanged=()=>source===undefined || sameWire(source,wire);
   const live=await participants(client,state);
-  if (!live || grant.participants!==live.binding) return;
+  if (!live || grant.participants!==live.binding || !unchanged()) return;
   if (e) {
     const signer=live.devices.get(e.from);
     if (!signer || e.sender_key_id!==signer.key_fingerprint ||
         !(await verifyRelayEnvelope(e,signer.public_key_b64,{isRelayReplay:true})).ok) return;
-    if (readGrant(client,coordinator,peer)?.grant.id!==grant.id || !inScope(e,grant,self,Date.now())) return;
-    // Group frames share one evidence namespace even though ordinary letters only
-    // deduplicate within a sender. A peer cannot reuse the coordinator's evidence ID.
-    if (client.store.loadInbox().some(({outer})=>outer.to===self && outer.from!==e.from &&
-        (outer.from===coordinator || outer.from===peer) && outer.payload.id===e.payload.id)) return;
-    await client.processInboundEnvelope(e,true,state.config.relayUrl);
-    // A colliding nonce or event ID alone never proves that this message was saved.
-    if (!client.store.loadInbox().some(({outer:m})=>m.id===e.id && m.from===e.from && m.to===e.to &&
-        m.sig===e.sig && m.payload_hash===e.payload_hash) || !inScope(e,grant,self,Date.now())) return;
+    if (!unchanged() || !stillGranted(client,grant) || !inCollabScope(e,grant,self,Date.now())) return;
+    const scope={coordinator,peer,since:grant.since,until:grant.until};
+    if (!collaborationEvidence(client.store.loadInbox(),e,scope,false)) return;
+    try {
+      await client.processInboundEnvelope(e,true,state.config.relayUrl,scope);
+    } catch (error) {
+      if (error instanceof Error && error.message==="collab_evidence_conflict") return;
+      throw error;
+    }
+    if (!unchanged() || !collaborationEvidence(client.store.loadInbox(),e,scope,true)) return;
   }
-  return readGrant(client,coordinator,peer)?.grant.id===grant.id ? policy : undefined;
+  return stillGranted(client,grant) ? policy : undefined;
 }
 
 const usage="collab status | enable --coordinator ADDRESS --peer ADDRESS | disable | list | add --coordinator ADDRESS --peer ADDRESS --keyword TAG | remove --coordinator ADDRESS --peer ADDRESS";
@@ -218,13 +205,10 @@ const failure="请确认两个本人账号均已关联、双向 L3、设备密�
 
 export async function collab(client:Client, args:string[], flags:Record<string,string>, confirm=confirmLocal(flags)) {
   const [action="status"]=args;
-  if (["add","remove","list"].includes(action)) {
-    if (args.length>1) throw Error(usage);
-    return editGroup(client,action,flags,confirm);
-  }
-  const options=["data-dir","confirm-stdin",...(action==="enable"?["coordinator","peer"]:[])];
-  if (args.length>1 || !["enable","disable","status"].includes(action) ||
-      Object.keys(flags).some(k=>!options.includes(k))) throw Error(usage);
+  const names=Object.fromEntries(Object.entries(flags).map(([name,value])=>[name,!!value]));
+  const command=bloodNumber("collab_command",JSON.stringify({action,flags:names}),args.length);
+  if (!command) throw Error(usage);
+  if (command>=4) return editGroup(client,action,flags,confirm);
   const path=pathFor(client), before=read(path);
   if (action==="status") {
     const policy=readCollabPolicy(client);
@@ -234,8 +218,7 @@ export async function collab(client:Client, args:string[], flags:Record<string,s
   }
   let grant:Grant|undefined;
   if (action==="enable") {
-    const {coordinator,peer}=flags;
-    if (!coordinator || !peer) throw Error(usage);
+    const coordinator=flags.coordinator!, peer=flags.peer!;
     const initial=localState(client,coordinator,peer);
     if (!initial) throw Error(failure);
     const first=await participants(client,initial);
@@ -264,8 +247,6 @@ export async function collab(client:Client, args:string[], flags:Record<string,s
 }
 
 async function editGroup(client:Client, action:string, flags:Record<string,string>, confirm:ReturnType<typeof confirmLocal>) {
-  const allowed=["data-dir","confirm-stdin",...(action==="list"?[]:["coordinator","peer"]),...(action==="add"?["keyword"]:[])];
-  if (Object.keys(flags).some(k=>!allowed.includes(k))) throw Error(usage);
   const path=groupPath(client), before=read(path), groups=readGroups(before);
   if (action==="list") {
     const rows=[];
@@ -276,15 +257,15 @@ async function editGroup(client:Client, action:string, flags:Record<string,strin
     console.log(JSON.stringify({groups:rows}));
     return;
   }
-  const {coordinator,peer,keyword}=flags;
-  if (!coordinator || !peer || (action==="add" && !keyword)) throw Error(usage);
+  const coordinator=flags.coordinator!, peer=flags.peer!, keyword=flags.keyword;
   const existing=groups.find(g=>g.coordinator===coordinator && g.peer===peer);
   const next=groups.filter(g=>g!==existing);
+  const change=bloodNumber("collab_change",Number(action==="remove"),Number(!!existing),groups.length);
   if (action==="remove") {
-    if (!existing) throw Error("协作组不存在");
+    if (change!==1) throw Error("协作组不存在");
     await confirm(action,"仅移除这组协作授权，保留单独的自动处理规则。\n"+JSON.stringify({coordinator,peer}));
   } else {
-    if (existing || groups.length>=32) throw Error("协作组已存在或达到上限，替换前请先确认移除旧组");
+    if (change!==2) throw Error("协作组已存在或达到上限，替换前请先确认移除旧组");
     const initial=localState(client,coordinator,peer,keyword);
     const first=initial && await participants(client,initial);
     if (!first || !initial) throw Error("请检查本人关联、双向 L3、协调人收件关键词与伙伴的无关键词规则");
@@ -312,6 +293,6 @@ export async function attachmentMembers(client:Client, coordinator:string, peer:
   if(!data||data.policy.keyword||data.policy.coordinator!==coordinator||data.policy.peer!==peer)return;
   const live=await participants(client,data.state);
   if(!live||live.binding!==data.grant.participants||
-      readGrant(client,coordinator,peer)?.grant.id!==data.grant.id)return;
+      !stillGranted(client,data.grant))return;
   return {policy:data.policy,devices:live.devices};
 }

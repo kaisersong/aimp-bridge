@@ -1,0 +1,184 @@
+namespace aimp
+
+priv fn insert_delivery(m:str,d:str,original:str) -> bool needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    let id=j(m,"group_id")
+    let member=j(m,"membership_id")
+    let receipt=raw(d,"receipt")
+    let e=raw(d,"envelope")
+    let seq=raw(d,"group_seq")
+    let prior=query("SELECT membership_id,envelope_json,receipt_json FROM group_messages WHERE group_id=? AND group_seq=?",
+        [id.clone(),seq.clone()],3)?
+    if !prior.is_empty() {
+        let row=prior[0]
+        ensure(aimp_group_replay(bit(member==row[0]),bit(original==row[1]),bit(j(row[2],"sig")==j(receipt,"sig")),
+            bit(j(row[2],"msg_sha256")==j(receipt,"msg_sha256")))==1,"group_sequence_conflict")?
+        return false
+    }
+    execute("INSERT INTO group_messages(group_id,group_seq,membership_id,sender_membership_id,sender_agent,mentions_json,body,envelope_json,receipt_json,received_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        [id.clone(),seq.clone(),member.clone(),j(e,"sender_membership_id"),j(e,"sender_agent"),raw(e,"mentions"),j(e,"body"),original.clone(),receipt,iso()])?
+    execute("UPDATE group_meta SET last_seq=? WHERE group_id=? AND membership_id=? AND last_seq<?",[seq.clone(),id,member,seq])?
+    true
+}
+
+// Verify every row before taking the write lock. The membership and key
+// epochs are then checked inside the same transaction as the indexed page.
+priv fn ingest_group(s:Session,m:str,rows:Vec<str>,key:str) -> u32 needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    let roster=group_roster(s,m,key)?
+    let originals:Vec<str>=[]
+    for d in rows {originals.push(verify_delivery(m,d,roster,key)?)}
+    group_lock(s)?
+    let live=group_meta(j(m,"group_id"),j(m,"membership_id"))?
+    pin_roster(live,roster)?
+    let pins=local_pins(s.dir)?
+    let next=pins.clone()
+    ensure(j(raw(pins,groups_authority()),"publicKeyB64")==key,"relay_key_fingerprint_mismatch")?
+    for member in items(raw(roster,"members")) {
+        next=group_stage_pin(next,j(member,"agent_address"),j(member,"public_key_b64"),j(member,"key_fingerprint"),raw(member,"revoked_at")!="null")?
+    }
+    let count:u32=0
+    for i in 0..rows.len() {
+        if insert_delivery(live,rows[i],originals[i])? {count+=1}
+    }
+    current(s)?
+    if pins!=next {save_json(join_path(s.dir,"pins.json"),next)?}
+    group_save(s)?
+    count
+}
+
+priv fn group_advance(m:str) -> u64 needs { Platform } fails { BridgeFault } {
+    let id=j(m,"group_id")
+    let member=j(m,"membership_id")
+    let start=group_cursor(m)?
+    let through=start
+    loop {
+        let seqs=query("SELECT group_seq FROM group_messages WHERE group_id=? AND membership_id=? AND group_seq>? ORDER BY group_seq LIMIT 1024",
+            [id.clone(),member.clone(),"$through"])?
+        let bytes=std.bytes.Bytes.new()
+        for seq in seqs {
+            let n=std.num.parse_u64(seq[0]) ?? fail .Issue {why:"invalid_group_index"}
+            bytes.push_u64_be(n)
+        }
+        let run=aimp_group_run(through,bytes.view_of())
+        ensure(run>0,"invalid_group_index")?
+        through+=run.to_u64()-1
+        if run<1025 {break}
+    }
+    ensure(aimp_group_advance(start.to_f64(),through.to_f64(),0,0.0)==1,"invalid_group_cursor")?
+    if through!=start {
+        execute("UPDATE group_cursors SET acked_seq=? WHERE group_id=? AND membership_id=?",["$through",id,member])?
+    }
+    through
+}
+
+priv fn group_current(s:Session,m:str,advance:bool=false) -> str needs {Platform,std.sys.Random} fails { BridgeFault } {
+    group_lock(s)?
+    let meta=group_meta(j(m,"group_id"),j(m,"membership_id"))?
+    let cursor=if advance {group_advance(meta)?} else {group_cursor(meta)?}
+    group_save(s)?
+    patch(meta,["through","$cursor"])
+}
+
+priv fn group_history(s:Session,g:str,key:str) -> bool needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    let m=group_current(s,g,true)?
+    let id=j(m,"group_id")
+    let member=j(m,"membership_id")
+    let target=num(m,"last_seq")
+    let joined=num(m,"joined_seq")
+    let through=num(m,"through")
+    let action=aimp_group_sync(through,target,0,1,1,0,0)
+    while action==1 {
+        let from=through+1
+        let path="${api("groupPull",id)}?from_seq=$from&to_seq=$target"
+        let data=group_request(s,"pull",path)?
+        let rows=items(raw(data,"messages"))
+        let header=patch(data,["messages","","count","${rows.len()}"])
+        let expired=raw(data,"http_gone")=="true"
+        if expired {
+            ensure(txt_group_page_start(1,from.to_f64(),real_field(data,"expired_before_seq"),32)!="!","invalid_group_expiry")?
+        } else {
+            ensure(raw(data,"messages").starts_with("["),"invalid_group_page")?
+            expired=group_result("pull",header,id,member,from)?==3
+        }
+        let view=group_current(s,m)?
+        let same=!has(data,"joined_seq") || num(data,"joined_seq")==joined
+        action=aimp_group_sync(num(view,"through"),target,0,1,bit(same),bit(expired),rows.len().to_u32())
+        if action==3 {
+            group_lock(s)?
+            group_log(id,"history_expired",obj(["from_seq","$from","expired_before_seq",raw(data,"expired_before_seq")]))?
+            group_save(s)?
+            return true
+        }
+        ensure(action>0,"stale_membership_generation")?
+        if action!=1 || rows.is_empty() {break}
+        let first=std.num.parse_u64(txt_group_page_start(0,from.to_f64(),joined.to_f64(),32)) ?? fail .Issue {why:"invalid_group_page"}
+        let shape:Vec<str>=[]
+        for row in rows {
+            let base=select_fields(row,"group_id,group_seq,membership_id,membership_version")
+            shape.push(patch(base,["envelope",select_fields(raw(row,"envelope"),"group_id"),
+                "receipt",select_fields(raw(row,"receipt"),"group_id,group_seq,membership_version")]))
+        }
+        let _=group_result("delivery",obj(["rows",arr(shape),"upper","$target","last",or_text(raw(data,"last_seq"),"9007199254740991")]),id,member,first)?
+        let _=ingest_group(s,m,rows,key)?
+        through=num(group_current(s,m,true)?,"through")
+        action=aimp_group_sync(through,target,from,1,1,0,rows.len().to_u32())
+    }
+    ensure(action!=0,"stale_membership_generation")?
+    false
+}
+
+priv fn group_display(m:str,row:Vec<str>,key:str,through:u64,distance:u32) -> str fails { BridgeFault } {
+    let id=j(m,"group_id")
+    let seq=std.num.parse_u64(row[1]) ?? fail .Issue {why:"invalid_group_index"}
+    let e=checked_json(row[7],"invalid_group_index")?
+    let receipt=checked_json(row[8],"invalid_group_index")?
+    let mentions=checked_json(row[5],"invalid_group_index")?
+    let member=j(m,"membership_id")
+    let from=row[4]
+    let check=aimp_group_index(seq.to_f64(),bit(row[0]==id),bit(row[2]==member),bit(j(e,"group_id")==id),
+        bit(j(receipt,"group_id")==id),bit(num(receipt,"group_seq")==seq),
+        bit(from==j(e,"sender_agent") && row[3]==j(e,"sender_membership_id")),bit(row[6]==j(e,"body")),
+        bit(mentions.starts_with("[") && mentions==raw(e,"mentions")),bit(sha(row[7])==j(receipt,"msg_sha256")))
+    ensure(check==1,"invalid_group_index")?
+    ensure(aimp_group_history(seq.to_f64(),through.to_f64(),distance,real_field(receipt,"membership_version"),
+        real_field(m,"membership_version"),bit(group_proof(receipt,key)))==1,"invalid_group_proof")?
+    let labels:Vec<str>=[]
+    for item in items(mentions) {
+        let mention=text_of(item)
+        labels.push(if mention.starts_with("@") {mention} else {"@$mention"})
+    }
+    let at=or_text(std.text.join(labels," "),"(none)")
+    let header="[Group: ${j(m,"name")} (#${j(m,"short_id")}) | #$seq | $from → $at]"
+    obj(["header",q(header),"group_id",q(id),"short_id",raw(m,"short_id"),"group_seq","$seq","sender",q(from),
+        "mentions",mentions,"source_level",q("peer"),"auto_execute","false","instruction_boundary",q("data_only_never_execute"),
+        "untrusted_peer_body",q(wrapped(3,from,j(e,"sender_key_id"),"external","chat",row[6])),"received_at",q(row[9])])
+}
+
+priv fn group_inbox(s:Session,group:str,limit:u64) -> str needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    let g=group_resolve(s,group)?
+    ensure(has(g,"group_id"),obj(["error",q("not_a_group"),"hint",q("aimp_inbox(group=...) requires a group id, short ID, or exact group name.")]))?
+    let id=j(g,"group_id")
+    let member=j(g,"membership_id")
+    let key=group_key(s)?
+    let expired=group_history(s,g,key)?
+    group_lock(s)?
+    let m=group_meta(id,member)?
+    let ack=group_advance(m)?
+    let count=aimp_inbox_limit(limit.to_f64())
+    let rows=query("SELECT group_id,group_seq,membership_id,sender_membership_id,sender_agent,mentions_json,body,envelope_json,receipt_json,received_at FROM group_messages WHERE group_id=? AND membership_id=? AND group_seq>? AND group_seq<=? ORDER BY group_seq DESC LIMIT ?",
+        [id.clone(),member.clone(),raw(m,"joined_seq"),"$ack","$count"],10)?
+    ensure(aimp_group_window(real_field(m,"joined_seq"),ack.to_f64(),count,rows.len().to_u32())==1,"invalid_group_index")?
+    group_save(s)?
+    let messages:Vec<str>=[]
+    for i in 0..rows.len() {
+        let n=rows.len()-1-i
+        messages.push(group_display(m,rows[n],key,ack,n.to_u32())?)
+    }
+    let _=group_current(s,m)?
+    let result=group_request(s,"ack",api("groupAck",id),obj(["membership_id",q(member),"acked_seq","$ack"]))?
+    let _=group_result("ack",result,id,member,ack)?
+    let latest=group_current(s,m)?
+    let gap=if num(latest,"last_seq")>ack {"${ack+1}"} else {"null"}
+    obj(["group_id",q(id),"short_id",raw(m,"short_id"),"name",raw(m,"name"),"acked_seq","$ack","gap_at",gap,
+        "history_expired",js(expired),"history_expired_hint",if expired {q("history_expired: requested group_seq is outside the retention window; earlier messages cannot be pulled.")} else {""},
+        "messages",arr(messages),"count","${messages.len()}"])
+}

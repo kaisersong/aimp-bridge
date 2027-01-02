@@ -1,0 +1,190 @@
+namespace aimp
+
+extern service Platform {
+    fn category(cp:u32) -> u32 = "ab_category"
+    fn entries(path:[u8]) -> i64 = "ab_entries"
+    fn ip(address:[u8]) -> i64 = "ab_ip"
+    fn interfaces() -> i64 = "ab_interfaces"
+    fn best_route(address:[u8]) -> i64 = "ab_best_route"
+    fn tls_close(id:u32) = "ab_tls_close"
+    fn tls_listen(host:[u8],port:u32,pem:[u8],key:[u8]) -> i32 = "ab_tls_listen"
+    fn tls_accept(listener:u32,ms:u32) -> i64 = "ab_tls_accept"
+    fn tls_connect(source:[u8],peer:[u8],port:u32,ms:u32) -> i64 = "ab_tls_connect"
+    fn tls_get(id:u32,ms:u32) -> i64 = "ab_tls_get"
+    fn tls_put(id:u32,data:[u8],ms:u32) -> i32 = "ab_tls_put"
+    fn cert(pem:[u8],private_key:u32) -> i64 = "ab_cert"
+    fn oaep(decrypt:u32,pem:[u8],data:[u8]) -> i64 = "ab_rsa_oaep"
+    fn issue(subject:[u8],bits:u32,ttl:u32) -> i64 = "ab_issue"
+    fn nfkc(input:[u8]) -> i64 = "ab_nfkc"
+    fn absolute(path:[u8]) -> i64 = "ab_absolute"
+    fn hold() -> i32 = "ab_hold"
+    fn release() = "ab_release"
+    fn owned(path:[u8],folder:u32) -> u32 = "ab_private"
+    fn terminal() -> u32 = "ab_terminal"
+    fn tty() -> u32 = "ab_tty"
+    fn uid() -> u32 = "ab_uid"
+    fn username() -> i64 = "ab_username"
+    fn rmdir(path:[u8]) -> i32 = "ab_rmdir"
+    fn executable(path:[u8]) -> i32 = "ab_executable"
+    fn size(path:[u8]) -> i64 = "ab_size"
+    fn rename(path:[u8],to:[u8]) -> i32 = "ab_move"
+    fn append(path:[u8],data:[u8]) -> i32 = "ab_append"
+    fn tcp_connected(id:u32) -> u32 = "ab_connected"
+    fn tcp_listen(host:u32,port:u32) -> i32 = "ab_listen"
+    fn tcp_accept(ms:u32) -> i32 = "ab_accept"
+    fn tcp_read(id:u32,ms:u32) -> i64 = "ab_socket_read"
+    fn tcp_write(id:u32,bytes:[u8],ms:u32) -> i32 = "ab_socket_write"
+    fn tcp_close(id:u32) = "ab_hangup"
+    fn tcp_stop() = "ab_unbind"
+    fn dial(url:[u8],proxy:[u8],timeout:u32) -> i32 = "ab_dial"
+    fn receive(timeout:u32) -> i64 = "ab_recv"
+    fn transmit(data:[u8],timeout:u32) -> i32 = "ab_send"
+    fn disconnect() = "ab_disconnect"
+    fn pid() -> u32 = "ab_pid"
+    fn kind(path:[u8]) -> i32 = "ab_kind"
+    fn line(limit:u32,secret:u32,timeout:u32) -> i64 = "ab_line"
+    fn lookup(host:[u8]) -> i64 = "ab_lookup"
+    fn http(url:[u8],method:[u8],headers:[u8],body:[u8],proxy:[u8],timeout:u32,limit:u32,pin:[u8]) -> i32 = "ab_http"
+    fn length() -> i64 = "ab_length"
+    fn headers() -> i64 = "ab_headers"
+    fn alive(pid:u32) -> u32 = "ab_alive"
+    fn path() -> i64 = "ab_path"
+    fn take(mut buf:[u8]) -> i32 = "ab_take"
+    fn mkdir(path:[u8]) -> i32 = "ab_mkdir"
+    fn read(path:[u8],limit:u64) -> i64 = "ab_read"
+    fn save(path:[u8],temp:[u8],data:[u8],exclusive:u32) -> i32 = "ab_save"
+    fn remove(path:[u8]) -> i32 = "ab_unlink"
+    fn open(path:[u8],ro:u32) -> i32 = "ab_open"
+    fn close() = "ab_close"
+    fn prepare(sql:[u8]) -> i32 = "ab_prepare"
+    fn bind(idx:u32,value:[u8]) -> i32 = "ab_bind"
+    fn step() -> i32 = "ab_step"
+    fn col(index:u32) -> i64 = "ab_col"
+    fn changes() -> u32 = "ab_changes"
+    fn finish() = "ab_finish"
+}
+
+priv fn take_bytes(n:i64,why:str="local_io_failed") -> std.bytes.Bytes needs { Platform } fails { BridgeFault } {
+    if n<0 || n>536870912 {fail .Issue {why:why.clone()}}
+    let bytes=std.bytes.Bytes.zeroed(n.to_u64())
+    let dst=bytes.slice_mut(0,n.to_u64())
+    ensure(Platform.take(mut dst)==1,why)?
+    bytes
+}
+
+priv fn take_text(n:i64,why:str="local_io_failed") -> str needs { Platform } fails { BridgeFault } {
+    let bytes=take_bytes(n,why)?
+    bytes.to_str() ?? fail .Issue {why:why.clone()}
+}
+
+priv fn join_path(root:str,file:str) -> str {
+    std.path.join_in(os_paths(),root,file)
+}
+
+priv fn mkdirs(path:str,depth:u32=0) needs { Platform } fails { BridgeFault } {
+    if Platform.mkdir(path)==1 {return}
+    ensure(depth<64 && !path.is_empty(),"directory_unavailable")?
+    let parent=std.path.parent_in(os_paths(),path) ?? fail .Issue {why:"directory_unavailable"}
+    ensure(parent!=path && !parent.is_empty(),"directory_unavailable")?
+    mkdirs(parent,depth+1)?
+    ensure(Platform.mkdir(path)==1,"directory_unavailable")?
+}
+
+priv fn read_text(path:str,otherwise:str="",limit:u64=1048576) -> str needs { Platform } fails { BridgeFault } {
+    let n=Platform.read(path,limit)
+    if n == -2 {return otherwise.clone()}
+    take_text(n,"invalid_local_record")?
+}
+
+priv fn record(path:str,otherwise:str="",limit:u64=1048576) -> str needs { Platform } fails { BridgeFault } {
+    let n=Platform.read(path,limit)
+    if n == -2 {return otherwise.clone()}
+    checked_json(take_text(n,"invalid_local_record")?)?
+}
+
+priv fn save_bytes(path:str,data:[u8],exclusive:bool=false) needs {Platform,std.sys.Random} fails { BridgeFault } {
+    let id=random_hex(16)?
+    ensure(Platform.save(path,"$path.$id.tmp",data,bit(exclusive))==1,"atomic_write_failed")?
+}
+
+priv fn save_json(path:str,data:str,exclusive:bool=false) needs {Platform,std.sys.Random} fails { BridgeFault } {
+    ensure(!data.is_empty(),"invalid_local_record")?
+    save_bytes(path,"$data\n",exclusive)?
+}
+
+priv fn database(path:str,readonly:bool=false) needs { Platform } fails { BridgeFault } {
+    ensure(Platform.open(path,bit(readonly))==1,"database_unavailable")?
+}
+
+priv fn statement(sql:str,args:Vec<str>) needs { Platform } fails { BridgeFault } {
+    ensure(Platform.prepare(sql)==1,"database_prepare_failed")?
+    for i in 0..args.len() {
+        ensure(Platform.bind(i.to_u32()+1,args[i])==1,"database_bind_failed")?
+    }
+}
+
+priv fn execute(sql:str,args:Vec<str>=[]) needs { Platform } fails { BridgeFault } {
+    statement(sql,args)?
+    loop {
+        let n=Platform.step()
+        ensure(n>=0,"database_write_failed")?
+        if n==0 {break}
+    }
+    Platform.finish()
+}
+
+priv fn query(sql:str,args:Vec<str>=[],cols:u32=1) -> Vec<Vec<str>> needs { Platform } fails { BridgeFault } {
+    statement(sql,args)?
+    let out:Vec<Vec<str>>=[]
+    loop {
+        let n=Platform.step()
+        ensure(n>=0,"database_read_failed")?
+        if n==0 {break}
+        let row:Vec<str>=[]
+        for i in 0..cols.to_u64() {
+            row.push(take_text(Platform.col(i.to_u32()))?)
+        }
+        out.push(row)
+    }
+    Platform.finish()
+    out
+}
+
+priv fn scalar(sql:str,args:Vec<str>=[]) -> str needs { Platform } fails { BridgeFault } {
+    let rows=query(sql,args)?
+    if rows.is_empty() {""} else {rows[0][0].clone()}
+}
+
+// Keep the 0.9 schema and transaction boundary. Never perform network I/O
+// while holding the writer reservation. Closing without commit rolls back.
+priv fn lock_index(dir:str) needs { Platform } fails { BridgeFault } {
+    database(join_path(dir,"reply-index.sqlite"))?
+    execute("PRAGMA synchronous=FULL")?
+    execute("BEGIN IMMEDIATE")?
+    let v=scalar("PRAGMA user_version")?
+    if v=="0" {
+        execute("CREATE TABLE waits(scope TEXT NOT NULL,wait TEXT NOT NULL,request TEXT NOT NULL,expires INTEGER NOT NULL,data TEXT NOT NULL,PRIMARY KEY(scope,wait),UNIQUE(scope,request))")?
+        execute("CREATE TABLE events(identity TEXT PRIMARY KEY,seq INTEGER NOT NULL UNIQUE)")?
+        execute("PRAGMA user_version=1")?
+    } else {ensure(v=="1","unsupported_reply_index")?}
+}
+
+priv fn commit() needs { Platform } fails { BridgeFault } {
+    execute("COMMIT")?
+    Platform.close()
+}
+
+priv fn exclusive_window(dir:str,leaf:str,error:str) needs { Platform } fails { BridgeFault } {
+    let path=join_path(dir,leaf)
+    ensure(Platform.kind(path)==0 || Platform.owned(path,0)==1,"host_private_directory_required")?
+    database(path)?
+    execute("PRAGMA busy_timeout=0")?
+    execute("BEGIN IMMEDIATE") catch {
+        BridgeFault.Issue {why} => {Platform.close();fail .Issue {why:error.clone()}}
+    }
+    ensure(Platform.hold()==1,error)?
+}
+
+priv fn os_paths() -> std.path.PathFlavor {
+    if TARGET.starts_with("windows") {.Windows} else {.Posix}
+}

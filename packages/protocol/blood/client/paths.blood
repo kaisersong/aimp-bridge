@@ -1,0 +1,97 @@
+namespace aimp
+
+@export("aimp_attach_edges") pub fn aimp_attach_edges(routes: u32, peers_only: u32, originals: u32) -> u32 {
+    if routes > 7 || peers_only > 1 || originals > 1 { return 0 }
+    let mask: u32 = 0
+    for channel in 0u64..3u64 {
+        let r = channel.to_u32()
+        if routes & (1u32 << r) == 0 { continue }
+        for source in 0u64..3u64 {
+            let a = source.to_u32()
+            if originals == 1 && a != 0 { continue }
+            for target in 0u64..3u64 {
+                let b = target.to_u32()
+                if a == b || r == 0 && peers_only == 1 && (a == 0 || b == 0) { continue }
+                mask = mask | path_bit(r,a,b)
+            }
+        }
+    }
+    mask
+}
+
+// Return a probe to perform or 4 for done. A caller marks a failed probe
+// only after an explicit unreachable result; refusals are never retried here.
+@export("aimp_attach_next") pub fn aimp_attach_next(mask: u32, from: u32, to: u32, tried: u32, selected: u32, verify: u32) -> u32 {
+    if from >= 3 || to >= 3 || tried > 7 || selected > 7 || (selected & tried) != selected { return 0 }
+    if from == to || (verify == 0 && selected != 0) { return 4 }
+    for channel in 0u64..3u64 {
+        let r = channel.to_u32()
+        if (mask & path_bit(r,from,to)) != 0 && (tried & (1u32 << r)) == 0 { return r+1 }
+    }
+    if selected > 0 { return 4 }
+    0
+}
+
+// Card presence and locally authorized routes come from the host. Every
+// actor must independently derive the same ordered plan before any bytes
+// move. Failures occupy the otherwise unused top four bits.
+@export("aimp_attach_agree") pub fn aimp_attach_agree(input: [u8], eligible: u32, me: u32, allow: u32, cards: u32, verify: u32, requested: u32) -> u32 {
+    let bad: u32 = 0x10000000
+    if me > 2 || allow > 7 || requested > 7 || verify > 1 { return bad }
+    let doc = strict(input) ?? return bad
+    let choices = doc.root()
+    if object_size(choices) != 3 { return bad }
+    let selected: u32 = 0
+    let covered: u32 = 0
+    for sender in "k,a,b".split(",") {
+        let from = party(sender)
+        let group = choices.get(sender) ?? return bad
+        if !group.is_array() { return bad }
+        let it = group.elems()
+        let count: u32 = 0
+        loop {
+            let .Some(e) = it.next(group) else { break }
+            if count >= 6 || !e.is_object() || object_size(e) != 3 || field(e,"from") != sender { return bad }
+            let to = party(field(e,"to"))
+            let route = lane(field(e,"route"))
+            if to > 2 || route > 2 { return bad }
+            let bit = path_bit(route,from,to)
+            if (bit & eligible) == 0 || (bit & selected) != 0 { return bad }
+            let transport = 1u32 << route
+            if (from == me || to == me) && ((allow & transport) == 0 || (cards & bit) == 0) { return 0x20000000 }
+            selected = selected | bit
+            covered = covered | transport
+            count += 1
+        }
+        for target in 0u64..3u64 {
+            let to = target.to_u32()
+            let pair = path_bit(0,from,to) | path_bit(1,from,to) | path_bit(2,from,to)
+            if (eligible & pair) == 0 { continue }
+            let links = selected & pair
+            if links == 0 || (verify == 0 && (links & (links-1)) != 0) { return 0x30000000 }
+        }
+    }
+    if verify == 1 && covered != requested { return 0x40000000 }
+    selected
+}
+
+// A LAN can cover just a subset of the group. Report one-way LAN reachability
+// and all missing overlay/cloud directions, never invent a reverse transfer.
+@export("aimp_attach_gaps") pub fn aimp_attach_gaps(eligible: u32, selected: u32, verify: u32) -> u32 {
+    if verify != 1 { return 0 }
+    let gaps: u32 = 0
+    for channel in 0u64..3u64 {
+        let r = channel.to_u32()
+        for source in 0u64..3u64 {
+            let a = source.to_u32()
+            for target in 0u64..3u64 {
+                let b = target.to_u32()
+                let bit = path_bit(r,a,b)
+                if (eligible & bit) != 0 && (selected & bit) == 0 && (r != 0 || (selected & path_bit(r,b,a)) != 0) {
+                    gaps = gaps | bit
+                }
+            }
+        }
+    }
+    gaps
+}

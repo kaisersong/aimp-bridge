@@ -1,0 +1,170 @@
+namespace aimp
+
+// A local observation is deliberately tied to the authenticated connection.
+// Losing that connection or the private pair aborts any in-flight action.
+priv struct Visit {
+    host:Window, event:str, until:u64, seen:str, lease:u64, scrolls:u32, after:u64
+}
+
+priv fn visit(host:Window,event:str="",lease:u64=0) -> Visit needs {std.sys.Clock} {
+    Visit {host:host.clone(),event:event.clone(),until:std.sys.Clock.now()+host_delay("manual")*1000000,
+        seen:"",lease,scrolls:0,after:0}
+}
+
+priv fn muse_background(host:Window) -> bool needs { Platform, std.sys.Env, std.sys.Process } {
+    let list=driver_call(host,"list_apps","{}") ?? return false
+    let count:u64=0
+    let active:u64=0
+    let pid=num(host.target,"pid")
+    for app in items(raw(list,"apps")) {
+        if raw(app,"active")=="true" {
+            if num(app,"pid")==0 || num(app,"pid")==pid {return false}
+            active+=1
+        }
+        if num(app,"pid")==pid && j(app,"name")==host.name && raw(app,"active")=="false" {count+=1}
+    }
+    active==1 && count==1
+}
+
+priv fn quiet_window(v:Visit) needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Process } fails { BridgeFault } {
+    ensure(muse_background(v.host) && console_idle(v.after),"host_console_busy")?
+}
+
+priv fn live_wake(w:Wake,v:Visit,mut ch:Channel,proof:bool=true) needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    if proof && !w.pair.is_empty() {
+        ensure(notice_verify(w)?==w.pair,"host_notice_proof_unavailable")?
+    }
+    if v.event.is_empty() {
+        ensure(std.sys.Clock.now()<v.until,"host_state_changed")?
+        return
+    }
+    ensure(aimp_host_frame(3,v.event,w.sender,w.recipient,j(w.lease,"revision"),v.lease,num(w.lease,"not_before"),now())==3,
+        "host_state_changed")?
+    // Drain control frames even during an idle wait. Never act after a
+    // disconnect. Events in the same cooldown cannot share a window.
+    for i in 0..8 {
+        let frame=socket_text(mut ch,1,true)?
+        if !frame.is_empty() {
+            let n=aimp_host_frame(3,frame,w.sender,w.recipient,j(w.lease,"revision"),v.lease,num(w.lease,"not_before"),now())
+            ensure(n==3 || n==4,"host_state_changed")?
+        }
+        if ch.input.len()==0 {break}
+        ensure(i<7,"host_state_changed")?
+    }
+    wake_tick(mut ch,true,v.lease)?
+}
+
+priv fn confirm_visit(w:Wake,mut v:Visit,mut ch:Channel) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let p=pinned_nodes(w.binding)?
+    if !v.event.is_empty() {
+        let state=raw(p,"offline")=="true"
+        ensure(if v.seen.is_empty() {state} else {(state || raw(p,"observe")=="true") && raw(p,"seen")==v.seen},"host_state_changed")?
+    }
+    window_check(mut v.host)?
+    live_wake(w,v,mut ch)?
+    p
+}
+
+priv fn history_row(view:AxFrame,target:str,pair:str,allow_topic:bool=false) -> str fails { BridgeFault } {
+    let pane=muse_pane_info(view,target)?
+    let rows=view.rows
+    let main=rows[num(pane,"main")-1]
+    let input=muse_input(rows,pane)
+    muse_idle(rows,input)?
+    ensure(num(pane,"modal")==0,"host_history_unavailable")?
+    let r=rows[0]
+    let root=r.box
+    if allow_topic && !muse_control(view,target)?.is_empty() {
+        return obj(["position",q(sha(arr([q("topic"),q("${root.x},${root.y},${root.w},${root.h}"),
+            q(input.label),"${input.parent}",q(main.label),"${main.parent}"])))])
+    }
+    ensure(muse_main(input),"host_history_unavailable")?
+    let state=muse_pinned(rows,input,pair)?
+    ensure(state!=0,"host_conversation_changed")?
+    if state==2 {return ""}
+    ensure(r.role=="AXWindow" && root.w>0.0 && root.h>0.0 && main.enabled && main.parent==input.parent &&
+        main.number<input.number && input.number!=NO_SLOT,"host_history_unavailable")?
+    let column:Vec<str>=[]
+    let best=100000000.0
+    let winner=""
+    let box=input.box
+    let visible=box.w>0.0 && box.h>0.0
+    let bottom=if visible {box.y} else {root.y+root.h-90.0}
+    for row in rows {
+        if row.role!="AXStaticText" || row.parent!=input.parent || row.token.is_empty() || row.number<=main.number || row.number>=input.number {continue}
+        let f=row.box
+        if aimp_host_column(f.x,f.y,f.w,f.h,root.x,root.y,root.x+root.w,bottom,bit(visible),box.x,box.x+box.w)!=1 {continue}
+        column.push(arr([q("${f.x},${f.y},${f.w},${f.h}"),q(row.text)]))
+        let d=f.y-(root.y+root.h*0.43)
+        if d<0.0 {d=0.0-d}
+        if d<best {winner=row.token.clone();best=d}
+    }
+    ensure(!winner.is_empty(),"host_history_unavailable")?
+    obj(["token",q(winner),"position",q(sha(arr(column)))])
+}
+
+priv fn history_rest(w:Wake,mut v:Visit,mut ch:Channel,mut view:AxFrame) needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let origin=j(history_row(view,v.host.target,w.pair,true)?,"position")
+    let count:u32=0
+    loop {
+        live_wake(w,v,mut ch)?
+        ensure(muse_background(v.host),"host_console_busy")?
+        if !origin.is_empty() {
+            let action=aimp_muse_rest(count,num(v.event,"expires").to_f64()-now().to_f64(),1,bit(console_idle()))
+            if action==1 {return}
+            ensure(action>1,"host_console_busy")?
+            std.time.sleep(std.time.millis(action.to_i64()))
+        }
+        let _=confirm_visit(w,mut v,mut ch)?
+        view=host_capture(v.host)?
+        let row=history_row(view,v.host.target,w.pair,!origin.is_empty())?
+        ensure(j(row,"position")==origin,"host_history_changed")?
+        if origin.is_empty() {return}
+        count+=1
+    }
+}
+
+priv fn find_notices(w:Wake,mut v:Visit,mut ch:Channel,mut view:AxFrame) needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let positions=Set.new<str>()
+    loop {
+        if v.after>0 {
+            let _=confirm_visit(w,mut v,mut ch)?
+            view=host_capture(v.host)?
+            quiet_window(v)?
+        }
+        let row=history_row(view,v.host.target,w.pair)?
+        let pos=j(row,"position")
+        let action=aimp_host_history(1,bit(row.is_empty()),bit(!positions.insert(pos)),v.scrolls)
+        if action==1 {return}
+        ensure(action!=2,"host_history_stalled")?
+        ensure(action!=3,"host_history_exhausted")?
+        ensure(action==4 && !j(row,"token").is_empty(),"host_state_changed")?
+        live_wake(w,v,mut ch)?
+        quiet_window(v)?
+        let scroll=obj(["element_token",raw(row,"token"),"direction",q("up"),"amount","${host_delay("lines")}"])
+        view=host_gesture(v.host,[obj(["scroll",scroll])])?
+        v.after=std.sys.Clock.now()
+        v.scrolls+=1
+        live_wake(w,v,mut ch)?
+        let _=history_row(view,v.host.target,w.pair)?
+        std.time.sleep(std.time.millis(host_delay("scroll").to_i64()))
+    }
+}
+
+priv fn locate_notices(w:Wake,mut v:Visit) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let ch=channel()
+    let _=confirm_visit(w,mut v,mut ch)?
+    let first=history_row(host_capture(v.host)?,v.host.target,w.pair)?
+    let _=confirm_visit(w,mut v,mut ch)?
+    let view=host_capture(v.host)?
+    let next=history_row(view,v.host.target,w.pair)?
+    let gate=aimp_muse_lookup(1,bit(next.is_empty()),bit(j(next,"position")==j(first,"position")),bit(console_idle()),bit(muse_background(v.host)))
+    ensure(gate!=4,"host_console_busy")?
+    ensure(gate==1 || gate==2,"host_history_changed")?
+    find_notices(w,mut v,mut ch,mut view)?
+    let p=confirm_visit(w,mut v,mut ch)?
+    let frame=host_capture(v.host)?
+    if v.after>0 {quiet_window(v)?}
+    let _=muse_composer(frame,v.host.target,w.binding,w.pair)?
+    obj(["state",q("ready"),"conversation",q("verified"),"offline",raw(p,"offline"),"history_scrolls","${v.scrolls}"])
+}

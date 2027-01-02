@@ -1,0 +1,146 @@
+namespace aimp
+
+// Generated at build time. Cold imports (including --version) must not
+// instantiate either Wasm module just to discover the host timer limits.
+priv fn task_hard() -> u32 { 300000 }
+priv fn task_reserve() -> u32 { 30000 }
+priv fn task_body_limit() -> u32 { 4000 }
+priv fn task_output_limit() -> u32 { 4096 }
+
+@export("aimp_turn_limits") pub fn aimp_turn_limits(mut dst: [u8]) -> u32 {
+    let body = task_body_limit()
+    let output = task_output_limit()
+    let out = "{\"ordinary\":150000,\"idle\":120000,\"codex\":110000,\"webhook\":30000,"
+    out.push("\"retry\":1000,\"progress\":1000,\"webhookBytes\":24576,\"codexBytes\":1048576,")
+    out.push("\"body\":$body,\"output\":$output,\"iterations\":2}")
+    emit_text(out,mut dst)
+}
+
+// Host clocks and child IPC are untrusted at this boundary. Preserve
+// time for the failure notice and never extend the absolute deadline.
+@export("aimp_turn_budget") pub fn aimp_turn_budget(until: f64, now: f64) -> u32 {
+    let remaining = until - now - task_reserve().to_f64()
+    if !(now >= 0.0 && until <= 9007199254740991.0 && remaining >= 1.0) { return 0 }
+    if remaining >= task_hard().to_f64() { return task_hard() }
+    remaining.to_u32()
+}
+
+priv fn task_count(v: f64) -> bool {
+    v >= 0.0 && v <= 9007199254740991.0 && v.to_u64().to_f64() == v
+}
+
+@export("aimp_turn_progress") pub fn aimp_turn_progress(previous: f64, size: f64, thinking: f64, text: f64) -> u32 {
+    if task_count(thinking) && task_count(text) && text <= task_output_limit().to_f64() &&
+        thinking >= previous && text >= size && (thinking > previous || text > size) { return 1 }
+    0
+}
+
+// Only event names, booleans and lengths are inspected. No hidden reasoning,
+// provider credentials or content is passed to the stream classifier.
+@export("aimp_turn_chunk") pub fn aimp_turn_chunk(phase: [u8], done: u32, delta: u32, total: u32, typed: u32) -> u32 {
+    let kind = std.text.from_utf8_slice(phase) ?? return 0
+    if kind == "usage" { return 1 }
+    if done != 0 { return 0 }
+    if kind == "done" { return 2 }
+    if kind == "tool_use" { return 6 }
+    if (kind != "text" && kind != "thinking") || typed != 1 { return 0 }
+    if delta == 0 { return 1 }
+    if kind == "thinking" { return 3 }
+    if total > task_output_limit() || delta > task_output_limit() - total { return 5 }
+    4
+}
+
+// A malformed or failed event cannot be hidden by a later successful
+// completion. Only the item type and the presence of text enter this plan.
+@export("aimp_codex_event") pub fn aimp_codex_event(phase: [u8], item: [u8], exists: u32, failed: u32, done: u32, text: u32) -> u32 {
+    let kind = std.text.from_utf8_slice(phase) ?? return 0
+    let message = std.text.from_utf8_slice(item) ?? return 0
+    if failed != 0 || done != 0 || !occupied(kind) || cli_in(kind,"error,turn.failed") { return 0 }
+    if exists != 0 && !cli_in(message,"agent_message,reasoning") { return 4 }
+    if kind == "turn.completed" {
+        if exists == 0 { return 3 }
+        return 0
+    }
+    if kind.starts_with("item.") && exists != 1 { return 0 }
+    if kind == "item.completed" && message == "agent_message" {
+        if text == 1 { return 2 }
+        return 0
+    }
+    1
+}
+
+// Only complete public text crosses this isolated boundary. Progress and
+// hidden reasoning use length-only projections. Preserve Windows CRLF.
+priv fn turn_text(raw: [u8], limit: u32) -> bool {
+    if raw.len() > limit.to_u64()*3 { return false }
+    let body = std.text.from_utf8_slice(raw) ?? return false
+    if !occupied(body) || utf16_size(body) > limit { return false }
+    for c in body.chars() {
+        if (c < 32 && c != 9 && c != 10 && c != 13) || c == 127 { return false }
+    }
+    true
+}
+
+@export("aimp_turn_target") pub fn aimp_turn_target(name: [u8], ready: u32, body: [u8]) -> u32 {
+    let target = std.text.from_utf8_slice(name) ?? return 0
+    if ready != 1 || !turn_text(body,task_body_limit()) { return 0 }
+    if target == "webhook" { return 1 }
+    if target == "codex" { return 2 }
+    if target == "xiaok" { return 3 }
+    4
+}
+
+@export("aimp_turn_output") pub fn aimp_turn_output(done: u32, answer: [u8]) -> u32 {
+    if done == 1 && turn_text(answer,task_output_limit()) { return 1 }
+    0
+}
+
+// The actual secret and complete webhook URL stay on the host. Only an
+// explicit loopback port may use plaintext. Public DNS is pinned to one
+// independently classified IPv4 address by the socket adapter.
+@export("aimp_webhook_origin") pub fn aimp_webhook_origin(raw: [u8], scheme: u32, valid: u32, literal: u32, credentials: u32, length: u32, secret: u32) -> u32 {
+    if valid != 1 || length > 2048 || secret < 24 || secret > 256 || credentials != 0 { return 0 }
+    let host = std.text.from_utf8_slice(raw) ?? return 0
+    if scheme == 1 && host == "127.0.0.1" { return 1 }
+    if scheme != 2 || literal != 0 || !host.contains(".") || host.len() > 254 { return 0 }
+    let domain = if host.ends_with(".") { host[0..host.len()-1].clone() } else { host.clone() }
+    if !domain.contains(".") { return 0 }
+    let suffix = ""
+    for part in domain.split(".") {
+        if !label(part,false) { return 0 }
+        suffix = part.clone()
+    }
+    if cli_in(suffix,"local,localhost,internal") { return 0 }
+    2
+}
+
+@export("aimp_webhook_address") pub fn aimp_webhook_address(raw: [u8]) -> u32 {
+    let value = std.text.from_utf8_slice(raw) ?? return 0
+    let ip = numeric_ip(value) ?? return 0
+    let top = ip >> 24
+    let two = ip >> 16
+    let three = ip >> 8
+    if private_ip(ip) || top == 0 || top == 127 || top >= 224 || ip >> 22 == 401 ||
+        two == 0xa9fe || three == 0xc00000 || three == 0xc00002 || three == 0xc05863 ||
+        two == 0xc612 || two == 0xc613 || three == 0xc63364 || three == 0xcb0071 { return 0 }
+    1
+}
+
+// Never retry an ambiguous write. A second 429 is terminal.
+@export("aimp_webhook_response") pub fn aimp_webhook_response(http: u32, media: [u8], attempt: u32) -> u32 {
+    if attempt > 1 { return 0 }
+    if http == 429 {
+        if attempt == 0 { return 2 }
+        return 3
+    }
+    let mime = std.text.ascii_lower_str(std.text.from_utf8_slice(media) ?? return 0)
+    if http == 200 && mime == "application/json" { return 1 }
+    0
+}
+
+@export("aimp_webhook_answer") pub fn aimp_webhook_answer(text: [u8], matches: u32, disclosed: u32) -> u32 {
+    if matches != 1 || disclosed != 0 { return 0 }
+    let answer = std.text.from_utf8_slice(text) ?? return 0
+    if joint_text(answer,task_body_limit()) { return 1 }
+    0
+}

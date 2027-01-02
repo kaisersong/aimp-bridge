@@ -1,0 +1,239 @@
+namespace aimp
+
+// Evidence stays in the local, import-free guest. Host-provided digests
+// cover the canonical original objects. No network, files or signing keys.
+priv fn review_for(list: std.json.DocNode, from: str, by: str) -> Option<std.json.DocNode> {
+    if !list.is_array() { return .None }
+    let it = list.elems()
+    loop {
+        let .Some(r) = it.next(list) else { break }
+        if field(r,"from") == from && field(r,"by") == by { return .Some(r) }
+    }
+    .None
+}
+
+priv fn has_document(review: std.json.DocNode, intent: std.json.DocNode, kind: str) -> bool {
+    let id = field(intent,"id")
+    let sha = field(intent,"sha256")
+    if !decision_id(id) || !full_hash(sha) || field(review.get("digests") ?? return false,kind) != sha { return false }
+    let ids = review.get("ids") ?? return false
+    if !ids.is_array() { return false }
+    let it = ids.elems()
+    loop {
+        let .Some(n) = it.next(ids) else { break }
+        if (n.as_str() ?? return false) == id { return true }
+    }
+    false
+}
+
+priv fn analyses(work: std.json.DocNode, by: str, reviews: std.json.DocNode) -> bool {
+    if party(by) > 2 || !reviews.is_array() || reviews.len() > 2 { return false }
+    let actors = Set.new<str>()
+    let all_ids = Set.new<str>()
+    let claimed: u64 = 0
+    let rows = reviews.elems()
+    loop {
+        let .Some(r) = rows.next(reviews) else { break }
+        let from = field(r,"from")
+        if !r.is_object() || object_size(r) != 5 || field(r,"by") != by || party(from) > 2 ||
+            !actors.insert(from.clone()) || inspect_text(field(r,"analysis"),1200,false) != 0 { return false }
+        let digests = r.get("digests") ?? return false
+        let ids = r.get("ids") ?? return false
+        if !digests.is_object() || !ids.is_array() { return false }
+        let formats = Set.new<str>()
+        let expected: u64 = 0
+        let n: u32 = 0
+        let tasks = work.elems()
+        loop {
+            let .Some(t) = tasks.next(work) else { break }
+            if field(t,"to") != by || field(t,"from") != from { continue }
+            let kind = field(t,"kind")
+            if !full_hash(field(digests,kind)) { return false }
+            if formats.insert(kind) { n += 1 }
+            expected += 1
+        }
+        if expected == 0 || ids.len() != expected || object_size(digests) != n { return false }
+        let values = ids.elems()
+        loop {
+            let .Some(v) = values.next(ids) else { break }
+            let id = v.as_str() ?? return false
+            if !decision_id(id) || !all_ids.insert(id) { return false }
+        }
+        claimed += expected
+    }
+    let items = work.elems()
+    let incoming: u64 = 0
+    loop {
+        let .Some(t) = items.next(work) else { break }
+        if field(t,"to") == by { incoming += 1 }
+    }
+    incoming == claimed
+}
+
+priv fn ticket_name(t: std.json.DocNode) -> str {
+    let from = field(t,"from")
+    let to = field(t,"to")
+    let lane_name = field(t,"route")
+    let kind = field(t,"kind")
+    "$from-$to-$lane_name-$kind"
+}
+
+// Before publishing a report, require a receiver's actual review of
+// each outbound file, identified by both transfer id and content digest.
+priv fn completion(root: std.json.DocNode, work: std.json.DocNode) -> str {
+    let invalid = "{\"error\":\"invalid_report\"}"
+    let me = field(root,"me")
+    let received = root.get("received") ?? return invalid
+    let sent = root.get("sent") ?? return invalid
+    let reviews = root.get("reviews") ?? return invalid
+    let hashes = root.get("reviewHashes") ?? return invalid
+    if party(me) > 2 || !received.is_object() || !sent.is_object() { return invalid }
+    let stored = ""
+    let results = ""
+    let done = Set.new<str>()
+    let tasks = work.elems()
+    let outbound: u32 = 0
+    let incoming: u32 = 0
+    loop {
+        let .Some(t) = tasks.next(work) else { break }
+        let key = ticket_name(t)
+        let to = field(t,"to")
+        if to == me {
+            let sha = field(received,key)
+            if !full_hash(sha) { return "{\"error\":\"incomplete_receive\"}" }
+            if !stored.is_empty() { stored.push(",") }
+            stored.push("\"$key\":\"$sha\"")
+            incoming += 1
+        }
+        if field(t,"from") == me {
+            let packet = sent.get(key) ?? return "{\"error\":\"missing_receipt\"}"
+            let intent = packet.get("intent") ?? return "{\"error\":\"missing_receipt\"}"
+            let missing = "{\"error\":\"missing_analysis\"}"
+            let list = reviews.get(to) ?? return missing
+            let r = review_for(list,me,to) ?? return missing
+            if !has_document(r,intent,field(t,"kind")) { return missing }
+            if done.insert(to.clone()) {
+                let sha = field(hashes,"$to-$me")
+                if !full_hash(sha) { return missing }
+                if !results.is_empty() { results.push(",") }
+                results.push("\"$to\":\"$sha\"")
+            }
+            outbound += 1
+        }
+    }
+    if object_size(sent) != outbound || object_size(received) != incoming { return invalid }
+    "{\"stored\":{$stored},\"results\":{$results}}"
+}
+
+priv fn report_shape(work: std.json.DocNode, slot: str, report: std.json.DocNode) -> bool {
+    if !report.is_object() || object_size(report) != 3 { return false }
+    let sent = report.get("sent") ?? return false
+    let stored = report.get("stored") ?? return false
+    let results = report.get("results") ?? return false
+    if !sent.is_object() || !stored.is_object() || !results.is_object() { return false }
+    let incoming: u32 = 0
+    let outgoing: u32 = 0
+    let reviews: u32 = 0
+    let peers = Set.new<str>()
+    let it = work.elems()
+    loop {
+        let .Some(t) = it.next(work) else { break }
+        if field(t,"to") == slot { incoming += 1 }
+        if field(t,"from") == slot {
+            outgoing += 1
+            if peers.insert(field(t,"to")) { reviews += 1 }
+        }
+    }
+    object_size(sent) == outgoing && object_size(stored) == incoming && object_size(results) == reviews
+}
+
+priv fn all_reports(root: std.json.DocNode, work: std.json.DocNode) -> str {
+    let invalid = "{\"error\":\"invalid_report\"}"
+    let mismatch = "{\"error\":\"receiver_mismatch\"}"
+    let conflict = "{\"error\":\"evidence_mismatch\"}"
+    let reports = root.get("reports") ?? return invalid
+    let views = root.get("reviews") ?? return invalid
+    let proofs = root.get("proofHashes") ?? return invalid
+    let hashes = root.get("reviewHashes") ?? return invalid
+    if !reports.is_object() || !views.is_object() || object_size(reports) != 3 || object_size(views) != 3 { return invalid }
+    for slot in "k,a,b".split(",") {
+        let r = reports.get(slot) ?? return invalid
+        if !report_shape(work,slot,r) { return invalid }
+        if !analyses(work,slot,views.get(slot) ?? return invalid) { return "{\"error\":\"invalid_analysis\"}" }
+    }
+    let ids = Set.new<str>()
+    let sources = Set.new<str>()
+    let content = Set.new<str>()
+    let tasks = work.elems()
+    loop {
+        let .Some(t) = tasks.next(work) else { break }
+        let key = ticket_name(t)
+        let from = field(t,"from")
+        let to = field(t,"to")
+        let kind = field(t,"kind")
+        let sender = reports.get(from) ?? return invalid
+        let recipient = reports.get(to) ?? return invalid
+        let outbound = sender.get("sent") ?? return invalid
+        let proof = outbound.get(key) ?? return mismatch
+        let intent = proof.get("intent") ?? return mismatch
+        let stored = recipient.get("stored") ?? return invalid
+        let signed = field(proofs,key)
+        if !full_hash(signed) || field(stored,key) != signed { return mismatch }
+        let id = field(intent,"id")
+        let sha = field(intent,"sha256")
+        let results = sender.get("results") ?? return invalid
+        let review = review_for(views.get(to) ?? return conflict,from,to) ?? return conflict
+        let hash = field(hashes,"$to-$from")
+        if !ids.insert(id) || !full_hash(hash) || field(results,to) != hash ||
+            !has_document(review,intent,kind) { return conflict }
+        if sources.insert("$from-$kind") {
+            let _ = content.insert("$from-$kind-$sha")
+        } else if !content.contains("$from-$kind-$sha") {
+            return "{\"error\":\"different_source\"}"
+        }
+    }
+    "{\"ok\":true}"
+}
+
+priv fn valid_tickets(work: std.json.DocNode) -> bool {
+    if !work.is_array() || work.len() == 0 || work.len() > 36 { return false }
+    let keys = Set.new<str>()
+    let items = work.elems()
+    loop {
+        let .Some(t) = items.next(work) else { break }
+        let a = party(field(t,"from"))
+        let b = party(field(t,"to"))
+        let kind = field(t,"kind")
+        if a > 2 || b > 2 || a == b || lane(field(t,"route")) > 2 ||
+            !(kind == "csv" || kind == "png" || kind == "md" || kind == "txt" || kind == "json") ||
+            !keys.insert(ticket_name(t)) { return false }
+    }
+    true
+}
+
+priv fn evaluate_evidence(raw: [u8], op: u32, prohibited: u32) -> str {
+    let bad = "{\"error\":\"invalid_analysis\"}"
+    let error = if op == 1 || op == 4 { bad.clone() } else { "{\"error\":\"invalid_report\"}" }
+    if prohibited != 0 { return bad }
+    let doc = strict(raw) ?? return error
+    let root = doc.root()
+    let work = root.get("work") ?? return error
+    if !valid_tickets(work) { return error }
+    if op == 2 { return completion(root,work) }
+    if op == 3 { return all_reports(root,work) }
+    let list = root.get("reviews") ?? return bad
+    if op == 1 && analyses(work,field(root,"by"),list) { return "{\"ok\":true}" }
+    if op == 4 && work.len() == 1 {
+        let it = work.elems()
+        let t = it.next(work) ?? return bad
+        let r = review_for(list,field(t,"from"),field(t,"to")) ?? return bad
+        if has_document(r,root.get("intent") ?? return bad,field(t,"kind")) { return "{\"ok\":true}" }
+    }
+    bad
+}
+
+// 1 inbound reviews, 2 issue the local report, 3 final cross-check,
+// 4 compare an individual signed file against a review before persisting.
+@export("aimp_evidence") pub fn aimp_evidence(raw: [u8], op: u32, prohibited: u32, mut dst: [u8]) -> u32 {
+    emit_text(evaluate_evidence(raw,op,prohibited),mut dst)
+}

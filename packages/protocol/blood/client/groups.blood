@@ -1,0 +1,193 @@
+namespace aimp
+
+// All members of a signed roster are pinned in one host transaction. Older
+// epochs must never be admitted, and an equal epoch can only be replayed.
+@export("aimp_roster_pin") pub fn aimp_roster_pin(previous: u64, incoming: u64, same_key: u32, same_address: u32) -> u32 {
+    if incoming == 0 || incoming > 9_007_199_254_740_991 || incoming < previous { return 0 }
+    if incoming > previous { return 2 }
+    if same_key == 1 && same_address == 1 { return 1 }
+    0
+}
+
+// Facts passed by the host use exact, type-preserving equality of JS fields.
+// Check the transport, signed receipt and roster, in that order, before crypto.
+@export("aimp_group_sender") pub fn aimp_group_sender(group: u32, receipt_group: u32, sequence: u32, roster: u32, found: u32, revoked: u32, address: u32, key: u32) -> u32 {
+    if group != 1 || receipt_group != 1 { return 2 }
+    if sequence != 1 { return 3 }
+    if roster != 1 { return 4 }
+    if found != 1 { return 5 }
+    if revoked != 0 { return 6 }
+    if address != 1 { return 7 }
+    if key != 1 { return 8 }
+    1
+}
+
+// Applies to both pushed and backfilled messages. A duplicate may take the fast
+// path only after its original envelope, receipt and cursor have been checked.
+@export("aimp_group_ingress") pub fn aimp_group_ingress(sequence: u64, joined: u64, last: u64, live: u32) -> u32 {
+    if live != 1 { return 2 }
+    if sequence <= joined { return 3 }
+    if sequence > 9_007_199_254_740_991 || last > 9_007_199_254_740_991 { return 0 }
+    if sequence <= last { return 4 }
+    1
+}
+
+@export("aimp_group_local_budget") pub fn aimp_group_local_budget(operation: u32, count: u32) -> u32 {
+    decide_group_local_budget(operation, count)
+}
+
+priv fn decide_group_local_budget(operation: u32, count: u32) -> u32 {
+    if operation > 1 || count >= group_limit(2+operation) { return 0 }
+    1
+}
+
+// One plus the number of contiguous, safe sequence numbers after the cursor.
+// A partial page stops exactly at the first hole. Reject malformed frames.
+// Only the index enters the guest; message bodies never cross this boundary.
+@export("aimp_group_run") pub fn aimp_group_run(after: u64, rows: [u8]) -> u32 {
+    let max = 9_007_199_254_740_991u64
+    if after > max || rows.len() > 8192 || rows.len() % 8 != 0 { return 0 }
+    let at = after
+    for i in 0..rows.len() / 8 {
+        let seq = std.bytes.load_u64_be(rows, i * 8)
+        if seq == 0 || seq > max || seq <= at { return 0 }
+        if seq != at + 1 { return i.to_u32() + 1 }
+        at = seq
+    }
+    (rows.len() / 8).to_u32() + 1
+}
+
+// A membership has a fixed join boundary. Only a newer roster version may
+// replace it; receiving a late copy must never cause a current cache purge.
+@export("aimp_group_generation") pub fn aimp_group_generation(prev: u64, version: u64, joined: u64, same: u32, same_join: u32) -> u32 {
+    if version == 0 || version > 9_007_199_254_740_991 || version < prev || joined > 9_007_199_254_740_991 { return 0 }
+    if prev == 0 { return 1 }
+    if same != 1 {
+        if version == prev { return 0 }
+        return 2
+    }
+    if same_join == 1 { return 1 }
+    0
+}
+
+// Called once for diagnostics, then again from the local write transaction
+// immediately before a send. A grant is single-use, never valid in the future.
+@export("aimp_group_guard") pub fn aimp_group_guard(role: [u8], state: [u8], mode: [u8], budget: [u8], paused: u32, mentions: u32, count: u32, now: u64, grant: u64) -> u32 {
+    let op = std.text.from_utf8_slice(role) ?? return 0
+    let status = std.text.from_utf8_slice(state) ?? return 0
+    let wake = std.text.from_utf8_slice(mode) ?? return 0
+    let funds = std.text.from_utf8_slice(budget) ?? return 0
+    let operation: u32 = if op == "wake" { 0 } else if op == "auto_wake" { 1 } else if op == "owner_explicit" { 2 } else { return 8 }
+    let phase: u32 = if status == "active" { 0 } else if status == "frozen" { 1 } else if status == "dissolved" { 2 } else { return 0 }
+    let silent: u32 = if wake == "mention_only" { 0 } else { 1 }
+    let brake: u32 = if paused != 0 || funds == "braked" { 1 } else { 0 }
+    let depleted: u32 = if funds == "ok" { 0 } else { 1 }
+    let evidence = mentions
+    if operation == 1 {
+        evidence = if grant > 0 && grant <= now && now-grant < group_limit(1).to_u64() { 1 } else { 0 }
+    }
+    let code = decide_brake(operation, phase, silent, brake, depleted, evidence)
+    if code != 1 { return code }
+    if operation == 0 && decide_group_local_budget(0,count) != 1 { return 9 }
+    if operation != 0 && decide_group_local_budget(1,count) != 1 { return 10 }
+    1
+}
+
+@export("aimp_group_fresh") pub fn aimp_group_fresh(now: u64, at: u64, ttl: u64) -> u32 {
+    if at > 0 && at <= now && now - at < ttl { return 1 }
+    0
+}
+
+// Both the SQLite path and the JSON fallback validate the whole input page
+// before mutation. Only equality facts and the sequence enter the guest.
+priv fn safe_group_offset(n: f64) -> bool {
+    n >= 0.0 && n <= 9_007_199_254_740_991.0 && n.to_u64().to_f64() == n
+}
+
+@export("aimp_group_index") pub fn aimp_group_index(seq: f64, page: u32, member: u32, envelope: u32, receipt: u32, bound: u32, sender: u32, body: u32, mentions: u32, digest: u32) -> u32 {
+    if page != 1 || member != 1 { return 2 }
+    if safe_group_offset(seq) && seq > 0.0 && envelope == 1 && receipt == 1 && bound == 1 && sender == 1 &&
+        body == 1 && mentions == 1 && digest == 1 { return 1 }
+    0
+}
+
+@export("aimp_group_replay") pub fn aimp_group_replay(member: u32, envelope: u32, signature: u32, digest: u32) -> u32 {
+    if member == 1 && envelope == 1 && signature == 1 && digest == 1 { return 1 }
+    0
+}
+
+// A versioned insert requires the same pinned roster at commit time. The
+// JSON fallback has no persisted roster index, so it requires its local
+// membership and a nondecreasing epoch.
+@export("aimp_group_epoch") pub fn aimp_group_epoch(indexed: u32, current: f64, roster: f64, epoch: f64) -> u32 {
+    if !safe_group_offset(epoch) || !safe_group_offset(current) || current < 1.0 || current > epoch { return 0 }
+    if indexed == 0 || indexed == 1 && roster == epoch { return 1 }
+    0
+}
+
+// 1 use the contiguous prefix, 2 keep the current cursor, 3 requested
+// in-range position. A caller can never move a cursor across a gap.
+@export("aimp_group_advance") pub fn aimp_group_advance(start: f64, through: f64, provided: u32, requested: f64) -> u32 {
+    if !safe_group_offset(start) || !safe_group_offset(through) || start > through { return 0 }
+    if provided == 0 { return 1 }
+    if provided != 1 || !safe_group_offset(requested) || requested > through { return 0 }
+    if requested <= start { return 2 }
+    3
+}
+
+@export("aimp_group_cached") pub fn aimp_group_cached(input: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let row = doc.root()
+    if !group_summary_shape(row) ||
+        !positive_step(row,"membership_version") || host_time(row,"joined_seq") is .None ||
+        host_time(row,"last_seq") is .None || !cli_in(field(row,"status"),"active,dissolved,frozen") ||
+        !cli_in(field(row,"wake_budget_state"),"ok,braked,exhausted") ||
+        !cli_in(field(row,"wake_mode"),"silent,mention_only") { return 0 }
+    let size = host_time(row,"member_count") ?? return 0
+    if size > member_limit().to_u64() { return 0 }
+    let mode = row.get("brake_paused") ?? return 0
+    if mode.as_bool() == .Some(true) || mode.as_u64() == .Some(1) { return 2 }
+    if mode.as_bool() == .Some(false) || mode.as_u64() == .Some(0) { return 1 }
+    0
+}
+
+@export("aimp_relay_source") pub fn aimp_relay_source(flag: u32, env: u32, saved: u32) -> u32 {
+    if flag == 1 { return 0 }
+    if env == 1 { return 1 }
+    if saved == 1 { return 2 }
+    3
+}
+
+// One atomic claim for the on-disk pre-upgrade directory. An override
+// must never become the owner of this directory, even on the first run.
+// 0 reject, 1 original, 2 isolated, 3 claim original, 4 claim + isolate.
+@export("aimp_group_partition") pub fn aimp_group_partition(present: u32, file: [u8], stored: [u8], effective: [u8]) -> u32 {
+    let marker = std.text.from_utf8_slice(file) ?? return 0
+    let saved = std.text.from_utf8_slice(stored) ?? return 0
+    let active = std.text.from_utf8_slice(effective) ?? return 0
+    if !full_hash(saved) || !full_hash(active) { return 0 }
+    if present == 0 && marker == "" {
+        if saved == active { return 3 }
+        return 4
+    }
+    if present != 1 || !full_hash(marker) { return 0 }
+    if active == marker { return 1 }
+    2
+}
+
+// Display is restricted to a complete tail of the verified, contiguous
+// window. A missing cached row may not shift the requested window back.
+@export("aimp_group_window") pub fn aimp_group_window(joined: f64, through: f64, limit: u32, count: u32) -> u32 {
+    if !safe_group_offset(joined) || !safe_group_offset(through) || joined > through { return 0 }
+    let expected = through.to_u64() - joined.to_u64()
+    if expected > limit.to_u64() { return if count == limit { 1 } else { 0 } }
+    if expected == count.to_u64() { return 1 }
+    0
+}
+
+@export("aimp_group_history") pub fn aimp_group_history(seq: f64, through: f64, distance: u32, epoch: f64, current: f64, signature: u32) -> u32 {
+    if signature != 1 || !safe_group_offset(epoch) || !safe_group_offset(current) ||
+        !safe_group_offset(seq) || !safe_group_offset(through) || epoch < 1.0 || epoch > current || seq > through { return 0 }
+    if through.to_u64() - seq.to_u64() == distance.to_u64() { return 1 }
+    0
+}

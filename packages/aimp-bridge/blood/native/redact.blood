@@ -1,0 +1,60 @@
+namespace aimp
+
+priv struct Clean {
+    text:str,
+    count:u32,
+    labels:Vec<str>
+}
+
+priv fn scrub_text(input:str) -> Clean fails { BridgeFault } {
+    let text=input.clone()
+    let count:u32=0
+    let labels:Vec<str>=[]
+    let found=Set.new<str>()
+    let rules=items(txt_scrub_plan(4096))
+    ensure(rules.len()==8,"invalid_redaction_plan")?
+    for rule in rules {
+        let id=num(rule,"id").to_u32()
+        let bytes=utf16_units(text,false)
+        let cap=8+8*(bytes.len()/12)
+        let spans=std.bytes.Bytes.zeroed(cap)
+        let dst=spans.slice_mut(0,cap)
+        let n=aimp_scrub(bytes,id,mut dst).to_u64()
+        ensure(n>=8 && n<=cap && std.bytes.load_u32_be(spans,0).to_u64()==bytes.len()/2,"invalid_redaction_result")?
+        let hits=std.bytes.load_u32_be(spans,4)
+        ensure(n==8+8*hits.to_u64(),"invalid_redaction_result")?
+        if hits==0 {continue}
+        let replacement=j(rule,"text")
+        let label=j(rule,"label")
+        if found.insert(label.clone()) {labels.push(label.clone())}
+        let at:u64=8
+        let unit_idx:u32=0
+        let until:u32=0
+        let out=""
+        for c in text.chars() {
+            if at<n && std.bytes.load_u32_be(spans,at)==unit_idx {
+                ensure(until<=unit_idx,"invalid_redaction_span")?
+                until=std.bytes.load_u32_be(spans,at+4)
+                ensure(until>unit_idx,"invalid_redaction_span")?
+                out.push(replacement)
+                at+=8
+            }
+            if unit_idx>=until {std.text.push_scalar(mut out,c)}
+            if c>65535 {unit_idx+=2} else {unit_idx+=1}
+        }
+        ensure(at==n && until<=unit_idx,"invalid_redaction_span")?
+        count+=hits
+        text=out
+    }
+    Clean {text,count,labels}
+}
+
+priv fn safe_id(s:str) -> bool {
+    if !wire_id(s) {return false}
+    let masked=scrub_text(s) ?? return false
+    masked.count==0
+}
+
+priv fn ordinary(thread:str,body:str) -> bool {
+    safe_id(thread) && text_thread(thread,js_trim(body))
+}

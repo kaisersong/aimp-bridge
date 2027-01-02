@@ -1,0 +1,123 @@
+namespace aimp
+
+// Specialize the catalog once. Help and metadata-only commands can run
+// before opening a profile or instantiating a Wasm engine.
+@export("aimp_command_catalog") pub fn aimp_command_catalog(mut dst: [u8]) -> u32 {
+    let out = "{\"early\":{\"--version\":\"version\",\"-v\":\"version\",\"files\":\"files\",\"preflight\":\"preflight\",\"capabilities\":\"capabilities\"},"
+    out.push("\"local\":[\"text-turn\",\"internal-text-turn\",\"native-path\"],")
+    out.push("\"profile\":[\"init\",\"owner-register\",\"owner-verify-email\",\"owner-approve\",\"login\",\"enroll\",")
+    out.push("\"device-email\",\"owner\",\"permissions\",\"friend-invite\",\"friend-accept\",\"friend-confirm\",")
+    out.push("\"attachments\",\"collab\",\"joint\",\"wake\",\"hook\",\"rules\",\"service\",\"auto-reply\",")
+    out.push("\"send\",\"wait\",\"listen\",\"draft-approval\",\"approve\",\"mcp\"],")
+    out.push("\"help\":\"Commands: init | login | owner-register | owner-verify-email | device-email | owner-approve | enroll | friend-invite | friend-accept | friend-confirm | permissions | preflight | files | attachments | owner | rules | hook | wake | collab | joint | text-turn | service | auto-reply | --version | capabilities --json | native-path [--json] | send | wait | listen | draft-approval | approve | mcp\"}")
+    emit_text(out,mut dst)
+}
+
+@export("aimp_command_features") pub fn aimp_command_features(tracking: u32, apple: u32, mut dst: [u8]) -> u32 {
+    let enabled = if tracking == 1 { "true" } else { "false" }
+    let desk = if apple == 1 { enabled } else { "false" }
+    let out = "{\"reply_tracking_v1\":$enabled,\"signed_text_replies\":true,\"bilateral_v1\":true,"
+    out.push("\"proposal_return_preflight\":true,\"native_hook_v1\":$enabled,\"host_wake_v1\":$enabled,")
+    out.push("\"device_email_v1\":true,\"task_failure_v1\":$enabled,\"desktop_hook_v1\":$desk}")
+    emit_text(out,mut dst)
+}
+
+priv fn command_source(opts: std.json.DocNode, key: str, count: u32) -> bool {
+    if opts.get(key) is .Some(_) { return count == 0 }
+    count == 1
+}
+
+priv fn command_optional(opts: std.json.DocNode, key: str) -> bool {
+    if opts.get(key) is .Some(_) { return field(opts,key) == "true" }
+    true
+}
+
+// No account, token, email, directory, body or confirmation value is
+// transferred. A caller may not silently select a second input source.
+@export("aimp_command_options") pub fn aimp_command_options(name: [u8], input: [u8], count: u32) -> u32 {
+    let cmd = std.text.from_utf8_slice(name) ?? return 0
+    let doc = strict(input) ?? return 0
+    let opts = doc.root()
+    if cmd == "native-path" {
+        if count != 0 || !cli_options(opts,"json") || !command_optional(opts,"json") { return 3 }
+    } else if cmd == "service" {
+        if count != 1 || !cli_options(opts,"data-dir,from,until,since,startup,xiaok-dist,https-proxy,rules-only") { return 0 }
+        if !command_optional(opts,"rules-only") { return 0 }
+    } else if cmd == "permissions" {
+        if !cli_options(opts,"data-dir,reason") { return 4 }
+    } else if cmd == "owner" || cmd == "device-email" {
+        if !cli_options(opts,"data-dir,confirm-stdin") || !command_optional(opts,"confirm-stdin") { return 0 }
+        if cmd == "device-email" && count != 1 { return 0 }
+        if cmd == "owner" && count > 2 { return 0 }
+    } else if cmd == "init" {
+        if count != 0 || !cli_options(opts,"data-dir,force") { return 0 }
+        if field(opts,"force") == "true" { return 2 }
+        if opts.get("force") is .Some(_) && field(opts,"force") != "false" { return 0 }
+    } else if cmd == "owner-verify-email" {
+        if count != 0 || !cli_options(opts,"data-dir") { return 0 }
+    } else if cmd == "owner-register" {
+        if !cli_options(opts,"data-dir,handle,email,invite-code,relay") || !command_source(opts,"handle",count) ||
+            opts.get("email") is .None { return 5 }
+    } else if cmd == "owner-approve" {
+        if !cli_options(opts,"data-dir,user-code,fingerprint,handle,token,relay,name") ||
+            !command_source(opts,"user-code",count) { return 6 }
+    } else if cmd == "login" || cmd == "enroll" {
+        if count != 0 || !cli_options(opts,"data-dir,relay,agent,name,handle,runtime,timeout") ||
+            !cli_timeout(opts) || (opts.get("name") is .Some(_) && opts.get("agent") is .Some(_)) { return 0 }
+        if opts.get("timeout") is .Some(_) {
+            let ms = field(opts,"timeout")
+            if ms.len() > 16 || (ms.len() == 16 && ms > "9007199254740991") { return 0 }
+            let nonzero = false
+            for i in 0..ms.len() { if ms.byte(i) != 48 { nonzero = true } }
+            if !nonzero { return 0 }
+        }
+        if cmd == "login" { return 2 }
+    } else if cmd == "friend-accept" {
+        if !cli_options(opts,"data-dir,relay,token,share") || !command_source(opts,"token",count) { return 7 }
+    } else if cmd == "friend-confirm" {
+        if !cli_options(opts,"data-dir,relay,handle,address,share") { return 8 }
+        if opts.get("handle") is .Some(_) {
+            if opts.get("address") is .Some(_) || count != 0 { return 8 }
+        } else if !command_source(opts,"address",count) { return 8 }
+    } else if cmd == "approve" {
+        if !cli_options(opts,"data-dir,id") || !command_source(opts,"id",count) { return 9 }
+    } else if cmd == "draft-approval" {
+        if count != 0 || !cli_options(opts,"data-dir,json") || opts.get("json") is .None { return 10 }
+    } else if cmd == "friend-invite" || cmd == "listen" {
+        if count != 0 || !cli_options(opts,"data-dir,relay") { return 0 }
+    }
+    1
+}
+
+// Fresh local device and relay identity are rechecked immediately before
+// signing. A line-oriented prompt never grants authority by itself.
+@export("aimp_command_current") pub fn aimp_command_current(address: u32, device: u32, owner: u32, origin: u32, key: u32) -> u32 {
+    decide_command_current(address, device, owner, origin, key)
+}
+
+priv fn decide_command_current(address: u32, device: u32, owner: u32, origin: u32, key: u32) -> u32 {
+    if address == 1 && device == 1 && owner == 1 && origin == 1 && key == 1 { return 1 }
+    0
+}
+
+@export("aimp_prompt_mode") pub fn aimp_prompt_mode(action: [u8], terminal: u32, stdin: u32, expected: u32) -> u32 {
+    let kind = std.text.from_utf8_slice(action) ?? return 0
+    if kind == "owner-approve" && expected == 1 { return 2 }
+    if terminal == 1 || (kind == "confirm" && stdin == 1) { return 1 }
+    0
+}
+
+// The device code is consumed by a poll. Never issue a new poll after
+// either deadline or turn a missing approval into an enrolled device.
+@export("aimp_login_poll") pub fn aimp_login_poll(elapsed: f64, timeout: f64, expiry: f64, interval: f64, last: f64) -> u32 {
+    if !(timeout > 0.0 && timeout <= 9007199254740991.0 && elapsed >= 0.0 && last >= 0.0 &&
+        last <= elapsed && elapsed < timeout && elapsed < expiry && interval >= 1.0 && interval < expiry) { return 0 }
+    let delay = last + interval - elapsed
+    if delay <= 0.0 { return 1 }
+    if delay >= 2147483647.0 { return 0 }
+    let budget = timeout - elapsed
+    if budget > expiry-elapsed { budget = expiry-elapsed }
+    if delay < budget { budget = delay }
+    if budget < 1.0 { return 3 }
+    2 + budget.to_u32()
+}

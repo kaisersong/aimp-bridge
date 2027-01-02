@@ -87,3 +87,27 @@ it("requires a bounded, unambiguous JSON object even when the peer encrypted a m
     await expect(openOffer(first.key, token)).rejects.toThrow(/^integrity_failed$/);
   }
 });
+
+it("uses one plain data snapshot for a sealed offer and never invokes accessors",async()=>{
+  let reads=0;
+  const accessor={get nested(){reads++;return reads===1?{value:"ok"}:JSON.parse('{"constructor":"hidden"}')}};
+  await expect(sealOffer(first.cert,accessor)).rejects.toThrow(/^integrity_failed$/);
+  expect(reads).toBe(0);
+  const slots=["safe"];
+  Object.defineProperty(slots,"0",{get(){reads++;return "different"},enumerable:true});
+  await expect(sealOffer(first.cert,{slots})).rejects.toThrow(/^integrity_failed$/);
+  expect(reads).toBe(0);
+  const value={name:"说明",entries:[null,true,2,{label:"ok"}]};
+  expect(await openOffer(first.key,await sealOffer(first.cert,value))).toEqual(value);
+});
+
+it("enforces the same 12-level and 32 KiB wire bounds in both offer directions",async()=>{
+  const nest=(n:number)=>Array.from({length:n}).reduce<unknown>(inner=>({inner}),"value");
+  const boundary={x:"x".repeat(32768-8)};
+  for(const value of [nest(12),boundary]){
+    const token=await sealOffer(first.cert,value);
+    expect(await openOffer(first.key,token)).toEqual(value);
+  }
+  for(const invalid of [nest(13),{x:boundary.x+"x"}])
+    await expect(sealOffer(first.cert,invalid)).rejects.toThrow(/^integrity_failed$/);
+});

@@ -248,3 +248,110 @@ it("does not transfer file permission across a revocation during approval",async
   await attachmentCommand(client,["status"],{},confirm);
   expect(JSON.parse(String(vi.mocked(console.log).mock.calls.at(-1)?.[0])).state).toBe("disabled");
 });
+
+it.for(["unknown-field","lost-participants","forged-device-hash","wrong-keyword"])(
+  "keeps damaged grants out of offline status and live use (%s)",async(mode,{onTestFinished})=>{
+    const {dir,client,enable,list}=await setup(onTestFinished);
+    await enable();
+    list.mockClear();
+    const file=join(dir,"collab-policy.json");
+    const grant=JSON.parse(readFileSync(file,"utf8"));
+    if(mode==="unknown-field")grant.extra=true;
+    if(mode==="lost-participants")delete grant.participants;
+    if(mode==="forged-device-hash")grant.participants=grant.id;
+    if(mode==="wrong-keyword")grant.keyword=null;
+    writeFileSync(file,JSON.stringify(grant));
+    expect(readCollabPolicy(client)).toBeUndefined();
+    expect(await authorizeCollab(client,coordinator,peer)).toBeUndefined();
+    expect(list).not.toHaveBeenCalled();
+  });
+
+it("rejects a grant replaced under the same identifier during the directory read",async({onTestFinished})=>{
+  const {dir,client,enable,list,directory}=await setup(onTestFinished);
+  await enable();
+  const file=join(dir,"collab-policy.json");
+  list.mockImplementationOnce(async()=>{
+    const grant=JSON.parse(readFileSync(file,"utf8"));
+    writeFileSync(file,JSON.stringify({...grant,participants:"0".repeat(64)}));
+    return directory;
+  });
+  expect(await authorizeCollab(client,coordinator,peer)).toBeUndefined();
+});
+
+it("reserves one evidence ID across both senders even when the second delivery lands during verification",async({onTestFinished})=>{
+  const {client,enable,sign,store}=await setup(onTestFinished);
+  await enable();
+  const a=await sign(), b=await sign(peer,{id:a.payload.id});
+  const receive=client.processInboundEnvelope.bind(client);
+  vi.spyOn(client,"processInboundEnvelope").mockImplementationOnce(async(...args)=>{
+    await receive(b,true);
+    return receive(...args);
+  });
+  expect(await authorizeCollab(client,coordinator,peer,a)).toBeUndefined();
+  expect(store.loadInbox().map(m=>m.fromAddress)).toEqual([peer]);
+  expect(Object.keys(store.loadPins())).toEqual([peer]);
+  expect(await authorizeCollab(client,coordinator,peer,b)).toBeTruthy();
+  expect(await authorizeCollab(client,coordinator,peer,a)).toBeUndefined();
+});
+
+it("keeps the signed request fixed while looking up the collaboration directory",async({onTestFinished})=>{
+  const {client,enable,sign,store,list,directory}=await setup(onTestFinished);
+  await enable();
+  const a=await sign(), b=await sign(peer);
+  list.mockImplementationOnce(async()=>{Object.assign(a,b);return directory;});
+  expect(await authorizeCollab(client,coordinator,peer,a)).toBeUndefined();
+  expect(store.loadInbox()).toEqual([]);
+  expect(store.loadPins()).toEqual({});
+});
+
+it("does not authorize a caller's changed payload after the original was persisted",async({onTestFinished})=>{
+  const {client,enable,sign,store}=await setup(onTestFinished);
+  await enable();
+  const a=await sign();
+  const receive=client.processInboundEnvelope.bind(client);
+  vi.spyOn(client,"processInboundEnvelope").mockImplementationOnce(async(...args)=>{
+    const result=await receive(...args);
+    a.payload.body="different body";
+    return result;
+  });
+  expect(await authorizeCollab(client,coordinator,peer,a)).toBeUndefined();
+  expect(store.loadInbox().map(m=>m.inner.body)).toEqual(["example"]);
+});
+
+it("rejects stale grants at the end of the policy window even when the message is still live",async({onTestFinished})=>{
+  const {client,enable,sign}=await setup(onTestFinished);
+  await enable();
+  const {inCollabScope}=await import("../src/collab-policy.ts");
+  const policy=readCollabPolicy(client)!;
+  const a=await sign();
+  const until=Date.parse(a.sent_at)+1;
+  expect(inCollabScope(a,{...policy,until},self,until-1)).toBe(true);
+  expect(inCollabScope(a,{...policy,until},self,until)).toBe(false);
+});
+
+it("admits one of two simultaneous signed deliveries with a shared evidence ID",async({onTestFinished})=>{
+  const {client,enable,sign,store}=await setup(onTestFinished);
+  await enable();
+  const a=await sign(), b=await sign(peer,{id:a.payload.id});
+  const grants=await Promise.all([a,b].map(e=>authorizeCollab(client,coordinator,peer,e)));
+  expect(grants.filter(Boolean)).toHaveLength(1);
+  const winner=grants[0]?a:b;
+  expect(store.loadInbox().map(m=>m.outer.sig)).toEqual([winner.sig]);
+  expect(await authorizeCollab(client,coordinator,peer,winner)).toBeTruthy();
+  expect(store.loadInbox()).toHaveLength(1);
+});
+
+it("does not act on either proof if ordinary mail for the other sender arrived after commit",async({onTestFinished})=>{
+  const {client,enable,sign,store}=await setup(onTestFinished);
+  await enable();
+  const a=await sign(), b=await sign(peer,{id:a.payload.id});
+  const receive=client.processInboundEnvelope.bind(client);
+  vi.spyOn(client,"processInboundEnvelope").mockImplementationOnce(async(...args)=>{
+    const first=await receive(...args);
+    await receive(b,true);
+    return first;
+  });
+  expect(await authorizeCollab(client,coordinator,peer,a)).toBeUndefined();
+  expect(store.loadInbox()).toHaveLength(2);
+  expect(await authorizeCollab(client,coordinator,peer,b)).toBeUndefined();
+});

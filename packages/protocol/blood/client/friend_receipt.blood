@@ -1,0 +1,90 @@
+namespace aimp
+
+// Consume the exact, redacted mutation response. The reply must describe
+// the requested direction, the same authenticated account, and precisely
+// the exposed IDs in the request. Existing approvals may survive an edit.
+priv fn shared_set(expected: std.json.DocNode, row: std.json.DocNode) -> bool {
+    let requested = expected.get("agents") ?? return false
+    let grants = row.get("allowed_agents") ?? return false
+    if !requested.is_array() || !grants.is_array() { return false }
+    let names = Set.new<str>()
+    let count: u32 = 0
+    let items = requested.elems()
+    loop {
+        let .Some(entry) = items.next(requested) else { break }
+        let raw = entry.as_str() ?? return false
+        if !label(raw,true) { return false }
+        if names.insert(raw.clone()) { count += 1 }
+    }
+    let seen = Set.new<str>()
+    let list = grants.elems()
+    loop {
+        let .Some(value) = list.next(grants) else { break }
+        let name = field(value,"agent_id")
+        if count == 0 || !names.contains(name) || !seen.insert(name.clone()) ||
+            !snapshot_tier(field(value,"tier")) { return false }
+        count -= 1
+    }
+    count == 0
+}
+
+// 1 valid receipt, 2 a device identity to verify against the live directory.
+// A web invitation without any device has no Ed25519 identity to pin.
+priv fn friend_receipt(data: std.json.DocNode) -> u32 {
+    let expected = data.get("expect") ?? return 0
+    let row = data.get("row") ?? return 0
+    if !row.is_object() || row.get("error") is .Some(_) { return 0 }
+    let action = field(expected,"kind")
+    let actor = field(expected,"actor")
+    let myself = parse_address(actor) ?? return 0
+    if myself.address != actor { return 0 }
+    let state = field(row,"status")
+    if action == "invite" || action == "accept" {
+        let inviter = field(row,"inviter_handle")
+        let address = field(row,"inviter_address")
+        let key = field(row,"inviter_fingerprint")
+        if action == "invite" {
+            if address != actor || inviter != myself.handle ||
+                field(expected,"fp") != key || !evidence_key(key) ||
+                field(expected,"url") != "matched" || (host_time(row,"expires_in") ?? 0) == 0 { return 0 }
+            return 1
+        }
+        if state != "pending_inviter_confirm" || !label(inviter,false) || inviter == myself.handle ||
+            field(row,"acceptor_handle") != myself.handle || field(row,"acceptor_address") != actor ||
+            !shared_set(expected,row) { return 0 }
+        let domain = myself.domain
+        if address == "$inviter.$domain" && key.starts_with("owner:") && key.len() == 22 &&
+            lower_hex(key[6..22]) { return 1 }
+        let other = parse_address(address) ?? return 0
+        if other.handle != inviter || other.domain != domain || other.address != address || !evidence_key(key) { return 0 }
+        return 2
+    }
+    let peer = field(expected,"peer")
+    if !label(peer,false) || peer == myself.handle { return 0 }
+    if action == "remove" {
+        if state == "removed" && field(row,"handle") == peer && host_time(row,"disconnected_ws") is .Some(_) &&
+            row.get("queues_purged") is .Some(purged) && purged.as_bool() == .Some(true) { return 1 }
+        return 0
+    }
+    if field(row,"friend_handle") != peer { return 0 }
+    if action == "confirm" {
+        if state != "active" { return 0 }
+        if row.get("already_active") is .Some(current) && current.as_bool() == .Some(true) {
+            if row.get("allowed_agents") is .Some(_) || row.get("granted_tier") is .Some(_) { return 0 }
+            return 1
+        }
+        if field(row,"confirmed_by") == myself.handle && field(row,"granted_tier") == "L1" &&
+            shared_set(expected,row) { return 1 }
+        return 0
+    }
+    if state != "updated" { return 0 }
+    if action == "share" && shared_set(expected,row) { return 1 }
+    if action == "lower" && field(expected,"tier") == "L1" && field(row,"granted_tier") == "L1" &&
+        row.get("agent_id") is .None { return 1 }
+    0
+}
+
+@export("aimp_friend_receipt") pub fn aimp_friend_receipt(input: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    friend_receipt(doc.root())
+}

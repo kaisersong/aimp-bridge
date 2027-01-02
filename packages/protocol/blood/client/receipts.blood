@@ -1,0 +1,83 @@
+namespace aimp
+
+// The ordering of these codes belongs to the original receipt transition
+// ABI (expired = 3), distinct from the mailbox storage protocol.
+@export("aimp_receipt_code") pub fn aimp_receipt_code(raw: [u8]) -> u32 {
+    decide_receipt_code(raw)
+}
+
+priv fn decide_receipt_code(raw: [u8]) -> u32 {
+    let state = std.text.from_utf8_slice(raw) ?? return 0
+    receipt_value(state)
+}
+
+priv fn receipt_value(state: str) -> u32 {
+    if state == "waiting" { return 1 }
+    if state == "delivered" { return 2 }
+    if state == "expired" { return 3 }
+    if state == "held_for_review" { return 4 }
+    0
+}
+
+// The service assigns the message ID. A legacy compact submission may
+// omit the principal tuple. If present, all four fields have to agree with
+// the immutable outgoing envelope. Neither a status GET nor an inbox ACK
+// accepts the 202 used when a submission is queued.
+priv fn receipt_parties(row: std.json.DocNode, sender: Endpoint, target: Endpoint) -> bool {
+    if row.get("deduplicated") is .Some(flag) && !(flag.as_bool() is .Some(_)) { return false }
+    if row.get("effective_tier") is .Some(_) && !snapshot_tier(field(row,"effective_tier")) { return false }
+    if row.get("sender_owner_handle") is .Some(_) || row.get("sender_agent_id") is .Some(_) ||
+        row.get("recipient_owner_handle") is .Some(_) || row.get("recipient_agent_id") is .Some(_) {
+        if field(row,"sender_owner_handle") != sender.handle || field(row,"sender_agent_id") != sender.name ||
+            field(row,"recipient_owner_handle") != target.handle || field(row,"recipient_agent_id") != target.name { return false }
+    }
+    true
+}
+
+@export("aimp_receipt_http") pub fn aimp_receipt_http(mode: u32, http: u32, actor: [u8], to: [u8], expected: [u8], input: [u8]) -> u32 {
+    if mode > 2 || http != 200 && !(mode == 0 && http == 202) { return 0 }
+    let own = std.text.from_utf8_slice(actor) ?? return 0
+    let peer = std.text.from_utf8_slice(to) ?? return 0
+    let sender = parse_address(own) ?? return 0
+    let target = parse_address(peer) ?? return 0
+    if sender.address != own || target.address != peer { return 0 }
+    let doc = strict(input) ?? return 0
+    let row = doc.root()
+    let id = field(row,"id")
+    if !wire_id(id) || row.get("error") is .Some(_) { return 0 }
+    if row.get("recipient") is .Some(_) && field(row,"recipient") != peer { return 0 }
+    if mode != 0 {
+        let wanted = std.text.from_utf8_slice(expected) ?? return 0
+        if id != wanted { return 0 }
+        let from = field(row,"sender_address")
+        let origin = parse_address(from) ?? return 0
+        if from != origin.address || peer != own && from != own { return 0 }
+        // The native status-only CLI also reads legacy compact rows.
+        // Absence of both timestamps is independent of an invalid pair.
+        if mode == 1 || row.get("queued_at_ms") is .Some(_) || row.get("expires_at_ms") is .Some(_) {
+            let queued = host_time(row,"queued_at_ms") ?? return 0
+            let expires = host_time(row,"expires_at_ms") ?? return 0
+            if expires < queued { return 0 }
+        }
+        if !receipt_parties(row,origin,target) { return 0 }
+    } else {
+        if expected.len() != 0 || !receipt_parties(row,sender,target) { return 0 }
+        if row.get("sender_address") is .Some(_) && field(row,"sender_address") != own { return 0 }
+    }
+    let state = field(row,"status")
+    receipt_value(state)
+}
+
+@export("aimp_ack_count") pub fn aimp_ack_count(http: u32, unique: u32, count: f64) -> u32 {
+    if http != 200 || !(count >= 0.0 && count <= unique.to_f64()) { return 0 }
+    if count.to_u32().to_f64() == count { return 1 }
+    0
+}
+
+// Address books from older relays have no account echo. A present header
+// is authoritative and can only narrow the principal that signed this read.
+@export("aimp_client_read") pub fn aimp_client_read(http: u32, shape: u32, error: u32, header: u32, same: u32) -> u32 {
+    if http != 200 || shape != 1 || error != 0 { return 0 }
+    if header == 0 || header == 1 && same == 1 { return 1 }
+    0
+}

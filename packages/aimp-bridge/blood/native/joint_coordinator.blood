@@ -1,0 +1,138 @@
+namespace aimp
+
+priv struct Joint {
+    client:Session, id:str, dir:str, scope:str, a:str, b:str, until:u64, project:str, dispatch:str
+}
+
+priv fn joint_directory(dir:str,id:str) -> str fails { BridgeFault } {
+    ensure(aimp_joint_id(id)==1,"invalid_joint_id")?
+    join_path(join_path(dir,"joint"),id)
+}
+
+priv fn joint_identity(s:Session) -> str {sha(arr([s.cfg.clone(),q(s.fp),q(s.base)]))}
+priv fn scope_name(scope:str) -> str {sha(scope)[0..32].clone()}
+
+priv fn joint_prepare(s:Session,opts:str) -> str needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let a=j(opts,"a")
+    let b=j(opts,"b")
+    let brief=record(j(opts,"brief"))?
+    let goal=shared_brief(brief)?
+    let live=participants(s,a,b)?
+    let view=obj(["from",q(s.address),"a",q(a),"b",q(b),"goal",q(goal),"focuses",joint_focuses()])
+    let _=confirm_action(opts,"prepare","仅确认一次联合任务。两位收件人将看到同一目标与资料，直接交换初稿和评语，分别回传修订。发起端仅可从以下职责中各选一项，不能修改材料。55 分钟有效，确认后尚未发出。\n$view")?
+    let check=participants(s,a,b)?
+    ensure(j(check,"stamp")==j(live,"stamp") && config(s.dir)?==s.cfg,"joint_authorization_changed")?
+    let t=now()
+    let until=t+aimp_joint_limit(0).to_u64()
+    let scope=obj(["nonce",q(random_hex(16)?),"self",q(s.address),"identity",q(joint_identity(s)),
+        "a",q(a),"b",q(b),"brief",brief,"stamp",raw(live,"stamp"),"since","$t","until","$until"])
+    let id=scope_name(scope)
+    let dir=joint_directory(s.dir,id)?
+    mkdirs(dir)?
+    save_json(join_path(dir,"scope.json"),scope,true)?
+    obj(["id",q(id),"state",q("prepared"),"from",q(s.address),"a",q(a),"b",q(b),"expires",q(stamp(until)),
+        "mcp",arr([q("mcp"),q("--joint"),q(id)])])
+}
+
+priv fn joint_current(ctx:Joint,active:bool=true) needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let s=ctx.client
+    current(s)?
+    let scope=record(join_path(ctx.dir,"scope.json"))?
+    let status=aimp_joint_current(bit(scope_name(ctx.scope)==ctx.id),bit(scope_name(scope)==ctx.id),
+        bit(joint_identity(s)==j(scope,"identity") && config(s.dir)?==s.cfg),bit(j(scope,"self")==s.address),
+        bit(Platform.kind(join_path(ctx.dir,"closed"))!=0))
+    ensure(status!=0,"joint_identity_or_scope_changed")?
+    ensure(status==1,"joint_closed")?
+    if active {ensure(aimp_joint_window(real_field(scope,"since"),now().to_f64(),real_field(scope,"until"))==1,"joint_expired")?}
+}
+
+priv fn joint_session(dir:str,id:str) -> Joint needs { Platform, std.sys.Env, std.sys.Clock } fails { BridgeFault } {
+    let root=joint_directory(dir,id)?
+    let scope=record(join_path(root,"scope.json"))?
+    ensure(scope_name(scope)==id,"joint_identity_or_scope_changed")?
+    let ctx=Joint {client:session(dir)?,id:id.clone(),dir:root.clone(),scope:scope.clone(),a:j(scope,"a"),b:j(scope,"b"),
+        until:num(scope,"until"),project:j(raw(scope,"brief"),"project"),dispatch:join_path(root,"dispatch.json")}
+    joint_current(ctx,false)?
+    ctx
+}
+
+priv fn joint_live(ctx:Joint) -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    joint_current(ctx)?
+    let live=participants(ctx.client,ctx.a,ctx.b)?
+    joint_current(ctx)?
+    ensure(j(live,"stamp")==j(ctx.scope,"stamp"),"joint_authorization_changed")?
+    live
+}
+
+priv fn joint_tasks(ctx:Joint,plan:str) -> str fails { BridgeFault } {
+    ensure(aimp_joint_plan(plan)==1,"choose_two_distinct_listed_focuses")?
+    let goal=shared_brief(raw(ctx.scope,"brief"))?
+    let tasks=obj(["a",q(focus_task(j(plan,"focus_a"))),"b",q(focus_task(j(plan,"focus_b")))])
+    let token=joint_context(ctx.id,ctx.client.address,ctx.a,ctx.b,ctx.project,goal,ctx.until,sha(j(tasks,"a")),sha(j(tasks,"b")))
+    let assignment=obj(["context",q(token)])
+    for side in ["a","b"] {
+        let other=other_slot(side)
+        let data=obj(["id",q(ctx.id),"kind",q("assign"),"slot",q(side),"peer",raw(ctx.scope,other),"goal",q(goal),
+            "task",raw(tasks,side),"until","${ctx.until}","peer_task_hash",q(sha(j(tasks,other)))])
+        let body=joint_frame(ctx.client.address,ctx.project,data)
+        ensure(safe_joint(body,aimp_joint_limit(2)),"joint_payload_invalid")?
+        assignment=patch(assignment,[side.clone(),q(body)])
+    }
+    assignment
+}
+
+priv fn joint_post(ctx:Joint,side:str,body:str) needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let thread=joint_thread(ctx.id,side)
+    let _=joint_live(ctx)?
+    let receipt=collab_send(ctx.client,j(ctx.scope,side),"propose",body,thread,"${thread}_assign",ctx.until)?
+    save_json(join_path(ctx.dir,"$side.json"),patch(receipt,["slot",q(side)]),true)?
+}
+
+priv fn joint_dispatch(ctx:Joint,plan:str) needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let tasks=joint_tasks(ctx,plan)?
+    if Platform.kind(ctx.dispatch)==0 {
+        let _=joint_live(ctx)?
+        // One exclusive record claims BOTH sends. Never fill an uncertain
+        // receipt by posting again after a disconnect or a racing caller.
+        let own=true
+        save_json(ctx.dispatch,plan,true) catch {BridgeFault.Issue {why} => {
+            ensure(Platform.kind(ctx.dispatch)==1,why)?
+            own=false
+        }}
+        if own {
+            for side in ["a","b"] {
+                joint_post(ctx,side,j(tasks,side)) catch {BridgeFault.Issue {why} => {Platform.close()}}
+            }
+        }
+    }
+    let prior=record(ctx.dispatch)?
+    ensure(aimp_joint_plan(prior)==1 && j(prior,"focus_a")==j(plan,"focus_a") && j(prior,"focus_b")==j(plan,"focus_b"),
+        "joint_already_dispatched")?
+    joint_current(ctx)?
+}
+
+priv fn joint_connection(ctx:Joint,host:str) -> str needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    joint_current(ctx)?
+    let exe=take_text(Platform.path())?
+    let root=take_text(Platform.absolute(ctx.client.dir))?
+    let args=arr([q("mcp"),q("--data-dir"),q(root),q("--joint"),q(ctx.id)])
+    let server=obj(["command",q(exe),"args",args.clone()])
+    if host=="mcp" {return obj(["mcpServers",obj(["aimp",server])])}
+    if host=="xiaok" {
+        let spec=patch(server,["name",q("aimp"),"type",q("stdio"),"protocol",obj(["mode",q("legacy")])])
+        return obj(["plugin",obj(["name",q("aimp-joint"),"version",q("1.0.0"),"mcpServers",arr([spec])])])
+    }
+    ensure(host=="codex","unknown_joint_host")?
+    let config=patch(server,["required","true","startup_timeout_sec","30","tool_timeout_sec","180"])
+    let tools:Vec<str>=[]
+    for i in 0..4 {
+        let tool=txt_mcp_registry(5,i.to_u32(),16384)
+        let name=j(tool,"name")
+        if !name.is_empty() {tools.push(q(name))}
+    }
+    config=patch(config,["enabled_tools",arr(tools)])
+    for tool in tools {config=patch(config,["tools.${text_of(tool)}.approval_mode",q("approve")])}
+    let out:Vec<str>=[]
+    for k in keys(config) {out.push(q("-c"));out.push(q("mcp_servers.aimp.$k=${raw(config,k)}"))}
+    obj(["args",arr(out)])
+}

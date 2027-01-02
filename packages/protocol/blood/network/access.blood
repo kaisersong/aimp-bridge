@@ -1,0 +1,112 @@
+namespace aimp
+
+// Materialize a grant only from the exact current directory and both
+// directional exposures. A link ID is a binding, never inferred from L3.
+priv fn access_grant(input: std.json.DocNode) -> Option<str> {
+    let me = parse_address(field(input,"self")) ?? return .None
+    let peer = parse_address(field(input,"peer")) ?? return .None
+    let kind = field(input,"kind")
+    if kind != "chat" && kind != "proposal" { return .None }
+    if me.address == peer.address || me.domain != peer.domain ||
+        me.address != field(input,"self") || peer.address != field(input,"peer") { return .None }
+    let data = input.get("data") ?? return .None
+    if me.handle == peer.handle {
+        let agents = data.get("own_agents") ?? return .None
+        if agents.is_array() && own(agents,me) && own(agents,peer) { return .Some("\"self\"") }
+        return .None
+    }
+    let friends = data.get("friends") ?? return .None
+    if !friends.is_array() { return .None }
+    let it = friends.elems()
+    let result: Option<str> = .None
+    loop {
+        let .Some(row) = it.next(friends) else { break }
+        let name = field(row,"handle")
+        if std.text.ascii_lower_str(name) != peer.handle { continue }
+        if name != peer.handle || field(row,"status") != "active" || result is .Some(_) { return .None }
+        let outward = exposure(row,"peer_exposed_agents",peer,true) ?? return .None
+        let back = exposure(row,"my_exposed_agents",me,false) ?? return .None
+        let link = link_code(row)
+        if outward < 1 || back < 1 || link > 1 { return .None }
+        if kind == "proposal" {
+            if decide_diagnose(outward,back,link) != 7 { return .None }
+            let _ = friend_plan(input,data,row,me,peer) ?? return .None
+        }
+        if link == 1 {
+            if outward != 3 || back != 3 { return .None }
+            let owner = row.get("owner_link") ?? return .None
+            let id = field(owner,"id")
+            result = .Some("\"link:$id\"")
+        } else { result = .Some("\"peer\"") }
+    }
+    result
+}
+
+@export("aimp_grant") pub fn aimp_grant(input: [u8], mut dst: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    write_output(access_grant(doc.root()) ?? "null",mut dst)
+}
+
+// The contact list is a read-only projection. Process each friend in the
+// original order and never send the host free-form network text or reasons.
+priv fn contacts(input: std.json.DocNode) -> Option<str> {
+    let me = parse_address(field(input,"self")) ?? return .None
+    let data = input.get("data") ?? return .None
+    let friends = data.get("friends") ?? return .None
+    if !friends.is_array() { return .None }
+    let entries = ""
+    let seen = Set.new<str>()
+    let has_own = false
+    if data.get("own_agents") is .Some(agents) && agents.is_array() {
+        has_own = true
+        let it = agents.elems()
+        loop {
+            let .Some(row) = it.next(agents) else { break }
+            let address = field(row,"address")
+            let .Some(endpoint) = parse_address(address) else { continue }
+            if endpoint.address != address || endpoint.handle != me.handle || endpoint.domain != me.domain ||
+                address == me.address || field(row,"agent_id") != endpoint.name ||
+                field(row,"tier") != "L3" || !seen.insert(address.clone()) { continue }
+            let plan = if own(agents,me) && own(agents,endpoint) { SAME } else { UNAVAILABLE }
+            if !entries.is_empty() { entries.push(",") }
+            entries.push("[\"$address\",1,$plan]")
+        }
+    }
+    let names = Set.new<str>()
+    let duplicate = Set.new<str>()
+    let scan = friends.elems()
+    loop {
+        let .Some(row) = scan.next(friends) else { break }
+        let name = std.text.ascii_lower_str(field(row,"handle"))
+        if !names.insert(name.clone()) { let _ = duplicate.insert(name) }
+    }
+    let each = friends.elems()
+    loop {
+        let .Some(friend) = each.next(friends) else { break }
+        let owner = field(friend,"handle")
+        if field(friend,"status") != "active" || owner == me.handle { continue }
+        let .Some(rows) = friend.get("peer_exposed_agents") else { continue }
+        if !rows.is_array() { continue }
+        let it = rows.elems()
+        loop {
+            let .Some(row) = it.next(rows) else { break }
+            let address = field(row,"address")
+            let .Some(peer) = parse_address(address) else { continue }
+            if peer.address != address || peer.handle != owner || field(row,"owner_handle") != owner ||
+                peer.domain != me.domain || peer.name != field(row,"agent_id") || !seen.insert(address.clone()) { continue }
+            let repeated = duplicate.contains(owner)
+            let plan = if repeated { UNKNOWN } else { friend_plan(input,data,friend,me,peer) ?? UNKNOWN }
+            let kind: u32 = if !repeated && link_code(friend) == 1 && field(row,"tier") == "L3" { 2 } else { 0 }
+            if !entries.is_empty() { entries.push(",") }
+            entries.push("[\"$address\",$kind,$plan]")
+            if entries.len() > 4_194_000 { return .None }
+        }
+    }
+    let present = if has_own { "true" } else { "false" }
+    .Some("{\"own\":$present,\"rows\":[$entries]}")
+}
+
+@export("aimp_contacts") pub fn aimp_contacts(input: [u8], mut dst: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    write_output(contacts(doc.root()) ?? return 0,mut dst)
+}

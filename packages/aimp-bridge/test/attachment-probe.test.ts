@@ -68,7 +68,12 @@ it("does not probe again after denial, unknown errors or an unavailable endpoint
     await expect(x.probe()).rejects.toThrow(reason);
     expect(x.calls()).toBe(2);
   }
-  for(const decision of [unavailable("timeout","authorize"),unavailable("timeout","probe","lan"),
+  // An authorization timeout is indeterminate. It cannot authorize a
+  // fallback even if the adapter misclassified it as route exhaustion.
+  const auth=fixture([unavailable("timeout","authorize"),ready]);
+  await expect(auth.probe()).rejects.toThrow("auth_unavailable");
+  expect(auth.calls()).toBe(1);
+  for(const decision of [unavailable("timeout","probe","lan"),
     unavailable("arbitrary_private_error"),unavailable("tailscale_stopped"),{status:"unreachable",reason:"paths_exhausted"}]){
     const x=fixture([decision,ready]);
     await expect(x.probe()).resolves.toBe(false);
@@ -82,4 +87,48 @@ it("does not probe again after denial, unknown errors or an unavailable endpoint
   delete absent.f.cards[absent.key];
   await expect(absent.probe()).resolves.toBe(false);
   expect(absent.calls()).toBe(0);
+});
+
+it("never treats an authorization or integrity failure as a reason to fall back",async()=>{
+  for(const reason of ["denied","expired","auth_unavailable","integrity_failed","identity_mismatch"]){
+    const x=fixture([unavailable(reason),ready],"auto");
+    await expect(x.probe()).rejects.toThrow(reason);
+    expect(x.calls()).toBe(1);
+    expect(x.f.claims).toEqual({});
+  }
+});
+it("does not retain a successful probe obtained after the grant became inactive",async()=>{
+  const x=fixture([ready]);
+  x.live.mockReturnValueOnce(true).mockReturnValueOnce(true).mockReturnValue(false);
+  await expect(x.probe()).rejects.toThrow("blocked");
+  expect(x.f.probes?.[x.key]??[]).not.toContain("ready");
+});
+it("does not repeat a spent probe budget on resume",async()=>{
+  const x=fixture([ready]);
+  x.f.probes={[x.key]:["timeout","timeout","timeout"]};
+  await expect(x.probe()).resolves.toBe(false);
+  expect(x.calls()).toBe(0);
+});
+
+it("refuses ambiguous exhaustion in automatic mode, even when a later route would work",async()=>{
+  for(const result of [unavailable("unrecognized_client_error"),unavailable("timeout","probe","lan"),
+    {status:"unreachable",reason:"paths_exhausted"}]){
+    const x=fixture([result,ready],"auto");
+    await expect(x.probe()).rejects.toThrow("probe_rejected");
+    expect(x.calls()).toBe(1);
+    expect(x.f.probes).toBeUndefined();
+  }
+});
+
+it("reauthorizes an interrupted route proposal without downgrading a successful observation",async()=>{
+  const x=fixture([],"auto");
+  x.f.probes={[x.key]:["ready"]};
+  await expect(x.probe()).resolves.toBe(true);
+  expect(x.calls()).toBe(0);
+  expect(x.authorize).toHaveBeenCalledOnce();
+  x.authorize.mockRejectedValueOnce(new Error("authorization_changed"));
+  await expect(x.probe()).rejects.toThrow("authorization_changed");
+  expect(x.calls()).toBe(0);
+  x.f.probes={[x.key]:["paths_exhausted"]};
+  await expect(x.probe()).rejects.toThrow("probe_rejected");
 });

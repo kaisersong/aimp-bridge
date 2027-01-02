@@ -1,0 +1,162 @@
+namespace aimp
+
+// Route the raw (percent-encoded) path. The host only decodes parameters
+// after a match, and still authenticates the exact original Request.
+priv fn segment(s: str) -> bool { !s.is_empty() && !s.contains("/") }
+
+priv fn code_segment(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !form_byte(2,c.to_u32()) { return false }
+    }
+    true
+}
+
+priv fn group_route(m: str, p: str) -> str {
+    let base = "/aimp/v1/groups"
+    if m == "GET" {
+        if p == base { return "group.list" }
+        if p == "/aimp/v1/groups/relay-key" { return "group.key" }
+        if p == "/aimp/v1/groups/invites" { return "group.invitations" }
+    }
+    if m == "POST" {
+        if p == base { return "group.create" }
+        if p == "/aimp/v1/groups/invites/decline" { return "group.decline" }
+        if p == "/aimp/v1/groups/invites/accept" { return "group.accept" }
+    }
+    if !p.starts_with("/aimp/v1/groups/") { return "missing" }
+    let start = base.len()+1
+    let end = std.bytes.find_byte(p,start,p.len(),47)
+    if end == start || end+1 == p.len() { return "missing" }
+    let sub = if end == p.len() { "" } else { p[end+1..p.len()].clone() }
+    if m == "GET" {
+        if sub.is_empty() { return "group.detail" }
+        if sub == "traces" { return "group.traces" }
+        if sub == "messages" || sub == "pull" { return "group.pull" }
+        if sub == "pending" { return "group.pending" }
+        if sub == "roster" { return "group.roster" }
+    }
+    if m == "POST" {
+        if sub == "settings" { return "group.settings" }
+        if sub == "members" { return "group.members" }
+        if sub == "invites" { return "group.invite" }
+        if sub == "leave" { return "group.leave" }
+        if sub == "kick" { return "group.kick" }
+        if sub == "dissolve" { return "group.dissolve" }
+        if sub == "wake-mode" { return "group.wake_mode" }
+        if sub == "brake/reset" { return "group.brake" }
+        if sub == "messages" { return "group.send" }
+        if sub == "pending/ack" { return "group.ack_pending" }
+        if sub == "wake-grants" { return "group.grant" }
+        if sub == "cursor" || sub == "ack" { return "group.cursor" }
+    }
+    // Unknown subpaths must still reject malformed escaped group IDs.
+    "group.unknown"
+}
+
+priv fn contacts_route(m: str, tail: str) -> str {
+    if m == "GET" && tail == "invites/status" { return "friend.status" }
+    if m == "POST" {
+        if tail == "invites" { return "friend.invite" }
+        if tail == "accept" { return "friend.accept" }
+        if tail == "confirm" { return "friend.confirm" }
+    }
+    let at = std.bytes.find_byte(tail,0,tail.len(),47)
+    if at == 0 { return "missing" }
+    if at == tail.len() {
+        if m == "DELETE" { return "friend.remove" }
+        return "missing"
+    }
+    let sub = tail[at+1..tail.len()].clone()
+    if sub == "turn-brake" || sub == "turn-brake/continue" || sub == "turn-brake/limit" {
+        if m != "POST" { return "friend.method" }
+        return "friend.brake"
+    }
+    if sub == "agents" && (m == "GET" || m == "PATCH" || m == "PUT") { return "friend.agents" }
+    if sub == "permissions" && (m == "PATCH" || m == "POST") { return "friend.permissions" }
+    if sub == "revoke" && m == "POST" { return "friend.remove" }
+    "missing"
+}
+
+priv fn with_param(p: str, prefix: str, suffix: str) -> bool {
+    p.len() > prefix.len()+suffix.len() && p.starts_with(prefix) && p.ends_with(suffix) &&
+        segment(p[prefix.len()..p.len()-suffix.len()])
+}
+
+priv fn network_route(m: str, p: str) -> str {
+    if m == "GET" {
+        if p == "/health" || p == "/v1/ping" { return "health" }
+        if p == web_path("landing") { return "web.landing" }
+        if p == web_path("llmsTxt") { return "web.llms" }
+        if p == web_path("skillMd") { return "web.skill" }
+        if p == web_path("wellKnown") { return "web.discovery" }
+        if p == web_path("signup") { return "web.signup" }
+        if p == web_path("login") { return "web.login" }
+        let invite = web_path("friendInvite")
+        if with_param(p,"$invite/","") { return "web.invite" }
+        if p == web_path("existingEmail") { return "web.email" }
+        if p == web_path("contacts") { return "web.contacts" }
+        if p == web_path("agents") { return "web.agents" }
+        if p == web_path("groups") || (p.len() == 44 && p.starts_with("/groups/grp_") && lower_hex(p[12..44])) { return "web.groups" }
+        if p == web_path("deviceClaim") { return "web.link" }
+        if p == "/auth/github/start" { return "github.start" }
+        if p == "/auth/github/callback" { return "github.return" }
+        if p == "/aimp/v1/auth/summary" { return "auth.summary" }
+        if p == "/aimp/v1/auth/agents" { return "auth.agents" }
+        if p == "/aimp/v1/auth/me" { return "auth.me" }
+        if p == "/aimp/v1/users/me/agents" { return "me.agents" }
+        for prefix in ["/aimp/v1/link/device-requests/","/aimp/v1/device-links/"] {
+            if p.starts_with(prefix) && code_segment(p[prefix.len()..p.len()]) { return "link.info" }
+        }
+        let resolve = "/aimp/v1/directory/resolve/"
+        if p.starts_with(resolve) && p.len() > resolve.len() { return "directory.resolve" }
+        if p == "/aimp/v1/friends" { return "friend.list" }
+        if with_param(p,"/aimp/v1/host-wakes/","") { return "host.connect" }
+        if with_param(p,"/aimp/v1/messages/","/status") { return "message.status" }
+        if p == "/aimp/v1/messages/pending" { return "message.pending" }
+        let ws = "/aimp/v1/ws/"
+        if p.starts_with(ws) && p.len() > ws.len() { return "inbox.ws" }
+    }
+    if p.starts_with("/skills/") || p.starts_with("/.well-known/") { return "web.resource" }
+    let agents = "/aimp/v1/auth/agents/"
+    if m == "DELETE" && p.starts_with(agents) && label(p[agents.len()..p.len()],true) { return "auth.delete" }
+    if (m == "GET" || m == "POST") && p == "/aimp/v1/devices/existing-email" { return "device.email" }
+    if m == "PATCH" && p == "/aimp/v1/auth/email" { return "auth.update" }
+    if m == "POST" {
+        if p == "/aimp/v1/auth/login/code" || p == "/aimp/v1/auth/login" || p == "/aimp/v1/auth/login/select" { return "auth.login" }
+        if p == "/aimp/v1/auth/existing-email" { return "auth.verify" }
+        if p == "/aimp/v1/auth/email/code" { return "auth.email_code" }
+        if p == "/aimp/v1/auth/logout" { return "auth.logout" }
+        if p == "/aimp/v1/users/email-code" { return "signup.code" }
+        if p == "/aimp/v1/owners/register" || p == "/aimp/v1/users/register" { return "signup.register" }
+        if p == "/aimp/v1/link/device-requests" { return "link.start" }
+        if p == "/aimp/v1/link/device-requests/approve" { return "link.approve" }
+        if with_param(p,"/aimp/v1/device-links/","/approve") { return "link.approve_code" }
+        if p == "/aimp/v1/link/device-requests/poll" { return "link.poll" }
+        if with_param(p,"/aimp/v1/devices/","/revoke") { return "device.revoke" }
+        if p == "/aimp/v1/owner-links" { return "owner.link" }
+        if p == "/aimp/v1/permission-requests" { return "friend.request" }
+        if p == "/aimp/v1/host-wakes" { return "host.authorize" }
+        if p == "/aimp/v1/messages" { return "message.send" }
+        if p == "/aimp/v1/messages/pending/ack" { return "message.ack" }
+    }
+    let contacts = "/aimp/v1/friends/"
+    if p.starts_with(contacts) { return contacts_route(m,p[contacts.len()..p.len()]) }
+    if p.starts_with("/aimp/v1/groups") { return group_route(m,p) }
+    "missing"
+}
+
+@export("aimp_route") pub fn aimp_route(method: [u8], path: [u8], mut dst: [u8]) -> u32 {
+    let m = std.text.from_utf8_slice(method) ?? return 0
+    let p = std.text.from_utf8_slice(path) ?? return 0
+    emit_text(network_route(m,p),mut dst)
+}
+
+// Only /health may echo a release correlation marker. Never reflect
+// arbitrary headers, even when several probes arrived together.
+@export("aimp_health_probe") pub fn aimp_health_probe(path: [u8], probe: [u8]) -> u32 {
+    if (std.text.from_utf8_slice(path) ?? "") != "/health" || probe.len() != 32 { return 0 }
+    if lower_hex(std.text.from_utf8_slice(probe) ?? "") { return 1 }
+    0
+}

@@ -1,0 +1,98 @@
+namespace aimp
+
+priv fn traditional_regions() -> str { "hant|tw|hk|mo" }
+
+// Browser, saved-cookie and URL language negotiation. Each tag must be a
+// supported base followed by zero or more 1..8 character ASCII subtags.
+priv fn web_tag(raw: str) -> u32 {
+    if raw.len() < 2 || raw.byte(0) >= 128 || raw.byte(1) >= 128 { return 0 }
+    let s = std.text.ascii_lower_str(raw)
+    let base = s[0..2].clone()
+    let code: u32 = if base == "en" { 1 } else if base == "zh" { 2 }
+        else if base == "ja" { 4 } else if base == "ko" { 5 } else if base == "es" { 6 }
+        else if base == "pt" { 7 } else { return 0 }
+    let i: u64 = 2
+    while i < s.len() {
+        if s.byte(i) != 45 { return 0 }
+        let start = i + 1
+        i = start
+        while i < s.len() && s.byte(i) != 45 {
+            let c = s.byte(i)
+            if !(c >= 97 && c <= 122 || c >= 48 && c <= 57) || i >= start + 8 { return 0 }
+            i += 1
+        }
+        if i == start { return 0 }
+        if code == 2 && start == 3 {
+            let script_tag = s[start..i].clone()
+            for variant in traditional_regions().split("|") {
+                if script_tag == variant { code = 3 }
+            }
+        }
+    }
+    code
+}
+
+// Integer quality avoids rounding and retains header order on a tie.
+priv fn quality(raw: str) -> u32 {
+    let s = js_trim(raw)
+    if s.is_empty() || (s.byte(0) != 113 && s.byte(0) != 81) { return 0 }
+    let tail = js_trim(s[1..s.len()])
+    if !tail.starts_with("=") { return 0 }
+    let n = js_trim(tail[1..tail.len()])
+    if n.is_empty() || n.len() > 5 || (n.byte(0) != 48 && n.byte(0) != 49) { return 0 }
+    let q: u32 = if n.byte(0) == 49 { 1000 } else { 0 }
+    if n.len() == 1 { return q }
+    if n.byte(1) != 46 { return 0 }
+    let factor: u32 = 100
+    for i in 2..n.len() {
+        let c = n.byte(i)
+        if c < 48 || c > 57 { return 0 }
+        q += (c.to_u32() - 48) * factor
+        factor /= 10
+    }
+    if q > 1000 { return 0 }
+    q
+}
+
+priv fn browser_language(header: str) -> u32 {
+    let best: u32 = 0
+    let weight: u32 = 0
+    for part in header.split(",") {
+        let p = js_trim(part)
+        let at = std.bytes.find_byte(p, 0, p.len(), 59)
+        let q = if at == p.len() { 1000 } else { quality(p[at+1..p.len()]) }
+        if q <= weight { continue }
+        let code = web_tag(js_trim(p[0..at]))
+        if code != 0 {
+            best = code
+            weight = q
+            if weight == 1000 { break }
+        }
+    }
+    best
+}
+
+priv fn saved_language(cookies: str) -> u32 {
+    let first = true
+    for part in cookies.split(";") {
+        let i: u64 = 0
+        if !first {
+            while i < part.len() && (part.byte(i) == 32 || part.byte(i) == 9) { i += 1 }
+        }
+        first = false
+        let key = "aimp_lang="
+        if part.len() > i + key.len() && part[i..part.len()].starts_with(key) {
+            return web_tag(part[i+key.len()..part.len()])
+        }
+    }
+    0
+}
+
+// 1..7 are the existing site languages. Bit 3 marks an explicit preference.
+@export("aimp_locale") pub fn aimp_locale(query: [u8], cookies: [u8], header: [u8]) -> u32 {
+    let requested = web_tag(std.text.from_utf8_slice(query) ?? "")
+    if requested != 0 { return requested + 8 }
+    let saved = saved_language(std.text.from_utf8_slice(cookies) ?? "")
+    if saved != 0 { return saved + 8 }
+    decide_language(0,0,browser_language(std.text.from_utf8_slice(header) ?? ""))
+}

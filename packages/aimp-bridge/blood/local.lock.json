@@ -1,0 +1,92 @@
+{
+  "compiler": "blood 0.0.30 (#76630ce8, store vintage #0a10e4f8)",
+  "flags": [
+    "build",
+    "aimp",
+    "--offline",
+    "--emit",
+    "cdylib",
+    "--release",
+    "--target",
+    "wasm32-unknown-unknown",
+    "--wasm-stack-size",
+    "131072"
+  ],
+  "upstream": {
+    "documents.blood": "9a56db11260155f9b8f7bc76d9594dabd5d636394d2c87c2bc51173cab2dbd26",
+    "structure.blood": "4bb72cf798490708aed61fde93b67bc25b7981dc4df2682c81496e28cf432751"
+  },
+  "sources": {
+    "control_types.blood": "8762b5dbe89ef18cccb163fbe6069990e75bc62a7b1df111cc78fec814cd897f",
+    "documents.blood": "56c2f103d24c481df18db13fae0c099abe483e437b8d51ae32c29a391bac587f",
+    "records.blood": "fcc96ee3f59fdb8407e8d34d2e9462f8294b1ca10d70631942f8af3d6958a866",
+    "structure.blood": "04cfe3b8840f2fd053c828e2cd2cbb2d7885933b487672df86a4fb66e1b7dd0b",
+    "text.blood": "271d9b85c1217cd2d13f522034f838369154f9ec2327bc8cf93bbd1e1966818b",
+    "assignment.blood": "efb7772559d19b19d84e675b295333d505450d42ed3090de231e0baea9ea55b6",
+    "evidence.blood": "3141e4bb8e3db5bb02fdc86378f51841da88605450cb85804d12f794f2ce1f38",
+    "inspect.blood": "d7c3701a3e5b82e6b235769832d6a2297b8845bf7262dc6939832b16ddb22a40",
+    "journal.blood": "255dff994615035b0d91b0e2e6703ab7915b2589bdac60f6f3b19da83ce73c32",
+    "mail_array.blood": "d3507f63741e69c701e2e2d3e3310303653f680bbf1d1731e46513fc8745552d",
+    "png.blood": "6035f8e06e37ba4882514ba82b2822e16c37f4bd815abf6b5023183f502eca3b",
+    "review.blood": "0b4926ac700d477403d8c4ebce0044a1aec3b9960d9de7de5b88814680536acc",
+    "scrub.blood": "8f351030fddedc945dda7440a98f4c669d7869ae9e46d5d8b7f73aaf399e5e40",
+    "series.blood": "71f6503d33d18dfaa424cafd9bb42d0de7a74ebaeb438869d138e84c9cc52668",
+    "utf.blood": "f3490239913b1324f1330ad721c7630a40eb6db23d1b1002bf3e96e497c05005",
+    "package.blood": "b46fa3886e48f7b3170fd96656d968a4759bb53c0e13a7b68a7cc09b2aa0819d"
+  },
+  "sha256": "12606999cfd31d22ef3603ef89f8864f6373660c1500b42de7fc0e2980985b1e",
+  "scrub": [
+    {
+      "id": 0,
+      "label": "PRIVATE_KEY",
+      "hint": "-----BEGIN ",
+      "text": "[REDACTED:PRIVATE_KEY]"
+    },
+    {
+      "id": 1,
+      "label": "GITHUB_TOKEN",
+      "hint": "gh[pousr]_|github_pat_",
+      "text": "[REDACTED:GITHUB_TOKEN]"
+    },
+    {
+      "id": 2,
+      "label": "AWS_ACCESS_KEY",
+      "hint": "AKIA|ASIA",
+      "text": "[REDACTED:AWS_ACCESS_KEY]"
+    },
+    {
+      "id": 3,
+      "label": "API_KEY",
+      "hint": "sk-|xai-",
+      "text": "[REDACTED:API_KEY]"
+    },
+    {
+      "id": 4,
+      "label": "AIMP_TOKEN",
+      "hint": "aimp_|own_",
+      "text": "[REDACTED:AIMP_TOKEN]"
+    },
+    {
+      "id": 5,
+      "label": "BEARER_TOKEN",
+      "hint": "[Bb][Ee][Aa][Rr][Ee][Rr]",
+      "text": "Bearer [REDACTED:BEARER_TOKEN]"
+    },
+    {
+      "id": 6,
+      "label": "OTP",
+      "hint": "[0-9]{6}",
+      "text": "[REDACTED:OTP]",
+      "first": "otp|验证码|动态码|校验码|verification|2fa|one[- ]time|passcode",
+      "last": "[0-9]{6}"
+    },
+    {
+      "id": 7,
+      "label": "OTP",
+      "hint": "[0-9]{6}",
+      "text": "[REDACTED:OTP]",
+      "first": "[0-9]{6}",
+      "last": "otp|验证码|动态码|校验码|verification|2fa|one[- ]time|passcode"
+    }
+  ]
+}

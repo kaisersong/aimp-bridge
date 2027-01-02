@@ -9,10 +9,18 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "build": "tsc --noEmit",
+    "build": "node blood/network.mjs --check && tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "test": "node blood/compile.mjs --check && vitest run",
-    "blood:build": "node blood/compile.mjs --build",
-    "blood:reproduce": "node blood/compile.mjs --reproduce"
+    "test": "node blood/network.mjs --check && node blood/compile.mjs --check && vitest run",
+    "blood:build": "node blood/network.mjs --build && node blood/compile.mjs --build",
+    "blood:reproduce": "node blood/check-capabilities.mjs && node blood/network.mjs --reproduce && node blood/compile.mjs --reproduce"
+  },
+  "imports": {
+    "#aimp-network-wasm": {
+      "aimp-bridge":"./src/network.client.ts",
+      "workerd": "./src/network.worker.ts",
+      "worker": "./src/network.worker.ts",
+      "default": "./src/network.node.ts"
+    }
   }
 }

@@ -1,0 +1,220 @@
+namespace aimp
+
+priv fn muse_presence(info:str,names:Vec<str>,clock:u64) -> str fails { BridgeFault } {
+    let me=raw(info,"Self")
+    let issue="host_presence_unavailable"
+    ensure(names.len()==2 && aimp_host_mesh(bit(j(info,"BackendState")=="Running"),bit(raw(me,"Online")=="true"),
+        bit(!js_trim(j(me,"ID")).is_empty()),real_field(me,"UserID",-1.0),names.len().to_u32(),bit(names[0]!=names[1]))==1,issue)?
+    let facts:Vec<u32>=[]
+    let seen:Vec<str>=[]
+    let nodes:Vec<str>=[]
+    let peers=raw(info,"Peer")
+    let identities=Set.new<str>()
+    for name in names {
+        let p=""
+        let count:u32=0
+        for key in keys(peers) {
+            let node=raw(peers,key)
+            if j(node,"HostName")==name && nth(j(node,"DNSName").split("."),0)==name {
+                p=node.clone()
+                count+=1
+            }
+        }
+        let shape=cli_in(raw(p,"Online"),"true,false") && cli_in(raw(p,"Active"),"true,false") &&
+            (!has(p,"LastSeen") || raw(p,"LastSeen")=="null" || raw(p,"LastSeen").starts_with("\""))
+        let ok=aimp_host_node(name,count,bit(!js_trim(j(p,"ID")).is_empty()),bit(j(p,"ID")!=j(me,"ID")),
+            bit(raw(p,"UserID")==raw(me,"UserID")),bit(shape))
+        ensure(ok!=2,"invalid_node_name")?
+        ensure(ok==1 && !p.is_empty(),issue)?
+        let at=millis(j(p,"LastSeen"))
+        facts.push(aimp_host_peer(bit(raw(p,"Online")=="true"),bit(raw(p,"Active")=="true"),at.to_f64(),clock.to_f64()))
+        seen.push("$at")
+        let digest=sha(arr([raw(me,"ID"),raw(me,"UserID"),raw(p,"ID")]))
+        ensure(identities.insert(digest.clone()),"invalid_node_pair")?
+        nodes.push(obj(["name",q(name),"identity",q(digest)]))
+    }
+    let state=aimp_presence(facts[0],facts[1])
+    obj(["offline",js(state==2),"observe",js(state==1),"seen",arr(seen),"nodes",arr(nodes)])
+}
+
+priv fn tail_status() -> str needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    let data=mac_command("/Applications/Tailscale.app/Contents/MacOS/Tailscale",["status","--json"])?
+    checked_json(data,"host_presence_unavailable")?
+}
+
+priv fn pinned_nodes(binding:str) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Process } fails { BridgeFault } {
+    let names:Vec<str>=[]
+    for node in items(raw(binding,"nodes")) {names.push(j(node,"name"))}
+    let presence=muse_presence(tail_status()?,names,now())?
+    ensure(raw(presence,"nodes")==raw(binding,"nodes"),"host_identity_changed")?
+    presence
+}
+
+priv fn muse_item(row:Ax) -> u8 {
+    let label=std.text.ascii_lower_str(row.label)
+    if row.role=="AXButton" {
+        if label=="主聊天 未读更新" {return 2}
+        if cli_in(label,"主聊天,main chat") {return 1}
+        if cli_in(label,"停止,stop") {return if row.enabled {6} else {0}}
+        if cli_in(label,"重试,重新发送,retry,resend") {return 15}
+        if cli_in(label,"发送,发送消息,send,send message") {return if row.enabled && !row.token.is_empty() {12} else {13}}
+        if pending_label(label) {return 5}
+        return 0
+    }
+    if cli_in(row.role,"AXSheet,AXDialog,AXAlert") {return 5}
+    if row.role=="AXPopUpButton" && label=="旁聊选项" {return 3}
+    if row.role=="AXWebArea" {return 4}
+    if row.role=="AXTextArea" {return 11}
+    if cli_in(row.role,"AXMenu,AXProgressIndicator") {return 14}
+    if row.role=="AXStaticText" {
+        let text=row.text
+        if text.len()<=120 {
+            let value=std.text.ascii_lower_str(text).replace(".","").replace("…","").replace("。","")
+            if cli_in(value,"仍在发送中,发送中,still sending,sending") {return 7}
+            if cli_in(value,"未确认送达,发送失败,未发送,delivery unconfirmed,delivery not confirmed,send failed,not sent") {return 8}
+        }
+        let user=text.starts_with("用户消息：")
+        let prefix=if user {"用户消息：AIMP 唤醒通知 wake_"} else {"AIMP 唤醒通知 wake_"}
+        if text.starts_with(prefix) && text.len()>prefix.len()+32 {
+            let at=prefix.len()
+            let valid=for i in at..at+32 {
+                let b=text.byte(i)
+                if !(b>=48 && b<=57 || b>=97 && b<=102) {break false}
+            } else {true}
+            if valid && text[at+32..text.len()].starts_with("。") {return 9}
+        }
+        if user {return 10}
+    }
+    0
+}
+
+priv fn muse_notice_text(event:str) -> str fails { BridgeFault } {
+    let message=txt_muse_notice(event,384)
+    ensure(!message.is_empty() && message!="!","invalid_host_event")?
+    message
+}
+
+priv fn muse_pane_info(frame:AxFrame,target:str,readonly:bool=false) -> str fails { BridgeFault } {
+    let encoded=std.bytes.Bytes.new()
+    let h=frame.head
+    let count=frame.rows.len()
+    for row in frame.rows {
+        ensure(row.valid,"host_window_changed")?
+        let kind=muse_item(row)
+        let ref=if kind==4 {row.number} else {row.parent}
+        encoded.push_byte(kind)
+        encoded.push_u16_be(if ref==NO_SLOT {0} else {(ref+1).to_u16()})
+    }
+    let pane=txt_muse_pane(encoded.view_of(),bit(j(h,"app_name")=="Muse"),bit(j(h,"window_title")=="Muse"),
+        bit(num(h,"pid")==num(target,"pid")),bit(num(h,"window_id")==num(target,"window_id")),bit(raw(h,"truncated")=="false"),
+        bit(num(h,"total_element_count",NO_SLOT)==count),bit(num(h,"returned_element_count",NO_SLOT)==count),160)
+    let main=num(pane,"main")
+    ensure(main!=0 && main<=count,"host_window_changed")?
+    let block=num(pane,"block")
+    if !readonly && block!=0 {
+        fail .Issue {why:if block==3 {"host_history_unavailable"} else if block==2 {"host_submission_unconfirmed"} else {"host_submission_pending"}}
+    }
+    pane
+}
+
+priv fn muse_input(rows:Vec<Ax>,pane:str) -> Ax {
+    let n=num(pane,"input")
+    if n>0 && n<=rows.len() {return rows[n-1].clone()}
+    ax_parse("")
+}
+
+priv fn muse_idle(rows:Vec<Ax>,input:Ax) fails { BridgeFault } {
+    ensure(input.enabled && !input.token.is_empty() && input.plain,"host_composer_unavailable")?
+    let placeholder=input.value==input.hint && input.number!=NO_SLOT
+    let child=false
+    let active=false
+    for row in rows {
+        if placeholder && row.parent==input.number && row.role=="AXStaticText" && row.text==input.hint {child=true}
+        if row.role=="AXButton" && row.enabled && cli_in(std.text.ascii_lower_str(row.label),"发送,发送消息,send,send message") {active=true}
+    }
+    ensure(aimp_host_idle(bit(input.value.is_empty()),bit(placeholder),bit(child),bit(active))==1,"host_draft_present")?
+}
+
+priv fn muse_main(input:Ax) -> bool {
+    cli_in(std.text.ascii_lower_str(input.label),"消息,message,message muse")
+}
+
+priv fn muse_control(frame:AxFrame,target:str) -> str fails { BridgeFault } {
+    let pane=muse_pane_info(frame,target)?
+    let input=muse_input(frame.rows,pane)
+    ensure(input.enabled && !input.token.is_empty(),"host_composer_unavailable")?
+    let label=std.text.ascii_lower_str(input.label)
+    if !(label.starts_with("message in ") && label.len()>11 || label.starts_with("在") && label.ends_with("中发送消息") && label.len()>18 ||
+        label.starts_with("发消息到") && label.len()>12) {return ""}
+    muse_idle(frame.rows,input)?
+    let main=frame.rows[num(pane,"main")-1]
+    ensure(main.enabled && !main.selected && !main.token.is_empty(),"host_main_chat_unavailable")?
+    main.token.clone()
+}
+
+priv fn muse_areas(rows:Vec<Ax>,input:Ax) -> u32 {
+    if input.parent==NO_SLOT {return 0}
+    let count:u32=0
+    for row in rows {if row.role=="AXWebArea" && row.number==input.parent {count+=1}}
+    count
+}
+
+priv fn muse_pinned(rows:Vec<Ax>,input:Ax,pair:str) -> u32 fails { BridgeFault } {
+    let ids=items(raw(pair,"events"))
+    ensure(ids.len()==2,"host_notice_proof_unavailable")?
+    let slots:Vec<u64>=[]
+    let facts:Vec<u32>=[]
+    for id in ids {
+        let expected="用户消息：${muse_notice_text(text_of(id))?}"
+        let count:u32=0
+        let parent=NO_SLOT
+        let idx=NO_SLOT
+        for row in rows {
+            if row.role=="AXStaticText" && row.value==expected {count+=1;parent=row.parent;idx=row.number}
+        }
+        let fact=if count==0 {0u32} else {aimp_host_row(count,bit(parent==input.parent),bit(idx!=NO_SLOT),idx.to_f64(),input.number.to_f64())}
+        slots.push(idx)
+        facts.push(fact)
+    }
+    aimp_muse_scope(bit(ids[0]!=ids[1]),bit(input.number!=NO_SLOT),muse_areas(rows,input),facts[0],facts[1],bit(slots[0]<slots[1]))
+}
+
+priv fn muse_anchors(rows:Vec<Ax>,sender:str,recipient:str) -> Vec<str> {
+    let anchors:Vec<str>=[]
+    let seen=Set.new<str>()
+    for row in rows {
+        if row.role=="AXStaticText" && row.text.contains(sender) && row.text.contains(recipient) {
+            let digest=sha(q(row.text))
+            if seen.insert(digest.clone()) {anchors.push(digest)}
+        }
+    }
+    anchors
+}
+
+priv fn muse_composer(frame:AxFrame,target:str,binding:str,pair:str,expected:str="",submission:str="") -> str fails { BridgeFault } {
+    let pane=muse_pane_info(frame,target)?
+    let input=muse_input(frame.rows,pane)
+    let pinned=!pair.is_empty()
+    let anchors:u32=0
+    if !pinned {
+        let stored=items(raw(binding,"anchors"))
+        for value in muse_anchors(frame.rows,j(binding,"sender"),j(binding,"recipient")) {
+            for item in stored {if text_of(item)==value {anchors+=1;break}}
+        }
+    }
+    let copies:u32=0
+    if !submission.is_empty() {
+        for row in frame.rows {
+            if row.role=="AXStaticText" && (row.value==submission || row.value=="用户消息：$submission") &&
+                (input.number==NO_SLOT || row.parent!=input.number) {copies+=1}
+        }
+    }
+    let gate=aimp_muse_gate(bit(pinned),anchors,bit(pinned && muse_pinned(frame.rows,input,pair)?==2),
+        bit(input.enabled && !input.token.is_empty()),bit(muse_main(input)),bit(!expected.is_empty()),bit(input.value==expected),copies)
+    ensure(gate!=3,"host_conversation_changed")?
+    ensure(gate!=5,"host_text_unconfirmed")?
+    ensure(gate!=6,"host_submission_unconfirmed")?
+    ensure(gate==1 || gate==2,"host_composer_unavailable")?
+    if gate==1 {muse_idle(frame.rows,input)?}
+    input.token.clone()
+}

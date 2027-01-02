@@ -1,0 +1,134 @@
+namespace aimp
+
+// R2 is the only cloud origin. Sign a single immutable object and method.
+// Neither the credential, grant URL nor response body enters any diagnostic.
+priv fn storage_config(c:str,purpose:u32,key:str="",seconds:u64=0,receipt:str="") fails { BridgeFault } {
+    let shape=obj(["kind",raw(c,"kind"),"account",raw(c,"account"),"bucket",raw(c,"bucket"),"access",raw(c,"accessKeyId"),
+        "fields","${keys(c).len()}","secret","${utf16_size(j(c,"secretAccessKey"))}","key",q(key),"seconds","$seconds",
+        "receipt",q(receipt),"distinct",js(key!=receipt)])
+    let action=aimp_r2_config(shape,purpose)
+    ensure(action==1,if action==2 {"integrity_failed"} else if action==3 {"expired"} else {"unconfigured"})?
+}
+
+priv fn object_stamp(ms:u64) -> str {
+    stamp(ms-ms%1000).replace("-","").replace(":","").replace(".000Z","Z")
+}
+
+priv fn object_date(s:str) -> u64 {
+    if s.len()!=16 || !grant_date(s,s[0..8]) {return 0}
+    let time="${s[0..4]}-${s[4..6]}-${s[6..11]}:${s[11..13]}:${s[13..16]}"
+    millis(time)
+}
+
+priv fn object_signature(c:str,key:str,method:str,seconds:u64,at:u64) -> str fails { BridgeFault } {
+    storage_config(c,1,key,seconds)?
+    ensure(cli_in(method,"GET,PUT,HEAD"),"denied")?
+    let date=object_stamp(at)
+    ensure(date.len()==16,"expired")?
+    let day=date[0..8].clone()
+    let host="${j(c,"account")}.r2.cloudflarestorage.com"
+    let path="/${j(c,"bucket")}/aimp-v1/$key"
+    let scope="$day/auto/s3/aws4_request"
+    let cred=encode_uri("${j(c,"accessKeyId")}/$scope")
+    let headers=if method=="PUT" {"host;if-none-match"} else {"host"}
+    let fields=if method=="PUT" {"host:$host\nif-none-match:*\n"} else {"host:$host\n"}
+    let algorithm="AWS4-HMAC-SHA256"
+    let search="X-Amz-Algorithm=$algorithm&X-Amz-Credential=$cred&X-Amz-Date=$date&X-Amz-Expires=$seconds&X-Amz-SignedHeaders=${encode_uri(headers)}"
+    let canonical_request="$method\n$path\n$search\n$fields\n$headers\nUNSIGNED-PAYLOAD"
+    let to_sign="$algorithm\n$date\n$scope\n${sha(canonical_request)}"
+    let date_key=std.crypto.hmac_sha256("AWS4${j(c,"secretAccessKey")}",day)
+    let region_key=std.crypto.hmac_sha256(date_key,"auto")
+    let service_key=std.crypto.hmac_sha256(region_key,"s3")
+    let signing=std.crypto.hmac_sha256(service_key,"aws4_request")
+    let sig=std.enc.hex_str(std.crypto.hmac_sha256(signing,to_sign))
+    "https://$host$path?$search&X-Amz-Signature=$sig"
+}
+
+priv fn object_grant(c:str,key:str,method:str,seconds:u64) -> str needs {std.sys.Clock} fails { BridgeFault } {
+    object_signature(c,key,method,seconds,now())?
+}
+
+priv fn object_resource(url:str,method:str,at:u64) -> str fails { BridgeFault } {
+    ensure(url.len()<=2048 && url.starts_with("https://"),"denied")?
+    let pair=url.split("?")
+    ensure(pair.len()==2,"denied")?
+    let parts=pair[0].split("/")
+    ensure(parts.len()==6 && parts[2].len()>32 && parts[4]=="aimp-v1","denied")?
+    for n in 0..parts[2].len() {ensure(parts[2].byte(n)<128,"denied")?}
+    let values=pair[1].split("&")
+    ensure(values.len()==6,"denied")?
+    let fields:Vec<str>=[]
+    let seen=Set.new<str>()
+    for item in values {
+        let kv=item.split("=")
+        ensure(kv.len()==2 && seen.insert(kv[0].clone()),"denied")?
+        let value=kv[1].replace("%2F","/").replace("%3B",";")
+        ensure(encode_uri(value)==kv[1],"denied")?
+        fields.push(kv[0].clone())
+        fields.push(q(value))
+    }
+    let params=obj(fields)
+    let cred=j(params,"X-Amz-Credential").split("/")
+    ensure(cred.len()==5,"denied")?
+    let date=j(params,"X-Amz-Date")
+    let start=object_date(date)
+    let frame=obj(["method",q(method),"canonical","true","protocol",q("https:"),"account",q(parts[2][0..32]),
+        "suffix",q(parts[2][32..parts[2].len()]),"parts","4","bucket",q(parts[3]),"prefix",q(parts[4]),"key",q(parts[5]),
+        "count","6","algorithm",raw(params,"X-Amz-Algorithm"),"access",q(cred[0]),"day",q(cred[1]),
+        "region",q("${cred[2]}/${cred[3]}/${cred[4]}"),"stamp",q(date),"start","$start","calendar",js(start!=0 && object_stamp(start)==date),
+        "seconds",raw(params,"X-Amz-Expires"),"headers",raw(params,"X-Amz-SignedHeaders"),"signature",raw(params,"X-Amz-Signature")])
+    let verdict=aimp_r2_grant(frame,at.to_f64())
+    ensure(verdict==1,if verdict==2 {"expired"} else {"denied"})?
+    pair[0].clone()
+}
+
+priv fn validate_lease(lease:str) needs {std.sys.Clock} fails { BridgeFault } {
+    let at=now()
+    let data=object_resource(j(lease,"put"),"PUT",at)?
+    let proof=object_resource(j(lease,"ackPut"),"PUT",at)?
+    let exact=object_resource(j(lease,"get"),"GET",at)?==data
+    let ack=object_resource(j(lease,"ackGet"),"GET",at)?==proof
+    ensure(data.len()>64 && proof.len()>64 && aimp_r2_pair(bit(exact),bit(ack),
+        bit(data[0..data.len()-64]==proof[0..proof.len()-64]),bit(data!=proof))==1,"denied")?
+}
+
+priv fn storage_error(code:u32) -> str {
+    or_text(nth(["unknown","denied","unavailable","timeout","integrity_failed","expired","quota","refused","unreachable"],code.to_u64()),"unknown")
+}
+
+priv fn storage_exchange(url:str,method:str,limit:u32,data:[u8],ms:u32=60000) -> std.bytes.Bytes needs { Platform } fails { BridgeFault } {
+    ensure(limit>0 && limit<=sealed_bytes(),"integrity_failed")?
+    let headers=if method=="PUT" {"Content-Type: application/octet-stream\nIf-None-Match: *\nExpect:"} else {""}
+    if method=="PUT" {ensure(!data.is_empty() && data.len()<=sealed_bytes().to_u64(),"quota")?}
+    let code=Platform.http(url,method,headers,data,"",ms,if limit<16384 {16384} else {limit},"")
+    if code<0 {
+        if code== -23 {fail .Issue {why:"integrity_failed"}}
+        let reason=if code== -6 {"ENOTFOUND"} else if code== -7 {"ECONNREFUSED"} else if code== -56 {"ECONNRESET"} else {""}
+        fail .Issue {why:storage_error(aimp_r2_failure(bit(code== -28),reason))}
+    }
+    let step=aimp_r2_response(method,code.to_u32())
+    if step==9 {return std.bytes.Bytes.new()}
+    if step!=10 {fail .Issue {why:storage_error(step)}}
+    let value=take_bytes(Platform.length(),"integrity_failed")?
+    let head=take_text(Platform.headers(),"integrity_failed")?
+    let size=header(head,"content-length")
+    ensure(value.len()>0 && value.len()<=limit.to_u64() && (size.is_empty() || size=="${value.len()}"),"integrity_failed")?
+    value
+}
+
+priv fn storage_probe(ctx:Files) needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    if !ctx.lease.is_empty() {validate_lease(ctx.lease)?;return}
+    ensure(!ctx.cloud.is_empty(),"unconfigured")?
+    let url=object_grant(ctx.cloud,random_hex(32)?,"HEAD",60)?
+    let _=storage_exchange(url,"HEAD",sealed_bytes(),"",8000)?
+}
+
+priv fn storage_get(url:str,limit:u32) -> std.bytes.Bytes needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    let _=object_resource(url,"GET",now())?
+    storage_exchange(url,"GET",limit,"")?
+}
+
+priv fn storage_put(url:str,bytes:[u8]) needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    let _=object_resource(url,"PUT",now())?
+    let _=storage_exchange(url,"PUT",sealed_bytes(),bytes)?
+}

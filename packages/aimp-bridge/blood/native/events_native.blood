@@ -1,0 +1,128 @@
+namespace aimp
+
+// Event identities deliberately match JSON.stringify([relay,device,from,to,id])
+// and the v1 reply index. Never reuse a sequence across enrollments.
+priv fn event_key(cfg:str,m:str) -> str {
+    sha(arr([nullable(raw(cfg,"relayUrl")),nullable(raw(cfg,"deviceId")),raw(m,"fromAddress"),raw(m,"toAddress"),raw(m,"envelopeId")]))
+}
+
+priv fn event_assign(dir:str,cfg:str,page:Vec<str>) -> Vec<str> needs { Platform, std.sys.Random } fails { BridgeFault } {
+    if page.is_empty() {return []}
+    lock_index(dir)?
+    ensure(profile_tag(cfg)==profile_tag(record(join_path(dir,"config.json"))?),"enrollment_changed")?
+    let ids:Vec<str>=[]
+    let known:Vec<str>=[]
+    let allocate=false
+    for msg in page {
+        let ident=event_key(cfg,msg)
+        let seq=scalar("SELECT CASE WHEN typeof(seq)='integer' THEN seq ELSE -1 END FROM events WHERE identity=?",[ident.clone()])?
+        ids.push(ident)
+        if seq.is_empty() {allocate=true}
+        known.push(nullable(seq))
+    }
+    let high:u64=0
+    let prior:u64=0
+    let path=join_path(dir,"event-cursor.json")
+    if allocate {
+        let max=scalar("SELECT coalesce(max(seq),0) FROM events")?
+        high=std.num.parse_u64(max) ?? fail .Issue {why:"invalid_event_sequence"}
+        if Platform.kind(path)!=0 {
+            let checkpoint=txt_event_checkpoint(read_text(path)?,24)
+            prior=std.num.parse_u64(checkpoint) ?? fail .Issue {why:"invalid_event_sequence"}
+        }
+    }
+    let plan=txt_event_batch(arr(known),high.to_f64(),prior.to_f64(),12288)
+    let seqs=items(raw(plan,"ids"))
+    let actions=items(raw(plan,"write"))
+    ensure(seqs.len()==ids.len(),"invalid_event_sequence")?
+    for index in actions {
+        let i=std.num.parse_u64(index) ?? fail .Issue {why:"invalid_event_sequence"}
+        ensure(i<ids.len(),"invalid_event_sequence")?
+        execute("INSERT INTO events(identity,seq) VALUES(?,?)",[ids[i].clone(),seqs[i].clone()])?
+    }
+    if !actions.is_empty() {save_json(path,obj(["seq",raw(plan,"checkpoint")]))?}
+    commit()?
+    seqs
+}
+
+priv fn event_payload(m:str,n:str,replay:bool) -> str {
+    patch(display_entry(m),["event_id",q("ev_$n"),"replay",js(replay)])
+}
+
+priv fn history_seed(dir:str,cfg:str) -> Vec<str> needs { Platform, std.sys.Random } fails { BridgeFault } {
+    let rows:Vec<str>=[]
+    let seen=Set.new<str>()
+    let tag=profile_tag(cfg)
+    for m in journal(dir)? {
+        if visible(m,cfg,tag) && seen.insert(j(m,"envelopeId")) {rows.push(m.clone())}
+    }
+    let max:u64=500
+    let skip=if rows.len()>max {rows.len()-max} else {0}
+    let out:Vec<str>=[]
+    let first:u64=0
+    while first<rows.len() {
+        let page:Vec<str>=[]
+        let count=if rows.len()-first>512 {512} else {rows.len()-first}
+        for i in 0..count {page.push(rows[first+i].clone())}
+        let ids=event_assign(dir,cfg,page)?
+        for i in 0..count {
+            if first+i>=skip {out.push(event_payload(page[i],ids[i],true))}
+        }
+        first+=count
+    }
+    out
+}
+
+priv fn event_inbound(s:Session,frame:str) -> str needs { Platform, std.sys.Random } fails { BridgeFault } {
+    if j(frame,"type")!="inbound" {return ""}
+    let m=raw(frame,"msg")
+    let ids=event_assign(s.dir,s.cfg,[m.clone()])?
+    event_payload(m,ids[0],raw(frame,"replay")=="true")
+}
+
+priv fn notification(method:str,params:str) -> str {
+    obj(["jsonrpc",q("2.0"),"method",q(method),"params",params.clone()])
+}
+
+priv fn notify_mcp(state:Rpc,payload:str) needs {std.sys.Stdio} fails { BridgeFault } {
+    let req=notification("notifications/aimp/message",payload)
+    std.sys.Stdio.write_out_no_sigpipe("$req\n") ?? fail .Issue {why:"subscriber_disconnected"}
+    if has(state.subscribed,"aimp://inbox") {
+        let update=notification("notifications/resources/updated","{\"uri\":\"aimp://inbox\"}")
+        std.sys.Stdio.write_out_no_sigpipe("$update\n") ?? fail .Issue {why:"subscriber_disconnected"}
+    }
+}
+
+priv fn mcp_stdio(mut state:Rpc,ws:bool) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let limit=aimp_mcp_limit(0,bit(state.mode==2),bit(state.mode==4))
+    let cfg=record(join_path(state.dir,"config.json"))?
+    let enable=ws && state.mode==1 && !cfg.is_empty()
+    let active:Option<Session>=if enable {.Some(session(state.dir,state.relay)?)} else {.None}
+    let ch=channel()
+    if enable {let _=history_seed(state.dir,cfg)?}
+    let eof=false
+    loop {
+        if eof && state.pending.is_empty() {break}
+        let n=if eof {
+            std.time.sleep(std.time.millis(50))
+            -3
+        } else {Platform.line(limit,0,if ch.input.len()>0 {5} else if !state.pending.is_empty() {50} else if enable {100} else {0})}
+        if n== -2 {eof=true;continue}
+        if n>0 {
+            let line=take_text(n) ?? ""
+            ensure(cfg==record(join_path(state.dir,"config.json"))?,"enrollment_changed")?
+            let response=rpc_line(mut state,line)
+            if !response.is_empty() {std.sys.Stdio.write_out_no_sigpipe("$response\n") ?? return 1}
+        } else if n<0 && n!= -3 {print_line(rpc_error("",-32700,"Parse error"))}
+        if active is .Some(s) {
+            let frame=socket_read(s,mut ch,0)
+            state.connected=ch.up
+            state.socket_issue=ch.error.clone()
+            let payload=event_inbound(s,frame)?
+            if !payload.is_empty() {notify_mcp(state,payload)?}
+        }
+        advance_observers(mut state,cfg)?
+    }
+    Platform.disconnect()
+    0
+}

@@ -1,0 +1,63 @@
+namespace aimp
+
+// Only two independent plain proposals can share a batch. A child reloads
+// both the policy and the signed pending page; its argv contains no message,
+// credential or sender. An interrupted worker never triggers a second turn.
+priv fn independent(r:Receiver,row:str) -> bool needs { Platform } {
+    let e=raw(row,"envelope")
+    let p=raw(e,"payload")
+    if j(p,"act")!="propose" || is_collaboration(p) || !can_reference(p) {return false}
+    let rule=service_rule_for(r,j(e,"from")) ?? return false
+    aimp_service_slots(j(p,"act"),1,j(rule,"target"),bit(letter(e,0)))>1
+}
+
+priv fn child_ref(row:str) -> str {
+    sha(arr([raw(row,"id"),raw(raw(row,"envelope"),"sig")]))
+}
+
+priv fn service_slot(unmanaged:bool) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let key=std.sys.Env.arg(4) ?? ""
+    ensure(full_hash(key),"invalid_service_slot")?
+    let r=if unmanaged {
+        let dir=std.sys.Env.arg(1) ?? ""
+        let policy=read_lines(4096,"invalid_service_slot")?
+        ensure(sha(policy)==(std.sys.Env.arg(3) ?? ""),"invalid_service_slot")?
+        let worker=receiver(session(dir)?,policy,false)?
+        worker.parent=std.num.parse_u32(std.sys.Env.arg(2) ?? "") ?? 0
+        ensure(worker.parent!=0 && still_enabled(worker),"receiver_unavailable")?
+        worker
+    } else {child_receiver()?}
+    let rows=pending_page(r.s,false)?
+    for row in rows {
+        if key!=child_ref(row) || !independent(r,row) {continue}
+        if receive_for_service(r,row,rows.len().to_u32())? && still_enabled(r) {
+            acknowledge(r.s,[j(row,"id")])?
+        }
+        return 0
+    }
+    0
+}
+
+// Reserve one already-indexed reply per poll, then release the transaction
+// before checking the live grant and receipt. This also reconciles a reply
+// observed by another inbox consumer when nobody is waiting in the CLI.
+priv fn reconcile_reply(s:Session) needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    if Platform.kind(join_path(s.dir,"reply-index.sqlite"))==0 {return}
+    lock_index(s.dir)?
+    let t=now()
+    let sql="SELECT wait FROM waits WHERE scope=? AND expires>CAST(? AS INTEGER)
+        AND json_extract(data,'$$.match.envelope') IS NOT NULL
+        AND COALESCE(json_extract(data,'$$.nextCheck'),0)<=CAST(? AS INTEGER)
+        AND (json_extract(data,'$$.state')='pending' OR
+          (json_extract(data,'$$.state')='replied' AND json_extract(data,'$$.id') IS NOT NULL AND
+           COALESCE(json_extract(data,'$$.delivery'),'waiting') IN ('waiting','held_for_review')))
+        ORDER BY COALESCE(json_extract(data,'$$.nextCheck'),0),expires LIMIT 1"
+    let id=scalar(sql,[s.scope.clone(),"$t","$t"])?
+    if !id.is_empty() {
+        let row=wait_row(s,id)?
+        ensure(!row.is_empty(),"wait_index_mismatch")?
+        save_wait(patch(row,["nextCheck","${t+wait_limit("lease")}"]))?
+    }
+    commit()?
+    if !id.is_empty() {let _=observe_wait(s,id,0,false,true)?}
+}

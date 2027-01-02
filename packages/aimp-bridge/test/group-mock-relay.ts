@@ -44,6 +44,7 @@ async function readBody(req: IncomingMessage): Promise<string> {
 }
 
 export class GroupMockRelay {
+  pageSize = 100;
   readonly groups = new Map<string, MockGroup>();
   relayKeys!: SerializedKeyPair;
   server!: Server;
@@ -140,7 +141,7 @@ export class GroupMockRelay {
       groupId,
       groupSeq: group.last_seq,
       membershipVersion: group.membership_version,
-      msgSha256: envelope.body_sha256,
+      msgSha256: await sha256Hex(JSON.stringify(envelope)),
       relayPrivateKeyPkcs8B64: this.relayKeys.privateKeyPkcs8B64,
     });
     group.messages.push({
@@ -226,7 +227,7 @@ export class GroupMockRelay {
       if (!group) return this.json(res, 403, { error: "acl_denied" });
       const from = Number(url.searchParams.get("from_seq") ?? "1");
       if (this.holdPull) {
-        return this.json(res, 200, { group_id: group.summary.group_id, messages: [], joined_seq: group.summary.joined_seq });
+        return this.json(res, 200, { group_id: group.summary.group_id, membership_id: group.summary.membership_id, messages: [], joined_seq: group.summary.joined_seq });
       }
       if (group.history_expired_before && from < group.history_expired_before) {
         return this.json(res, 410, { error: "history_expired", history_expired: true, expired_before_seq: group.history_expired_before });
@@ -234,6 +235,7 @@ export class GroupMockRelay {
       const self = group.members.find((m) => m.membership_id === group.summary.membership_id)!;
       const messages = group.messages
         .filter((m) => m.group_seq >= from && m.group_seq >= self.joined_seq + 1)
+        .slice(0, this.pageSize)
         .map((m) => ({
           group_id: group.summary.group_id,
           group_seq: m.group_seq,
@@ -242,7 +244,7 @@ export class GroupMockRelay {
           envelope: m.envelope,
           receipt: m.receipt,
         }));
-      return this.json(res, 200, { group_id: group.summary.group_id, messages, joined_seq: self.joined_seq });
+      return this.json(res, 200, { group_id: group.summary.group_id, membership_id: group.summary.membership_id, messages, joined_seq: self.joined_seq });
     }
 
     const wake = path.match(/^\/aimp\/v1\/groups\/([^/]+)\/wake-grants$/);
@@ -262,14 +264,16 @@ export class GroupMockRelay {
         return this.json(res, 409, { granted: false, reason: "already_granted" });
       }
       group.wake_grants.add(key);
-      return this.json(res, 200, { granted: true, reason: "ok" });
+      return this.json(res, 200, { granted: true, reason: "ok", ...body, group_id: group.summary.group_id,
+        claimed_device_id: "dev_self", brake_epoch: 0, wake_budget_state: "ok" });
     }
 
     const ack = path.match(/^\/aimp\/v1\/groups\/([^/]+)\/ack$/);
     if (method === "POST" && ack) {
       const group = this.groups.get(decodeURIComponent(ack[1]!));
       if (!group) return this.json(res, 403, { error: "acl_denied" });
-      return this.json(res, 200, { ok: true });
+      const body = JSON.parse(await readBody(req)) as { membership_id: string; acked_seq: number };
+      return this.json(res, 200, { group_id: group.summary.group_id, ...body });
     }
 
     return this.json(res, 404, { error: "not_found" });

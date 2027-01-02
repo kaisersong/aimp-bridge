@@ -1,0 +1,26 @@
+namespace aimp
+
+// A finite projection shared by both contact entry points. The browser has
+// the owner-facing reasons. A tool cannot receive extensions or redefine a
+// local binding by adding an arbitrary key at any level.
+// A '*' indicates an array of records. A '?' permits null on the wire.
+@export("aimp_mcp_contact_schema") pub fn aimp_mcp_contact_schema(mut dst: [u8]) -> u32 {
+    let out = "{\"directory\":{\"friends\":\"*friend\",\"own_agents\":\"*agent\",\"bilateral_v1\":\"boolean\"},"
+    out.push("\"friend\":{\"handle\":\"string\",\"status\":\"string\",\"owner_link\":\"?link\",")
+    out.push("\"inviter_handle\":\"?string\",\"acceptor_handle\":\"?string\",\"granted_tier\":\"string\",")
+    out.push("\"granted_tier_name\":\"string\",\"peer_granted_tier\":\"string\",\"my_exposed_agents\":\"*agent\",")
+    out.push("\"peer_exposed_agents\":\"*peer\",\"bilateral_requests\":\"*pair\",\"permission_requests\":\"*request\",")
+    out.push("\"since\":\"string\",\"collab_count\":\"number\",\"last_collab_at\":\"?string\",")
+    out.push("\"last_collab_at_ms\":\"?number\",\"turn_brake\":\"brake\"},")
+    out.push("\"link\":{\"id\":\"string\",\"status\":\"string\",\"requester\":\"string\",\"expires_at\":\"?number\"},")
+    out.push("\"agent\":{\"agent_id\":\"string\",\"address\":\"string\",\"tier\":\"string\"},")
+    out.push("\"peer\":{\"agent_id\":\"string\",\"address\":\"string\",\"tier\":\"string\",\"owner_handle\":\"string\"},")
+    out.push("\"request\":{\"id\":\"string\",\"owner_handle\":\"string\",\"friend_handle\":\"string\",")
+    out.push("\"agent_id\":\"string\",\"tier\":\"string\",\"expires_at\":\"number\",\"status\":\"string\"},")
+    out.push("\"pair\":{\"id\":\"string\",\"requester_handle\":\"string\",\"requester_agent\":\"string\",")
+    out.push("\"recipient_handle\":\"string\",\"recipient_agent\":\"string\",\"outbound_tier\":\"string\",")
+    out.push("\"return_tier\":\"string\",\"tier\":\"string\",\"expires_at\":\"number\",\"status\":\"string\"},")
+    out.push("\"brake\":{\"turn_limit\":\"number\",\"paused\":\"boolean\",\"paused_threads\":\"*string\",")
+    out.push("\"window_turns\":\"number\",\"window_cap\":\"number\",\"window_minutes\":\"number\",\"notified_at\":\"?string\"}}")
+    emit_text(out,mut dst)
+}

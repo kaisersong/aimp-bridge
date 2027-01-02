@@ -1,0 +1,7 @@
+namespace aimp.bridge
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    provide { aimp.Platform } {
+        aimp.run_bridge()
+    }
+}

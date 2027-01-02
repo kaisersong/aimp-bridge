@@ -1,4 +1,4 @@
-import {validHostEvent,WAKE_LEASE_MS} from "@aimp-relay/protocol";
+import {bloodNumber,jsonStructure,WAKE_LEASE_MS} from "@aimp-relay/protocol";
 import type {HostWakeLease} from "./host-wake.ts";
 import {digest,wakeReservations} from "./reply-store.ts";
 
@@ -12,7 +12,17 @@ function reject():never{throw Error("host_notice_proof_unavailable");}
 export function noticePair(audit:string,db:string,lease:HostWakeLease,host:string,pin?:string):NoticePair{
   const now=Date.now();
   if(lease.expires<=now || !audit.endsWith("\n") || pin!==undefined && !/^[a-f0-9]{64}$/.test(pin))reject();
-  const rows:Row[]=audit.trimEnd().split("\n").map(line=>JSON.parse(line));
+  // Check the original fields, including escaped duplicate keys, before
+  // JSON.parse would discard evidence. Large histories are validated in
+  // batches within the same Wasm bounds as signed request documents.
+  const lines=audit.trimEnd().split("\n");
+  for(let start=0,end=0;start<lines.length;start=end){
+    let units=0;
+    do { units+=lines[end++]!.length+1; }
+    while(end<lines.length && units+lines[end]!.length<256*1024);
+    if(jsonStructure("["+lines.slice(start,end).join(",")+"]"))reject();
+  }
+  const rows:Row[]=lines.map(line=>JSON.parse(line));
   const seen:Row[]=[];
   const history=new Map<string,{session:Row;entries:Row[]}>();
   let session:Row|undefined;
@@ -35,22 +45,10 @@ export function noticePair(audit:string,db:string,lease:HostWakeLease,host:strin
       selected={pin:stamp,events:[pair[0].event!,pair[1].event!]};break;
     }
   }
-  if(!selected || selected.events[0]===selected.events[1])reject();
+  if(!selected)reject();
   const reservations=wakeReservations(db,selected.events);
-  let previous=lease.expires-WAKE_LEASE_MS;
-  for(const [i,id] of selected.events.entries()){
-    const {session,entries}=history.get(id)!;
-    const first=entries[0]!,last=entries.at(-1)!;
-    const {queued,issued,expires,message}=first;
-    const reserved=reservations[i];
-    const {sender,recipient}=lease;
-    const e={type:"host.wake",sender,recipient,event:id,message,queued,issued,expires};
-    if(!reserved || typeof reserved.at!=="number" || reserved.message!==message ||
-       !validHostEvent(e,recipient,sender,reserved.at) || e.queued<previous || e.expires>lease.expires ||
-       reserved.at<session.at || reserved.at>first.at || last.at>now || last.at>=e.expires ||
-       !/^issued,offline,(?:locating_main,main_verified,)?committing,visible$/.test(entries.map(r=>r.state).join(",")) ||
-       entries.some((r,j)=>r.message!==message || j>0 && r.at<entries[j-1]!.at))reject();
-    previous=last.at;
-  }
+  const [a,b]=selected.events.map((id,i)=>({id,...history.get(id),reserved:reservations[i]}));
+  const input=JSON.stringify({now,expires:lease.expires,revision:lease.revision,a,b});
+  if(bloodNumber("notice_pair",input,BigInt(WAKE_LEASE_MS))!==1)reject();
   return selected;
 }

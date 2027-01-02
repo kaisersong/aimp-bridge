@@ -1,0 +1,83 @@
+namespace aimp
+
+priv fn wake_options(action: str) -> str {
+    if action == "init" { return "data-dir,from,to,relay,provider,vm,companion,confirm-stdin" }
+    if action == "find-history" { return "data-dir,notice-pin,lease-file" }
+    if action == "check" { return "data-dir,locate-main,notice-pin,lease-file,diagnostics" }
+    if action == "notice-pin" { return "data-dir,lease-file" }
+    if action == "listen" { return "data-dir,once,lease-file,locate-main,notice-pin,find-pinned-history" }
+    if action == "authorize" { return "data-dir,from,host-key,confirm-stdin" }
+    if action == "revoke" { return "data-dir,from,confirm-stdin" }
+    ""
+}
+
+// Option values are reduced to empty / present / literal true on the
+// platform. Never copy paths, keys, addresses or approval pins here.
+@export("aimp_wake_cli") pub fn aimp_wake_cli(input: [u8], count: u32, absolute: u32, hash: u32) -> u32 {
+    let doc = strict(input) ?? return 0
+    let row = doc.root()
+    let command = field(row,"action")
+    let allowed = wake_options(command)
+    let flags = row.get("flags") ?? return 0
+    if count != 1 || absolute != 1 || allowed.is_empty() || !flags.is_object() ||
+        !cli_options(flags,allowed) || flags.get("data-dir") is .None { return 0 }
+    for key in "once,confirm-stdin,locate-main,find-pinned-history,diagnostics".split(",") {
+        if flags.get(key) is .Some(value) && value.as_u64() != .Some(2) { return 0 }
+    }
+    let pin = flags.get("notice-pin") is .Some(_)
+    let lease = flags.get("lease-file") is .Some(_)
+    if flags.get("find-pinned-history") is .Some(_) {
+        if flags.get("locate-main") is .None || (host_time(flags,"notice-pin") ?? 0) == 0 ||
+            (host_time(flags,"lease-file") ?? 0) == 0 { return 2 }
+    }
+    if command == "find-history" && (!pin || !lease || (host_time(flags,"lease-file") ?? 0) == 0) { return 2 }
+    if ((command == "notice-pin" || pin) && !lease) || (pin && hash != 1) ||
+        (command == "check" && lease && !pin) { return 0 }
+    if flags.get("diagnostics") is .Some(_) && !pin { return 3 }
+    1
+}
+
+// Require an active enrolled service, then an enabled unfiltered hook.
+// A non-matching hook cannot enable generic wake or expose a draft.
+@export("aimp_wake_local") pub fn aimp_wake_local(same: u32, disabled: u32, revision: u32, start: f64, until: f64, now: f64, enabled: u32, owner: u32, hook: u32, keyword: u32, since: f64) -> u32 {
+    if same != 1 || disabled != 0 || revision != 1 || !(start <= now && now < until) { return 0 }
+    if enabled != 1 || owner != 1 || hook != 1 || keyword != 0 || !(since >= 0.0 && since <= now) { return 2 }
+    1
+}
+
+@export("aimp_wake_grant") pub fn aimp_wake_grant(link: [u8], grant: [u8], different: u32) -> u32 {
+    let id = std.text.from_utf8_slice(link) ?? return 0
+    let current = std.text.from_utf8_slice(grant) ?? return 0
+    if different != 1 { return 0 }
+    if id == "same-account" && current == "self" { return 1 }
+    if decision_id(id) && current == "link:$id" { return 1 }
+    0
+}
+
+@export("aimp_wake_receipt") pub fn aimp_wake_receipt(raw: [u8], action: [u8], from: [u8], to: [u8], expected: u64) -> u32 {
+    if raw.len() > 4096 { return 0 }
+    let doc = strict(raw) ?? return 0
+    let reply = doc.root()
+    let command = std.text.from_utf8_slice(action) ?? return 0
+    let state = field(reply,"state")
+    if command == "revoke" && state == "revoked" && object_size(reply) == 1 { return 2 }
+    if command != "authorize" || state != "authorized" || object_size(reply) != 5 ||
+        field(reply,"sender") != (std.text.from_utf8_slice(from) ?? return 0) ||
+        field(reply,"recipient") != (std.text.from_utf8_slice(to) ?? return 0) ||
+        expected == 0 || host_time(reply,"expires") != .Some(expected) || !decision_id(field(reply,"revision")) { return 0 }
+    1
+}
+
+@export("aimp_wake_timer") pub fn aimp_wake_timer(kind: u32, value: f64) -> u32 {
+    if kind == 0 {
+        if !(value > 0.0) { return 0 }
+        if value > 86400000.0 { return 86400000 }
+        return value.to_u32()
+    }
+    if kind == 1 {
+        if value >= 30000.0 { return 60000 }
+        if value < 1000.0 { return 1000 }
+        return value.to_u32()*2
+    }
+    0
+}

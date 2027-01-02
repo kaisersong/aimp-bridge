@@ -1,0 +1,106 @@
+namespace aimp
+
+// Approval and principal authority never enter generic aimp_send. Keep
+// errors ordered: forbidden act, unknown act, approval data, false identity.
+@export("aimp_mcp_act") pub fn aimp_mcp_act(input: [u8], attachment: u32, principal: u32) -> u32 {
+    let act = std.text.from_utf8_slice(input) ?? return 2
+    if cli_in(std.text.ascii_lower_str(act),"approve,grant,authorize,auto_approve,exec") { return 1 }
+    if !cli_in(act,send_acts()) { return 2 }
+    if attachment != 0 { return 3 }
+    if principal != 0 { return 4 }
+    5
+}
+
+// Test bounded prefixes only. No message or attachment data is needed.
+@export("aimp_mcp_frame") pub fn aimp_mcp_frame(head: [u8], topic: [u8]) -> u32 {
+    let start = std.text.from_utf8_slice(head) ?? return 2
+    let thread = std.text.from_utf8_slice(topic) ?? return 2
+    if start.starts_with("AIMP-COLLAB/") || (thread.len() >= 40 && thread.starts_with("collab_") &&
+        thread.byte(39) == 95 && lower_hex(thread[7..39])) { return 1 }
+    if reserved_frame(thread,start) { return 2 }
+    0
+}
+
+// Never truncate a fractional limit to zero. In JS slice(-0) returns
+// the entire inbox. Ordinary and group inbox views use the same bound.
+@export("aimp_inbox_limit") pub fn aimp_inbox_limit(input: f64) -> u32 {
+    if !(input > 0.0 && input <= 9_007_199_254_740_991.0) { return 20 }
+    let size = input.to_u64()
+    if input != size.to_f64() { return 20 }
+    if size > 100 { return 100 }
+    size.to_u32()
+}
+
+// Status requests with preflight or wait fields may not include other
+// operations. Only key names and type/enum facts cross this boundary.
+// 1 ordinary status, 2 preflight, 3 observe, 4 invalid preflight, 5 mixed wait.
+@export("aimp_status_request") pub fn aimp_status_request(input: [u8], preflight: u32, tier: u32, recipient: u32, waiting: u32) -> u32 {
+    if preflight == 0 && tier == 0 && waiting == 0 { return 1 }
+    let doc = strict(input) ?? return 0
+    let keys = doc.root().get("keys") ?? return 0
+    if !keys.is_array() { return 0 }
+    let check = preflight != 0 || tier != 0
+    if check && (preflight != 1 || tier > 1 || recipient != 1) { return 4 }
+    let it = keys.elems()
+    loop {
+        let .Some(item) = it.next(keys) else { break }
+        let key = item.as_str() ?? return 0
+        if check && !cli_in(key,"preflight,request_tier,recipient") { return 4 }
+        if !check && !cli_in(key,"wait_id,wait_timeout_sec") { return 5 }
+    }
+    if check { return 2 }
+    3
+}
+
+// 0/1 = MCP/CLI status (zero means poll once). 2/3 = MCP/CLI send.
+// 4 = delegated desktop task. Return milliseconds plus one to distinguish
+// a valid non-blocking poll from an invalid timeout.
+@export("aimp_wait_time") pub fn aimp_wait_time(mode: u32, provided: u32, seconds: f64) -> u32 {
+    if mode > 4 || provided > 1 { return 0 }
+    if provided == 0 {
+        if mode == 2 { return 10001 }
+        if mode == 3 { return 30001 }
+        if mode == 4 { return 20001 }
+        return 1
+    }
+    let max: u32 = if mode == 1 || mode == 3 { 600 } else { 25 }
+    if !(seconds >= 0.0 && seconds <= max.to_f64()) { return 0 }
+    let n = seconds.to_u32()
+    if (mode >= 2 && n == 0) || n.to_f64() != seconds { return 0 }
+    n*1000+1
+}
+
+// Validate the shared envelope shape before acquiring a send reservation.
+// 0 invalid, 1 direct answer, 2 new question, 3 unsupported legacy parent,
+// 4 invalid wait. Host still checks the live grant, pin and parent in storage.
+@export("aimp_reply_plan") pub fn aimp_reply_plan(act: [u8], ref: [u8], reply: u32, wait: u32, observe: u32, timeout: u32) -> u32 {
+    let intent = std.text.from_utf8_slice(act) ?? return 0
+    if observe > 2 || (observe != 2 && timeout != 0) { return 0 }
+    if reply == 1 {
+        let parent = std.text.from_utf8_slice(ref) ?? return 0
+        if wait != 0 || observe != 0 || !wire_id(parent) || !cli_in(intent,"chat,inform,deliver") { return 0 }
+        if !request_id(parent) { return 3 }
+        return 1
+    }
+    if wait != 1 { return 4 }
+    if !cli_in(intent,"chat,inform,propose") { return 0 }
+    2
+}
+
+// A tracked request or return stays attached to one local enrollment
+// and the exact peer key chosen during the live directory read.
+@export("aimp_reply_access") pub fn aimp_reply_access(enrolled: u32, peer: u32, fingerprint: u32, key: u32, live: u32, cancelled: u32) -> u32 {
+    if enrolled != 1 || peer != 1 || fingerprint != 1 || key != 1 || live != 1 || cancelled != 0 { return 0 }
+    1
+}
+
+@export("aimp_reply_reference") pub fn aimp_reply_reference(intent: [u8], request: u32, parent: u32, ordinary: u32) -> u32 {
+    let act = std.text.from_utf8_slice(intent) ?? return 0
+    if request == 1 && parent == 0 && ordinary == 1 && cli_in(act,"propose,chat,inform") { return 1 }
+    0
+}
+
+@export("aimp_reply_fields") pub fn aimp_reply_fields(typed: u32, units: u32, text: u32, thread: u32, waiting: u32, reference: u32) -> u32 {
+    if typed != 1 || units == 0 || units > 4000 || text != 1 || thread != 1 || waiting != 1 || reference != 1 { return 0 }
+    1
+}

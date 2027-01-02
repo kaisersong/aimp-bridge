@@ -1,0 +1,177 @@
+namespace aimp
+
+priv struct Options {
+    cmd:str,
+    opts:str,
+    args:Vec<str>,
+    many:Vec<str>,
+    dir:str,
+    plan:u32
+}
+
+priv fn print_line(line:str) needs {std.sys.Stdio} {
+    std.sys.Stdio.write_out_no_sigpipe("$line\n") ?? return
+}
+
+priv fn env(name:str) -> str needs {std.sys.Env} {std.sys.Env.var(name) ?? ""}
+
+priv fn home_dir() -> str needs {std.sys.Env} {
+    if TARGET.starts_with("windows") {env("USERPROFILE")} else {env("HOME")}
+}
+
+priv fn profile_dir(flag:str) -> str needs {std.sys.Env} fails { BridgeFault } {
+    let path=or_text(flag,env("AIMP_BRIDGE_DATA_DIR"))
+    if !path.is_empty() {return path}
+    join_path(must(home_dir(),"home_unavailable")?,".aimp-bridge")
+}
+
+priv fn parse_options(cmd:str) -> Options needs {std.sys.Env} fails { BridgeFault } {
+    let argv:Vec<str>=[]
+    let words:Vec<str>=[]
+    loop {
+        let .Some(arg)=std.sys.Env.arg(1+argv.len()) else {break}
+        if arg.starts_with("--") {
+            let pos=std.bytes.find_byte(arg,0,arg.len(),61)
+            words.push(if pos==arg.len() {arg.clone()} else {arg[0..pos+1].clone()})
+        } else {words.push(if arg.is_empty() {""} else {"v"})}
+        argv.push(arg)
+    }
+    let boundary=cmd=="files" || cmd=="preflight"
+    let mask=txt_cli_plan(obj(["command",q(cmd),"words",std.json.encode(words)]),words.len()+16)
+    ensure(mask!="duplicate","参数不可重复")?
+    ensure(mask.starts_with(":") && mask.len()==argv.len()+1,"invalid_cli_options")?
+    let positional:Vec<str>=[]
+    let many:Vec<str>=[]
+    let flags:Vec<str>=[]
+    let seen=Set.new<str>()
+    let i:u64=0
+    while i<argv.len() {
+        let arg=argv[i]
+        let op=mask.byte(i+1)
+        i+=1
+        if op==112 {positional.push(arg.clone()); continue}
+        ensure(arg.starts_with("--") && (op==98 || op==107),"invalid_cli_options")?
+        let k=arg[2..arg.len()].clone()
+        let value="true"
+        if op==107 {
+            ensure(i<argv.len(),"invalid_cli_options")?
+            value=argv[i].clone()
+            i+=1
+        }
+        let repeat=(cmd=="files" && k=="card") || (cli_in(cmd,"friend-accept,friend-confirm") && k=="share")
+        if repeat {many.push(value.clone())}
+        if !seen.insert(k.clone()) {
+            ensure(repeat,"invalid_cli_options")?
+            continue
+        }
+        flags.push(k.clone())
+        flags.push(q(value))
+    }
+    let opts=obj(flags)
+    let plan=if boundary {1} else {aimp_command_options(cmd,opts,positional.len().to_u32())}
+    ensure(plan==1 || plan==2,"invalid_cli_options")?
+    Options {cmd:cmd.clone(),opts,args:positional,many,dir:profile_dir(j(opts,"data-dir"))?,plan}
+}
+
+priv fn device_file(dir:str) -> str {join_path(join_path(dir,"keys"),"device.key.json")}
+priv fn owner_file(dir:str) -> str {join_path(join_path(dir,"keys"),"owner.key.json")}
+priv fn device_key(dir:str) -> str needs { Platform } fails { BridgeFault } {must(record(device_file(dir))?,"device_not_initialized")?}
+priv fn config(dir:str) -> str needs { Platform } fails { BridgeFault } {must(record(join_path(dir,"config.json"))?,"not_enrolled")?}
+
+priv fn initialize(dir:str,force:bool) -> str needs { Platform, std.sys.Random } fails { BridgeFault } {
+    mkdirs(join_path(dir,"keys"))?
+    let file=device_file(dir)
+    let prior=record(file)?
+    if !prior.is_empty() && !force {return prior}
+    let candidate=new_device()?
+    lock_index(dir)?
+    let current=record(file)?
+    if !current.is_empty() && !force {commit()?; return current}
+    ensure(current==prior,"enrollment_changed")?
+    let _=group_partition_dir(dir,record(join_path(dir,"config.json"))?,j(prior,"keyFingerprint"),true)?
+    save_json(file,candidate,current.is_empty())?
+    commit()?
+    candidate
+}
+
+// Preserve the 0.9 native preview's standalone, read-only receipt lookup.
+priv fn receipt_command(o:Options) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let usage="receipt MESSAGE_ID --recipient ADDRESS [--data-dir DIR] [--json]"
+    let id=nth(o.args,0)
+    ensure(o.args.len()==1 && wire_id(id),"invalid_message_id")?
+    for key in keys(o.opts) {ensure(cli_in(key,"recipient,data-dir,json"),usage)?}
+    let s=session(o.dir)?
+    let peer=norm(j(o.opts,"recipient"))
+    ensure(!peer.is_empty() && aimp_pair(s.address,peer)==1,"invalid_recipient")?
+    let path=api("messageStatus",id)
+    let response=signed(s,"GET","$path?recipient=${encode_uri(peer)}")?
+    let data=page(response)?
+    ensure(aimp_receipt_http(2,response.code,s.address,peer,id,data)!=0,"receipt_lookup_unavailable")?
+    print_line(obj(["id",q(id),"recipient",q(peer),"delivery_status",raw(data,"status"),"observed_at",q(iso()),"resent","false"]))
+    0
+}
+
+priv fn command(cmd:str) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    if cmd=="--service-slot" || cmd=="--auto-slot" {return service_slot(cmd=="--auto-slot")?}
+    if cmd=="--attachment-inbox" || cmd=="--attachment-ports" {return x_worker(cmd=="--attachment-ports")?}
+    if cmd=="recover-external" {return guest_command()?}
+    if cmd=="receipt" {return receipt_command(parse_options(cmd)?)?}
+    let catalog=txt_command_catalog(4096)
+    if cmd=="--version" || cmd=="-v" {print_line(VERSION); return 0}
+    if cmd=="capabilities" {
+        print_line(txt_command_features(1,bit(TARGET.starts_with("macos")),2048))
+        return 0
+    }
+    if cmd.is_empty() || !catalog.contains(q(cmd)) || cli_in(cmd,"help,--help,-h") {
+        print_line("${j(catalog,"help")} | receipt | recover-external")
+        return 0
+    }
+    if cmd=="preflight" {return preflight_cli()?}
+    if cmd=="files" {return files_cli()}
+    let o=parse_options(cmd)?
+    if cmd=="listen" {return listen(session(o.dir,j(o.opts,"relay"))?)?}
+    if cmd=="login" || cmd=="enroll" {return login(o)?}
+    if cmd=="text-turn" {return text_turn(o)?}
+    if cmd=="auto-reply" {return auto_reply(o)?}
+    if cmd=="service" {return service_cli(o)?}
+    if cmd=="rules" {return rules_command(o)?}
+    if cmd=="draft-approval" || cmd=="approve" {return approval_command(o)?}
+    if cmd=="wake" {return wake_command(o)?}
+    if cmd=="attachments" {return x_command(o)?}
+    if cmd=="collab" {return collab_command(o)?}
+    if cmd=="joint" {return joint_command(o)?}
+    if cmd=="owner" || cmd=="permissions" {return consent_command(o)?}
+    if cli_in(cmd,"owner-register,owner-approve,owner-verify-email,device-email") {return account_command(o)?}
+    if cli_in(cmd,"friend-accept,friend-confirm,friend-invite") {return friend_command(o)?}
+    if cmd=="hook" {return hook_command(o)?}
+    if cmd=="mcp" {return mcp_command(o)?}
+    if cmd=="wait" {return wait_cli(o)?}
+    if cmd=="send" {return send_cli(o)?}
+    if cmd=="native-path" {
+        let path=take_text(Platform.path())?
+        print_line(if has(o.opts,"json") {obj(["version",q(VERSION),"available","true","path",q(path)])} else {path.clone()})
+        return 0
+    }
+    if cmd=="init" {
+        let kp=initialize(o.dir,o.plan==2)?
+        let seed=signing_seed(kp)?
+        ensure(seed.len()==48,"invalid_key")?
+        print_line(obj(["status",q("initialized"),"dataDir",q(o.dir),"keyFingerprint",raw(kp,"keyFingerprint")]))
+        return 0
+    }
+    fail .Issue {why:"invalid_cli_plan"}
+}
+
+pub fn run_bridge() -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let code=command(env_arg_zero()) catch {
+        BridgeFault.Issue {why} => {
+            std.sys.Stdio.eprintln(why)
+            1u8
+        }
+    }
+    Platform.close()
+    Platform.release()
+    code
+}
+
+priv fn env_arg_zero() -> str needs {std.sys.Env} {std.sys.Env.arg(0) ?? ""}

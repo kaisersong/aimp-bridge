@@ -1,0 +1,144 @@
+namespace aimp
+
+priv const FOREVER:str="9999-12-31T23:59:59.000Z"
+
+priv struct Receiver {
+    s:Session,
+    policy:str,
+    managed:bool,
+    parent:u32,
+    since:u64,
+    until:u64,
+    scope:str,
+    jobs:str,
+    log:str
+}
+
+priv fn policy_file(dir:str) -> str {join_path(dir,"service.json")}
+priv fn rules_file(dir:str) -> str {join_path(dir,"automation-rules.json")}
+priv fn service_label(dir:str) -> str {
+    let hash=sha(dir)
+    "space.aimp.bridge.${hash[0..20]}"
+}
+
+
+
+priv fn receiver(s:Session,policy:str,managed:bool) -> Receiver needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let since=millis(j(policy,"since"))
+    let until=millis(j(policy,"until"))
+    ensure(since>0 && until>0 && aimp_service_policy(s.address,j(policy,"from"),bit(managed),
+        since.to_f64(),until.to_f64(),now().to_f64())==1,"invalid_auto_reply_policy")?
+    let jobs=join_path(s.dir,"auto-reply")
+    mkdirs(jobs)?
+    let scope=sha(arr([q(s.address),q(s.device),q(s.base)]))
+    let log=if managed {join_path(s.dir,"service.jsonl")} else {""}
+    Receiver {s:s.clone(),policy:policy.clone(),managed,parent:0,since,until,scope,jobs,log}
+}
+
+priv fn limited_log(file:str,event:str,extra:str="{}") needs {Platform,std.sys.Clock,std.sys.Stdio} {
+    let row=patch(extra,["event",q(event),"at",q(iso())])
+    if file.is_empty() {print_line(row);return}
+    let size=Platform.size(file)
+    if size>0 && aimp_service_journal(size.to_f64())==1 {
+        if Platform.rename(file,"$file.1")!=1 {return}
+    }
+    if Platform.append(file,"$row\n")!=1 {std.sys.Stdio.eprintln("log_write_failed")}
+}
+
+priv fn still_enabled(r:Receiver) -> bool needs { Platform, std.sys.Clock } {
+    if r.parent!=0 && Platform.alive(r.parent)!=1 {return false}
+    current(r.s) ?? return false
+    if r.managed {
+        let p=record(policy_file(r.s.dir)) ?? return false
+        if p!=r.policy || raw(p,"disabled")=="true" || !authorized(r.s,p) {return false}
+    }
+    aimp_service_receiver(1,1,now().to_f64(),r.until.to_f64())==1
+}
+
+priv fn default_rule(source:str,since:u64) -> str {
+    obj(["from",q(source),"id",q("default"),"since","$since","enabled","true","target",q("xiaok")])
+}
+
+priv fn webhook_class(url:str,secret:str) -> u32 {
+    let host=authority_of(url)
+    let name=std.text.ascii_lower_str(nth(host.split(":"),0))
+    let scheme:u32=if url.starts_with("https://") {2} else if host.contains(":") {1} else {0}
+    let ok=!host.is_empty() && ascii_token(secret,24,256) && !url.contains("?")
+    aimp_webhook_origin(name,scheme,bit(ok),if ipv4_value(name)!=0 {4} else {0},0,utf16_size(url),secret.len().to_u32())
+}
+
+priv fn rule_check(rule:str,me:str) fails { BridgeFault } {
+    let mode=aimp_service_rule(patch(rule,["url","","secret",""]),me,bit(has(rule,"url") || has(rule,"secret")))
+    ensure(mode!=3,"unexpected_webhook_options")?
+    if mode==2 {ensure(webhook_class(j(rule,"url"),j(rule,"secret"))!=0,"invalid_webhook")?}
+    else {ensure(mode==1,"invalid_automation_rule")?}
+}
+
+priv fn policy_rules(s:Session,p:str,book:str) -> Vec<str> fails { BridgeFault } {
+    let source=aimp_rule_source(bit(!book.is_empty()),bit(!j(book,"revision").is_empty()),
+        bit(raw(book,"revision")==raw(p,"revision")),bit(j(book,"address")==s.address),
+        bit(j(book,"deviceId")==s.device),bit(j(book,"relayUrl")==j(s.cfg,"relayUrl")),
+        bit(raw(book,"rules").starts_with("[")),bit(!j(book,"address").is_empty() && !j(book,"deviceId").is_empty() && !j(book,"relayUrl").is_empty()))
+    ensure(source!=3,"automation_enrollment_changed")?
+    ensure(source==1 || source==2,"invalid_automation_rules")?
+    let from=j(p,"from")
+    let rows:Vec<str>=if source==2 {items(raw(book,"rules"))} else if from.is_empty() {[]} else {[default_rule(from,millis(j(p,"since")))]}
+    let senders:Vec<str>=[]
+    for rule in rows {
+        rule_check(rule,s.address)?
+        senders.push(j(rule,"from"))
+    }
+    ensure(aimp_rule_members(obj(["senders",std.json.encode(senders)]),0,0,bit(!j(p,"revision").is_empty()))==1,"invalid_automation_rules")?
+    rows
+}
+
+priv fn service_rule_for(r:Receiver,from:str) -> str needs { Platform } fails { BridgeFault } {
+    if !r.managed {
+        return if from==j(r.policy,"from") {default_rule(from,r.since)} else {""}
+    }
+    let rules=policy_rules(r.s,r.policy,record(rules_file(r.s.dir))?)?
+    for rule in rules {if j(rule,"from")==from && raw(rule,"enabled")=="true" {return rule.clone()}}
+    ""
+}
+
+priv fn live_rule(r:Receiver,e:str,rule:str) -> bool needs { Platform, std.sys.Clock } {
+    if !still_enabled(r) || rule.is_empty() {return false}
+    let fresh=service_rule_for(r,j(e,"from")) ?? return false
+    aimp_service_live(1,1,bit(fresh==rule),now().to_f64(),r.until.to_f64(),millis(j(e,"expires_at")).to_f64())==1
+}
+
+priv fn service_grant(s:Session,from:str) -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let directory=friends(s)?
+    let frame=obj(["friends",raw(directory,"friends"),"own_agents",raw(directory,"own_agents")])
+    let grant=txt_service_access(frame,s.address,from,128)
+    if grant=="denied" {return ""}
+    grant
+}
+
+priv fn service_allowed(r:Receiver,e:str,rule:str) -> bool needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    if !live_rule(r,e,rule) {return false}
+    let from=j(e,"from")
+    let grant=service_grant(r.s,from)?
+    let link=j(rule,"ownerLink")
+    if aimp_service_authority(bit(live_rule(r,e,rule)),bit(!link.is_empty()),bit(link==grant),bit(!grant.is_empty()))!=1 {return false}
+    let pin=get_pin(r.s,from)?
+    let key=select_key(r.s,from,obj(["action",q("service"),"pin",pin,"expected",raw(e,"sender_key_id")]))?
+    !key.is_empty() && live_rule(r,e,rule)
+}
+
+priv fn can_reference(p:str) -> bool {
+    aimp_reply_reference(j(p,"act"),aimp_wire_id(1,j(p,"id")),bit(has(p,"reply_to")),bit(ordinary(j(p,"thread_id"),j(p,"body"))))==1
+}
+
+priv fn service_key(e:str) -> str {
+    sha(arr([raw(e,"from"),raw(e,"to"),raw(raw(e,"payload"),"id")]))
+}
+
+priv fn service_in_window(r:Receiver,e:str,rule:str) -> bool needs {std.sys.Clock} {
+    let p=raw(e,"payload")
+    let keyword=j(rule,"keyword")
+    let a=millis(j(e,"sent_at"))
+    let b=millis(j(p,"ts"))
+    a>0 && b>0 && aimp_service_window(a.to_f64(),b.to_f64(),r.since.to_f64(),num(rule,"since").to_f64(),now().to_f64(),
+        bit(!keyword.is_empty()),bit(!keyword.is_empty() && j(p,"body").contains(keyword)))==1
+}

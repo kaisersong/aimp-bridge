@@ -1,0 +1,220 @@
+namespace aimp
+
+// Only template bytes are parsed as directives. Values are appended once;
+// a domain, invite, or translation containing "{{@" can never add a slot.
+// html escapes a text/attribute value. script protects a JSON literal in an
+// inline script. catalog additionally permits the two fixed emphasis tags.
+// raw is reserved for sealed assets, rendered components and constant labels.
+// JSON string slot (inside quotes). Values can include quotes, controls or
+// literal template syntax, but cannot introduce new fields or directives.
+priv fn json_fragment(value: str) -> str {
+    let hex = "0123456789abcdef"
+    let out = ""
+    let start: u64 = 0
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b >= 32 && b != 34 && b != 92 { continue }
+        out.push(value[start..i])
+        if b == 34 { out.push("\\\"") }
+        else if b == 92 { out.push("\\\\") }
+        else {
+            let hi = b.to_u64()/16
+            let lo = b.to_u64()%16
+            out.push("\\u00")
+            out.push(hex[hi..hi+1])
+            out.push(hex[lo..lo+1])
+        }
+        start = i+1
+    }
+    out.push(value[start..value.len()])
+    out
+}
+
+priv fn web_value(mode: str, value: str) -> Option<str> {
+    if mode == "json" { return .Some(json_fragment(value)) }
+    if mode == "raw" { return .Some(value.clone()) }
+    let html = mode == "html"
+    let catalog = mode == "catalog"
+    if !(html || catalog || mode == "script") { return .None }
+    let out = ""
+    let start: u64 = 0
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 60 && catalog && (value[i..value.len()].starts_with("<em>") ||
+            value[i..value.len()].starts_with("</em>")) { continue }
+        let insert = if b == 60 {
+            if html { "&lt;" } else { "\\u003c" }
+        } else if !html { continue }
+        else if b == 38 { "&amp;" }
+        else if b == 62 { "&gt;" }
+        else if b == 34 { "&quot;" }
+        else if b == 39 { "&#39;" }
+        else { continue }
+        out.push(value[start..i])
+        out.push(insert)
+        start = i+1
+    }
+    out.push(value[start..value.len()])
+    .Some(out)
+}
+
+@export("aimp_web_escape") pub fn aimp_web_escape(input: [u8], mut dst: [u8]) -> u32 {
+    let text = std.text.from_utf8_slice(input) ?? return 0
+    emit_text(web_value("html",text) ?? return 0,mut dst)
+}
+
+@export("aimp_web_script") pub fn aimp_web_script(input: [u8], mut dst: [u8]) -> u32 {
+    let text = std.text.from_utf8_slice(input) ?? return 0
+    emit_text(web_value("script",text) ?? return 0,mut dst)
+}
+
+// A public landing page has just one request parameter after locale
+// specialization. Return its three context encodings in a single call.
+// The host supplies JSON.stringify(domain) without the outer quotes.
+@export("aimp_home_values") pub fn aimp_home_values(raw: [u8], encoded: [u8], mut dst: [u8]) -> u32 {
+    let domain = std.text.from_utf8_slice(raw) ?? return 0
+    let scalar = std.text.from_utf8_slice(encoded) ?? return 0
+    let html = json_fragment(web_value("html",domain) ?? return 0)
+    let catalog = json_fragment(web_value("catalog",scalar) ?? return 0)
+    let script = json_fragment(web_value("script",scalar) ?? return 0)
+    emit_text("[\"$html\",\"$catalog\",\"$script\"]",mut dst)
+}
+
+@export("aimp_web_render") pub fn aimp_web_render(view: [u8], data: [u8], mut dst: [u8]) -> u32 {
+    let template = std.text.from_utf8_slice(view) ?? return 0
+    let fields = std.json.Doc.parse_bytes_with(data, std.json.ParseOptions {
+        max_depth: 2, surrogates: .Reject
+    }) ?? return 0
+    let model = fields.root()
+    if !model.is_object() { return 0 }
+    let out = ""
+    let first = true
+    for section in template.split("{{@") {
+        if first {
+            out.push(section)
+            first = false
+            continue
+        }
+        let end = section.find("}}") ?? return 0
+        let at = std.bytes.find_byte(section,0,end,58)
+        if at == 0 || at+1 >= end { return 0 }
+        let key = section[at+1..end].clone()
+        let node = model.get(key) ?? return 0
+        let value = node.as_str() ?? return 0
+        let text = web_value(section[0..at],value) ?? return 0
+        if out.len()+text.len()+section.len()-end-2 > dst.len() { return 0 }
+        out.push(text)
+        out.push(section[end+2..section.len()])
+    }
+    emit_text(out,mut dst)
+}
+
+// Language indexes are one-based, as for aimp_locale. The explicit selection
+// bit has an independent cache slot so a first visit keeps browser detection.
+@export("aimp_web_slot") pub fn aimp_web_slot(language: u32, explicit: u32) -> u32 {
+    decide_web_slot(language, explicit)
+}
+
+priv fn decide_web_slot(language: u32, explicit: u32) -> u32 {
+    if language < 1 || language > 7 || explicit > 1 { return 0 }
+    (language-1)*2+explicit+1
+}
+
+// Small public fragments are shared across surfaces and domains. Only
+// canonical Web locales may be cache keys. Never admit an arbitrary header.
+@export("aimp_web_part") pub fn aimp_web_part(lang: [u8], explicit: u32) -> u32 {
+    let tag = std.text.from_utf8_slice(lang) ?? return 0
+    let position: u32 = 1
+    for name in "en,zh,zh-Hant,ja,ko,es,pt-BR".split(",") {
+        if tag == name { return decide_web_slot(position,explicit) }
+        position += 1
+    }
+    0
+}
+
+@export("aimp_web_html_lang") pub fn aimp_web_html_lang(lang: [u8], mut dst: [u8]) -> u32 {
+    let tag = std.text.from_utf8_slice(lang) ?? return 0
+    if tag == "zh" { return emit_text("zh-CN",mut dst) }
+    if tag == "en" || tag == "zh-Hant" || tag == "ja" || tag == "ko" || tag == "es" || tag == "pt-BR" {
+        return emit_text(tag,mut dst)
+    }
+    0
+}
+
+// The browser cannot assume a Wasm CSP. Emit the language patterns as data
+// for its existing navigator.languages loop, using the same region list.
+@export("aimp_web_rules") pub fn aimp_web_rules(mut dst: [u8]) -> u32 {
+    let result = ""
+    for prefix in "zh-Hant,zh,en,ja,ko,es,pt-BR".split(",") {
+        if !result.is_empty() { result.push(",") }
+        let label_text = if prefix == "zh" { "zh-CN" } else { prefix.clone() }
+        let base = if prefix == "zh-Hant" {
+            let variants = traditional_regions()
+            "zh-(?:$variants)"
+        } else { prefix[0..2].clone() }
+        result.push("[\"$label_text\",/^$base(?:-[a-z0-9]{1,8})*")
+        std.text.push_scalar(mut result,36)
+        result.push("/i]")
+    }
+    emit_text(result,mut dst)
+}
+
+@export("aimp_web_edition") pub fn aimp_web_edition(lang: [u8]) -> u32 {
+    let index = web_tag(std.text.from_utf8_slice(lang) ?? return 0)
+    if index == 2 || index == 3 { return 2 }
+    if index == 0 { return 0 }
+    1
+}
+
+@export("aimp_web_invite") pub fn aimp_web_invite(status: [u8], expired: u32) -> u32 {
+    if expired != 0 { return 3 }
+    let state = std.text.from_utf8_slice(status) ?? return 0
+    if state == "pending" { return 1 }
+    if state == "accepted" { return 4 }
+    2
+}
+
+priv fn web_invisible(cp: u32) -> bool {
+    cp == 0x00ad || cp == 0x061c || (cp >= 0x200b && cp <= 0x200f) ||
+        (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2060 && cp <= 0x2069) || cp == 0xfeff
+}
+
+priv fn web_code(cp: u32) -> str {
+    let result = "U+"
+    let digits = "0123456789ABCDEF"
+    let divisor: u32 = 4096
+    while divisor > 0 {
+        let digit = (cp/divisor%16).to_u64()
+        result.push(digits[digit..digit+1])
+        divisor /= 16
+    }
+    result
+}
+
+// The prefix contains only comma-separated ASCII code points. Never parse
+// annotations out of the display string, which may contain arbitrary text.
+// The build specializes the same classifier into the existing browser
+// expression. No browser Wasm execution or CSP exception is necessary.
+@export("aimp_browser_invisible") pub fn aimp_browser_invisible(cp: u32) -> u32 {
+    if web_invisible(cp) { return 1 }
+    0
+}
+
+@export("aimp_web_annotate") pub fn aimp_web_annotate(input: [u8], mut dst: [u8]) -> u32 {
+    let source = std.text.from_utf8_slice(input) ?? return 0
+    let codes = ""
+    let display = ""
+    for cp in source.chars() {
+        if !web_invisible(cp) {
+            std.text.push_scalar(mut display,cp)
+            continue
+        }
+        let code = web_code(cp)
+        if !codes.is_empty() { codes.push(",") }
+        codes.push(code)
+        display.push("[$code]")
+    }
+    codes.push("\n")
+    codes.push(display)
+    emit_text(codes,mut dst)
+}

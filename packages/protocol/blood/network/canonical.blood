@@ -1,0 +1,60 @@
+namespace aimp
+
+// RFC 8785 section 3.2.3. Each ECMAScript property is framed as its
+// big-endian byte length and its unescaped UTF-16 code units. Comparing the
+// bytes implements the required order even for supplementary characters.
+// Scalar values, including large base64 strings, are not copied to Wasm.
+@derive(Copy)
+priv struct Property {
+    pos: u32,
+    start: u32,
+    end: u32,
+}
+
+// Unbounded standalone SDK inputs can exceed an ABI frame. One unit
+// has at most 65,537 distinct UTF-16 prefixes including the empty key.
+// Larger widths pay the four-byte frame length for every key first.
+@export("aimp_jcs_width") pub fn aimp_jcs_width(count: u32) -> u32 {
+    if count == 0 { return 0 }
+    let span = 1_048_576 / count
+    if span < 6 { return 1 }
+    (span - 4)/2
+}
+
+@export("aimp_jcs_order") pub fn aimp_jcs_order(keys: [u8], mut dst: [u8]) -> u32 {
+    if keys.len() > 1_048_576 || dst.len()%4 != 0 || dst.len() > keys.len() { return 0 }
+    let items = Vec.with_capacity<Property>(dst.len()/4)
+    let at: u64 = 0
+    for i in 0..(dst.len()/4) {
+        if at+4 > keys.len() { return 0 }
+        let size = std.bytes.load_u32_be(keys,at).to_u64()
+        at += 4
+        if size%2 != 0 || size > keys.len()-at { return 0 }
+        items.push(Property { pos: i.to_u32(), start: at.to_u32(), end: (at+size).to_u32() })
+        at += size
+    }
+    if at != keys.len() { return 0 }
+    items.sort_by(|a,b| std.bytes.cmp(keys[a.start.to_u64()..a.end.to_u64()],keys[b.start.to_u64()..b.end.to_u64()]))
+    for i in 0..items.len() {
+        let k = items[i].pos
+        let slot = i*4
+        dst[slot] = (k >> 24).to_u8()
+        dst[slot+1] = ((k >> 16) & 255).to_u8()
+        dst[slot+2] = ((k >> 8) & 255).to_u8()
+        dst[slot+3] = (k & 255).to_u8()
+    }
+    dst.len().to_u32()
+}
+
+// Additional public key sets used frequently by Bridge and Relay. The build
+// runs the *same* UTF-16 sorter on these, the four signing schemas and the
+// approval schema. They are only fast paths for exactly equal property sets.
+@export("aimp_common_members") pub fn aimp_common_members(mut dst: [u8]) -> u32 {
+    let message = "aimp,id,thread_id,from,to,ts,act,source_level,body"
+    let out = "[\"$message\",\"$message,reply_to\",\"$message,inline_attachments\""
+    out.push(",\"$message,reply_to,inline_attachments\",\"$message,artifacts,payload\"")
+    out.push(",\"name,media_type,content_b64,sha256\",\"address,deviceId,publicKeyB64\"")
+    out.push(",\"membership_id,agent_address,owner_handle,public_key_b64,key_fingerprint,key_alg,revoked_at\"")
+    out.push(",\"amount,currency\",\"signer,value\",\"value,signature\"]")
+    emit_text(out,mut dst)
+}

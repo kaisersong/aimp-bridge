@@ -1,0 +1,111 @@
+namespace aimp
+
+priv fn contact_field(value:str,kind:str,schema:str) -> str {
+    if value.is_empty() || kind.is_empty() {return ""}
+    if kind.starts_with("?") {
+        if value=="null" {return "null"}
+        return contact_field(value,kind[1..kind.len()],schema)
+    }
+    if kind.starts_with("*") {
+        if !value.starts_with("[") {return ""}
+        let rows:Vec<str>=[]
+        for item in items(value) {
+            let projected=contact_field(item,kind[1..kind.len()],schema)
+            if !projected.is_empty() {rows.push(projected)}
+        }
+        return arr(rows)
+    }
+    let fields=raw(schema,kind)
+    if fields.is_empty() {
+        if json_type(value)==kind {return value.clone()}
+        return ""
+    }
+    if !value.starts_with("{") {return ""}
+    let pairs:Vec<str>=[]
+    for key in keys(fields) {
+        if has(value,key) {pairs.push(key.clone());pairs.push(contact_field(raw(value,key),j(fields,key),schema))}
+    }
+    obj(pairs)
+}
+
+priv fn contact_view(s:Session,data:str) -> str needs {std.sys.Clock} fails { BridgeFault } {
+    let projected=txt_contacts(directory_frame(s,data,""),4096+12*data.len())
+    let view=contact_field(data,"directory",txt_mcp_contact_schema(8192))
+    ensure(!view.is_empty() && raw(projected,"rows").starts_with("["),"invalid_friend_snapshot")?
+    let own:Vec<str>=[]
+    let linked:Vec<str>=[]
+    let routes:Vec<str>=[]
+    for item in items(raw(projected,"rows")) {
+        let row=items(item)
+        ensure(row.len()==3,"invalid_friend_snapshot")?
+        let route=row[2]
+        if row[1]=="1" {own.push(row[0].clone())}
+        if row[1]=="2" {linked.push(row[0].clone())}
+        routes.push(obj(["address",row[0].clone(),"outbound",nullable(raw(route,"outbound_tier")),
+            "inbound",nullable(raw(route,"return_tier")),"proposal_round_trip",raw(route,"proposal_round_trip"),
+            "preflight",raw(route,"next"),"bilateral",raw(route,"bilateral")]))
+    }
+    patch(view,["address",q(s.address),"own_candidates",if raw(projected,"own")=="true" {arr(own)} else {"null"},
+        "linked_candidates",arr(linked),"routes",arr(routes)])
+}
+
+priv fn mcp_inbox_rows(dir:str,cfg:str,limit:u64) -> str needs { Platform } fails { BridgeFault } {
+    let tag=profile_tag(cfg)
+    let all=journal(dir)?
+    let rows:Vec<str>=[]
+    let i=all.len()
+    while i>0 && rows.len()<limit {
+        i-=1
+        if visible(all[i],cfg,tag) {rows.push(display_entry(all[i]))}
+    }
+    let ordered:Vec<str>=[]
+    for n in 0..rows.len() {ordered.push(rows[rows.len()-1-n].clone())}
+    obj(["messages",arr(ordered),"count","${ordered.len()}"])
+}
+
+priv fn sanitized_attachments(raw_items:str,mut count:u32,mut findings:Vec<str>) -> str fails { BridgeFault } {
+    if raw_items.is_empty() {return ""}
+    ensure(raw_items.starts_with("["),"invalid_attachments")?
+    let out:Vec<str>=[]
+    let total:u32=0
+    for item in items(raw_items) {
+        let kind=inline_kind(item)
+        ensure(kind==1 || kind==2,"invalid_attachments")?
+        let bytes=std.enc.base64_decode_vec(j(item,"content_b64"),.Standard) ?? fail .Issue {why:"invalid_attachments"}
+        let size=bytes.len().to_u32()
+        ensure(aimp_inline_size(size,total)==1 && (!has(item,"byte_length") ||
+            aimp_inline_length(num(item,"byte_length",9999999).to_f64(),size)==1),"invalid_attachments")?
+        total+=size
+        let name=scrub_text(j(item,"name"))?
+        count+=name.count
+        for label in name.labels {findings.push(label.clone())}
+        let safe=patch(item,["name",q(name.text)])
+        if kind==2 {
+            let text=std.text.from_utf8_slice(bytes) ?? fail .Issue {why:"invalid_attachments"}
+            let clean=scrub_text(text)?
+            if clean.count>0 {
+                count+=clean.count
+                for label in clean.labels {findings.push(label.clone())}
+                safe=patch(safe,["content_b64",q(b64(clean.text)),"sha256",q(sha(clean.text)),"byte_length","${clean.text.len()}"])
+            }
+        }
+        out.push(safe)
+    }
+    arr(out)
+}
+
+priv fn mcp_direct(s:Session,peer:str,act:str,body:str,args:str) -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let clean=scrub_text(body)?
+    let thread=scrub_text(j(args,"thread_id"))?
+    let count=clean.count+thread.count
+    let labels:Vec<str>=[]
+    for label in clean.labels {labels.push(label.clone())}
+    for label in thread.labels {labels.push(label.clone())}
+    let attachments=sanitized_attachments(raw(args,"inline_attachments"),mut count,mut labels)?
+    let unique=Set.new<str>()
+    let findings:Vec<str>=[]
+    for label in labels {if unique.insert(label.clone()) {findings.push(label.clone())}}
+    let opts=obj(["thread_id",maybe_text(thread.text),"inline_attachments",attachments])
+    let receipt=submit_direct(s,peer,act,clean.text,opts)?
+    patch(receipt,["redacted_secrets",std.json.encode(findings),"redacted_count","$count"])
+}

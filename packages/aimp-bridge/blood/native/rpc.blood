@@ -1,0 +1,335 @@
+namespace aimp
+
+priv struct RpcWait {
+    id:str, channel:u32, stream:bool, stage:str, extra:str, cancelled:bool,
+    observer:ReplyWatch
+}
+priv struct Rpc {
+    pending:Vec<RpcWait>,
+    dir:str,
+    relay:str,
+    mode:u32,
+    app:str,
+    joint:str,
+    readonly:bool,
+    connected:bool,
+    subscribers:u32,
+    subscribed:str,
+    socket_issue:str
+}
+
+priv fn rpc_result(id:str,data:str) -> str {
+    obj(["jsonrpc",q("2.0"),"id",nullable(id),"result",data.clone()])
+}
+
+priv fn rpc_error(id:str,code:i32,msg:str) -> str {
+    obj(["jsonrpc",q("2.0"),"id",nullable(id),"error",obj(["code","$code","message",q(msg)])])
+}
+
+priv fn rpc_text(id:str,value:str) -> str {
+    rpc_result(id,obj(["content",arr([obj(["type",q("text"),"text",q(value)])])]))
+}
+
+priv fn rpc_diagnostic(id:str,stage:str,why:str) -> str {
+    if cli_in(j(why,"error"),"ambiguous_route,duplicate_group_name,no_exact_match,not_a_group") {return rpc_error(id,-32602,why)}
+    if why.starts_with("joint_") || cli_in(why,"unsupported_joint_arguments,choose_two_distinct_listed_focuses,invalid_wait_seconds") {
+        return rpc_error(id,-32602,why)
+    }
+    if why.starts_with("proposal_return_unavailable:") {return rpc_error(id,-32000,why)}
+    if cli_in(why,"invalid_mcp_session,invalid_group_selector,invalid_inbox_parameters,invalid_preflight_parameters,invalid_wait_parameters,reserved_control_frame,reserved_joint_frame,invalid_mentions_require_group,invalid_send_parameters,invalid_reply_parameters") {
+        return rpc_error(id,-32602,why)
+    }
+    let diagnostic=txt_mcp_diagnostic(stage,why,0,256)
+    if diagnostic.len()<3 {return rpc_error(id,-32000,"bridge_unavailable")}
+    rpc_error(id,if diagnostic.starts_with("1:") {-32602} else {-32000},diagnostic[2..diagnostic.len()])
+}
+
+priv fn rpc_tools(state:Rpc) -> str {
+    let mode:u32=if state.mode==2 {4} else if state.mode==3 {5} else if state.mode==4 {3} else {1}
+    let rows:Vec<str>=[]
+    for i in 0..4 {
+        let tool=txt_mcp_registry(mode,i.to_u32(),16384)
+        if aimp_mcp_visible(j(tool,"name"),bit(state.readonly))==1 {rows.push(tool)}
+    }
+    obj(["tools",arr(rows)])
+}
+
+priv fn rpc_init(state:Rpc) -> str {
+    let manifest=txt_mcp_manifest(16384)
+    let isolated=state.mode==2 || state.mode==3
+    let name=if state.mode==2 {"aimp-bridge-files"} else if state.mode==3 {"aimp-bridge-joint"} else {"aimp-bridge-mcp"}
+    let info=obj(["name",q(name),"version",q(VERSION)])
+    obj(["protocolVersion",raw(manifest,"protocolVersion"),"serverInfo",info,
+        "instructions",if state.mode==4 {raw(manifest,"instructions")} else {""},
+        "capabilities",if isolated {"{\"tools\":{}}"} else {raw(manifest,"capabilities")}])
+}
+
+priv fn rpc_status(state:Rpc,args:str,mut deferred:Option<ReplyWatch>) -> str needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let target=js_trim(j(args,"recipient"))
+    let plan=aimp_status_request(obj(["keys",std.json.encode(keys(args))]),
+        if !has(args,"preflight") {0} else if j(args,"preflight")=="proposal-return" {1} else {2},
+        if !has(args,"request_tier") {0} else if cli_in(j(args,"request_tier"),"L2,L3") {1} else {2},
+        bit(!target.is_empty()),bit(has(args,"wait_id") || has(args,"wait_timeout_sec")))
+    ensure(plan!=0 && plan!=4,"invalid_preflight_parameters")?
+    ensure(plan!=5,"invalid_wait_parameters")?
+    if plan==2 {
+        let start=iso()
+        let result=rpc_preflight(state,target,or_text(j(args,"request_tier"),"L2")) ?? txt_preflight_frame(1,384)
+        return preflight_report(result,start,target)
+    }
+    if plan==3 {
+        let s=session(state.dir,state.relay)?
+        let ms=wait_ms(0,raw(args,"wait_timeout_sec"))?
+        if ms==0 {return observe_wait(s,j(args,"wait_id"),0,false,state.connected)?}
+        deferred=.Some(watch(s,j(args,"wait_id"),ms,false)?)
+        return "{}"
+    }
+    let cfg=record(join_path(state.dir,"config.json"))?
+    let kp=record(device_file(state.dir))?
+    let id=js_trim(j(args,"message_id"))
+    let receipt=if !id.is_empty() {message_status(session(state.dir,state.relay)?,id,target)?} else {""}
+    let tag=profile_tag(cfg)
+    let count:u64=0
+    for msg in journal(state.dir)? {if visible(msg,cfg,tag) {count+=1}}
+    let groups=if cfg.is_empty() {""} else {group_status(state.dir,cfg,j(kp,"keyFingerprint"))?}
+    obj(["reply_tracking_v1","true","enrolled",js(!cfg.is_empty()),"address",nullable(raw(cfg,"address")),
+        "handle",nullable(raw(cfg,"handle")),"agent_name",nullable(raw(cfg,"agentName")),
+        "relay_url",q(relay_base(state.relay,j(cfg,"relayUrl"))),"key_fingerprint",nullable(raw(kp,"keyFingerprint")),
+        "ws_connected",js(state.connected),"ws_last_error",nullable(maybe_text(state.socket_issue)),
+        "event_subscribers","${state.subscribers}","event_resync_pending","0","read_only",js(state.readonly),
+        "inbox_count","$count","groups",groups,"message_status",receipt])
+}
+
+priv fn rpc_preflight(state:Rpc,target:str,tier:str) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let peer=must(norm(target),"invalid_address")?
+    inspect_peer(session(state.dir,state.relay)?,peer,tier)?
+}
+
+priv fn rpc_contacts(state:Rpc,resource:bool) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let cfg=record(join_path(state.dir,"config.json"))?
+    if cfg.is_empty() {
+        if resource {return "{\"enrolled\":false,\"friends\":[]}"}
+        return obj(["enrolled","false","relay_url",q(relay_base(state.relay,"")),"friends","[]",
+            "hint",q("Run 'kteam-aimp login --agent <name>' to enroll this Agent first.")])
+    }
+    let s=session(state.dir,state.relay)?
+    let data=friends(s)?
+    let view=contact_view(s,data)?
+    if resource {return view}
+    let groups=group_contacts(s)?
+    current(s)?
+    let who=""
+    if state.mode==4 {
+        who="null"
+        let target=desktop_assistant(s,state.app)
+        if !target.is_empty() {
+            let frame=directory_frame(s,data,j(target,"address"),"L2","proposal")
+            if text_of(txt_grant(frame,4096))==j(target,"grant") {
+                let manifest=txt_mcp_manifest(16384)
+                who=patch(raw(manifest,"assistant"),["address",raw(target,"address"),"body_guidance",raw(manifest,"delegatedBody")])
+            }
+        }
+    }
+    patch(view,["enrolled","true","groups",groups,"desktop_assistant",who])
+}
+
+priv fn rpc_inbox(state:Rpc,args:str) -> str needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let cfg=record(join_path(state.dir,"config.json"))?
+    let group=js_trim(j(args,"group"))
+    let sync=raw(args,"sync")
+    let limit=aimp_inbox_limit(num(args,"limit").to_f64()).to_u64()
+    let mode=aimp_mcp_inbox(shape_of(args),bit(!group.is_empty()),
+        if sync.is_empty() || sync=="false" {0} else if sync=="true" {1} else {2},bit(!cfg.is_empty()))
+    ensure(mode!=0,"invalid_inbox_parameters")?
+    ensure(mode!=4,"invalid_group_selector")?
+    ensure(mode!=5,"not_enrolled")?
+    if mode==3 {return group_inbox(session(state.dir,state.relay)?,group,limit)?}
+    if mode==2 {let _=sync_mail(session(state.dir,state.relay)?)?}
+    mcp_inbox_rows(state.dir,cfg,limit)?
+}
+
+priv fn rpc_send(state:Rpc,args:str,mut deferred:Option<ReplyWatch>) -> str needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let to=js_trim(j(args,"to"))
+    let body=j(args,"body")
+    let kind=aimp_assistant_target(std.text.ascii_lower_str(to),to,bit(state.mode==4),bit(!has(args,"act")))
+    let alias=bit(kind&1!=0)
+    let candidate=bit(kind&2!=0)
+    let act=if kind&4!=0 {"propose"} else if has(args,"act") {js_trim(j(args,"act"))} else {"chat"}
+    let gate=aimp_mcp_act(act,bit(has(args,"approval_object") || has(args,"capability_token") || has(args,"approval_domain")),
+        bit(std.text.ascii_lower_str(j(args,"source_level"))=="principal"))
+    ensure(gate!=2,"invalid_speech_act")?
+    ensure(gate==5,"cross_user_approval_forbidden")?
+    let frame=aimp_mcp_frame(js_trim(body),j(args,"thread_id"))
+    ensure(frame!=1,"reserved_joint_frame")?
+    ensure(frame==0,"reserved_control_frame")?
+    ensure(!to.is_empty() && !body.is_empty(),"invalid_send_parameters")?
+    let s=session(state.dir,state.relay)?
+    let peer=norm(to)
+    let route=aimp_mcp_outbound(2,shape_of(args),act,bit(state.mode==4),alias,candidate,bit(state.mode==4),0)
+    if route==3 {
+        let target=desktop_assistant(s,state.app)
+        if !target.is_empty() && (alias==1 || to==j(target,"address")) {
+            let automatic=!has(args,"wait_id")
+            let wait=if automatic {q("w_${random_hex(16)?}")} else {raw(args,"wait_id")}
+            let input=patch(args,["to",raw(target,"address"),"act",q(act),"wait_id",wait,"wait_for_reply",or_text(raw(args,"wait_for_reply"),"true")])
+            return submit_text(s,input,mut deferred,false,patch(target,["automatic",js(automatic)]))?
+        }
+        route=aimp_mcp_outbound(3,shape_of(args),act,1,alias,candidate,1,0)
+    }
+    ensure(route!=8 && route!=9 && route!=10,"desktop_assistant_unavailable")?
+    if aimp_target_lookup(1,bit(state.mode==4),bit(has(args,"mentions")),norm_label(to))==1 {
+        let selected=group_resolve(s,to)?
+        if has(selected,"group_id") {
+            ensure(aimp_mcp_outbound(1,shape_of(args),act,0,0,0,0,1)==5,"invalid_send_parameters")?
+            return group_outbound(s,selected,body,args)?
+        }
+        peer=norm(j(selected,"peer"))
+    }
+    ensure(!peer.is_empty(),"invalid_recipient")?
+    if route==2 {return submit_text(s,patch(args,["to",q(peer),"act",q(act)]),mut deferred)?}
+    ensure(route!=11,"invalid_reply_parameters")?
+    ensure(route!=12,"invalid_mentions_require_group")?
+    ensure(route==1,"invalid_send_parameters")?
+    mcp_direct(s,peer,act,body,args)?
+}
+
+priv fn rpc_call(mut state:Rpc,id:str,params:str,fd:u32,stream:bool) -> str needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let name=j(params,"name")
+    let args=or_text(raw(params,"arguments"),"{}")
+    let scope:u32=if state.mode==2 {1} else if state.mode==3 {2} else if state.mode==4 {4} else {0}
+    let action=aimp_mcp_call(name,bit(state.readonly),bit(has(args,"relay_url")),bit(has(args,"task_id")),scope,
+        bit(!state.relay.is_empty()),bit(!id.is_empty()),1)
+    if action==6 {return rpc_error(id,-32000,"read_only_mode")}
+    if action==7 {return rpc_error(id,-32602,"relay_url_override_forbidden: MCP tools cannot override relay_url; configure relay at bridge startup.")}
+    if action==8 {return rpc_error(id,-32602,"desktop_session_required")}
+    if action==12 {return rpc_file(state.dir,id,name,args)}
+    if action==13 {return rpc_text(id,joint_call(joint_session(state.dir,state.joint)?,name,args)?)}
+    if action==11 {return rpc_text(id,desktop_task(state,name,args)?)}
+    if action==1 {return rpc_text(id,rpc_contacts(state,false)?)}
+    if action==2 || action==4 {
+        // Decide capacity and request ID ownership before any submission.
+        if state.pending.len()>=16 {return rpc_error(id,-32000,"wait_capacity_exceeded")}
+        let deferred:Option<ReplyWatch>=.None
+        let result=if action==2 {rpc_send(state,args,mut deferred)?} else {rpc_status(state,args,mut deferred)?}
+        if deferred is .Some(observer) {
+            state.pending.push(RpcWait {id:id.clone(),channel:fd,stream,stage:if action==2 {"send"} else {"status"},
+                extra:result,cancelled:false,observer})
+            return ""
+        }
+        return rpc_text(id,result)
+    }
+    if action==3 {return rpc_text(id,rpc_inbox(state,args)?)}
+    rpc_error(id,-32601,"Unknown tool")
+}
+
+// Keep at most one reply channel per request. Cancellation only stops the
+// observer. The signed task, wait ID and delivery state are never rolled back.
+priv fn advance_observers(mut state:Rpc,cfg:str) needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    if state.pending.is_empty() {return}
+    let index=state.pending.len()
+    while index>0 {
+        index-=1
+        let fd=state.pending[index].channel
+        if fd!=0 && Platform.tcp_connected(fd)!=1 {
+            Platform.tcp_close(fd)
+            let _=state.pending.swap_remove(index) ?? fail .Issue {why:"invalid_observer"}
+            continue
+        }
+        if !state.pending[index].cancelled && now()<state.pending[index].observer.due {
+            continue
+        }
+        let job=state.pending.swap_remove(index) ?? fail .Issue {why:"invalid_observer"}
+        let response=""
+        if cfg!=(record(join_path(state.dir,"config.json")) ?? "") {
+            response=rpc_error(job.id,-32000,"enrollment_changed")
+        } else {
+            let value=watch_step(mut job.observer,state.connected,job.cancelled) catch {
+                BridgeFault.Issue {why} => {
+                    Platform.close()
+                    response=rpc_diagnostic(job.id,job.stage,why)
+                    ""
+                }
+            }
+            if !value.is_empty() {response=rpc_text(job.id,merge_json(value,job.extra))}
+        }
+        if response.is_empty() {
+            state.pending.push(job)
+        } else if fd==0 {
+            std.sys.Stdio.write_out_no_sigpipe("$response\n") ?? fail .Issue {why:"mcp_output_closed"}
+        } else if job.stream {
+            local_response(fd,200,"text/event-stream; charset=utf-8","event: message\ndata: $response\n\n")
+        } else {local_json(fd,200,response)}
+    }
+}
+
+priv fn rpc_dispatch(mut state:Rpc,req:str,fd:u32,stream:bool) -> str needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let id=raw(req,"id")
+    let method=aimp_mcp_method(j(req,"method"),bit(state.mode==2 || state.mode==3))
+    let params=raw(req,"params")
+    if method==1 || method==11 {return rpc_result(id,rpc_init(state))}
+    if method==2 {return rpc_result(id,rpc_tools(state))}
+    if method==3 {return rpc_result(id,obj(["resources",raw(txt_mcp_manifest(16384),"resources")]))}
+    if method==4 {return rpc_result(id,"{}")}
+    if method==5 {return rpc_call(mut state,id,params,fd,stream)?}
+    if method==12 {return rpc_result(id,"{\"resources\":[]}")}
+    if method==13 {return rpc_error(id,-32601,if state.mode==2 {"files_session_has_no_shared_resources"} else {"joint_session_has_no_shared_resources"})}
+    if method==7 || method==8 || method==9 {
+        let uri=j(params,"uri")
+        let res=aimp_mcp_resource(uri)
+        if res==0 {return rpc_error(id,-32602,"Unknown resource URI")}
+        if method!=9 {
+            state.subscribed=patch(state.subscribed,[uri.clone(),if method==7 {"true"} else {""}])
+            return rpc_result(id,obj([if method==7 {"subscribed"} else {"unsubscribed"},q(uri)]))
+        }
+        let data=if res==1 {
+            let cfg=record(join_path(state.dir,"config.json"))?
+            patch(mcp_inbox_rows(state.dir,cfg,50)?,["count",""])
+        } else {rpc_contacts(state,true)?}
+        let contents=arr([obj(["uri",q(uri),"mimeType",q("application/json"),"text",q(data)])])
+        return rpc_result(id,obj(["contents",contents]))
+    }
+    rpc_error(id,-32601,"Method not found")
+}
+
+priv fn rpc_line(mut state:Rpc,line:str,fd:u32=0,stream:bool=false) -> str needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let doc=document(line) ?? return rpc_error("",-32700,"Parse error")
+    let kind=mcp_envelope(doc.root())
+    if kind==0 {return rpc_error("",-32600,"Invalid Request")}
+    let req=doc.root().encode()
+    if kind==2 {
+        if j(req,"method")=="notifications/cancelled" {
+            let key=raw(raw(req,"params"),"requestId")
+            for i in 0..state.pending.len() {
+                if state.pending[i].id==key {state.pending[i].cancelled=true;break}
+            }
+        }
+        return ""
+    }
+    let id=raw(req,"id")
+    for job in state.pending {
+        if job.id==id {return rpc_error(id,-32600,"invalid_duplicate_request_id")}
+    }
+    rpc_dispatch(mut state,req,fd,stream) catch {
+        BridgeFault.Issue {why} => {
+            Platform.close()
+            let name=j(raw(req,"params"),"name")
+            let stage=if name=="aimp_send" {"send"} else if name=="aimp_inbox" {"inbox"} else if name=="aimp_status" {"status"} else if name=="aimp_list_contacts" {"contacts"} else {"request"}
+            rpc_diagnostic(raw(req,"id"),stage,why)
+        }
+    }
+}
+
+priv fn mcp_command(o:Options) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let opts=o.opts
+    let transport=aimp_cli_transport(opts,o.args.len().to_u32())
+    ensure(transport>=1 && transport<=5,"invalid_mcp_transport")?
+    let app=j(opts,"desktop")
+    let relay=j(opts,"relay")
+    let mode=aimp_mcp_session(bit(transport==4),bit(transport==5),bit(transport==3),bit(!relay.is_empty()),1,1,0)
+    ensure(mode>=1 && mode<=4,"invalid_mcp_session")?
+    let state=Rpc {pending:[],dir:o.dir.clone(),relay,mode,app,joint:j(opts,"joint"),readonly:j(opts,"read-only")=="true",
+        connected:false,subscribers:1,subscribed:"{}",socket_issue:""}
+    if mode==3 {let _=joint_session(o.dir,state.joint)?}
+    if transport==2 {return http_serve(mut state,opts,j(opts,"no-ws")!="true")?}
+    mcp_stdio(mut state,j(opts,"no-ws")!="true")?
+}

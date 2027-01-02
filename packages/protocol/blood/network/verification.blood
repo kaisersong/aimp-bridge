@@ -1,0 +1,51 @@
+namespace aimp
+
+// A single admission step preserves the direct protocol's error precedence.
+// Never expose the content, signature, nonce or key to this classifier.
+@export("aimp_direct_check") pub fn aimp_direct_check(size: u32, version: [u8], media: [u8], replay: u32, sent: f64, expires: f64, now: f64, future: f64, past: f64, body: u32, nonce: u32, id: u32, signature: u32) -> u32 {
+    let header = decide_envelope_header(size,version,media)
+    if header != 1 { return header }
+    if replay > 1 { return 0 }
+    let clock = decide_clock(replay,sent,expires,now,future,past)
+    if clock != 1 { return 16+clock }
+    let shape = decide_direct_shape(body,nonce,id,signature)
+    if shape != 1 { return 32+shape }
+    1
+}
+
+// Both Node and workerd perform SHA-256 and Ed25519 with WebCrypto.
+// A digest and a signature are independent facts, each absent, valid or
+// invalid. Receipt/roster projections do not have an additional digest.
+// 1 request signature verification, 2 accept the original document.
+@export("aimp_document_step") pub fn aimp_document_step(kind: u32, digest: u32, signature: u32, current: u32) -> u32 {
+    if current != 1 { return 6 }
+    if kind > 3 || digest > 2 || signature > 2 { return 0 }
+    if kind < 2 {
+        if digest != 1 { return 4+kind }
+    } else if digest != 0 { return 0 }
+    if signature == 0 { return 1 }
+    if signature == 1 { return 2 }
+    3
+}
+
+@export("aimp_document_codes") pub fn aimp_document_codes(mut dst: [u8]) -> u32 {
+    let out = "{\"failure\":[\"invalid_envelope\",null,null,\"invalid_signature\","
+    out.push("\"payload_hash_mismatch\",\"body_hash_mismatch\",\"document_changed\"],")
+    out.push("\"domains\":[\"domain\",\"aimp_domain\",\"approval_domain\"]}")
+    emit_text(out,mut dst)
+}
+
+// Node owns enumeration, JS property access, number formatting and JSON
+// escaping. Specialize this finite value policy when compiling the module
+// so a large JCS object never requires a Wasm transition for every scalar.
+// Context 0 root, 1 array (holes count as undefined), 2 object.
+@export("aimp_jcs_value") pub fn aimp_jcs_value(context: u32, tag: u32, cycle: u32, mut dst: [u8]) -> u32 {
+    if cycle == 1 { return emit_text("\"cycle\"",mut dst) }
+    if tag == 0 || tag == 1 || tag == 2 || tag == 3 { return emit_text("\"scalar\"",mut dst) }
+    if tag == 4 { return emit_text("\"nonfinite\"",mut dst) }
+    if tag == 5 { return emit_text("\"list\"",mut dst) }
+    if tag == 6 { return emit_text("\"record\"",mut dst) }
+    if tag == 7 && context == 1 { return emit_text("\"hole\"",mut dst) }
+    if tag == 7 && context == 2 { return emit_text("\"omit\"",mut dst) }
+    emit_text("\"reject\"",mut dst)
+}

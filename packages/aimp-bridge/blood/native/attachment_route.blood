@@ -1,0 +1,195 @@
+namespace aimp
+
+priv fn x_permits(g:str,me:str,paths:str="",plan:bool=false) -> Vec<str> {
+    let out:Vec<str>=[]
+    if plan && has(g,"mode") {return out}
+    for t in x_filter(x_work(g,paths),me) {if j(t,"route")=="r2" {out.push(x_key(t))}}
+    out
+}
+
+priv fn x_leases(leases:str,expected:Vec<str>) fails { BridgeFault } {
+    ensure(leases.starts_with("{"),"no_upload_grant")?
+    let fields:Vec<str>=[]
+    for k in keys(leases) {fields.push(k.clone());fields.push(q(keyset(raw(leases,k))))}
+    ensure(aimp_exchange_grants(obj(["tickets",std.json.encode(expected),"leases",obj(fields)]))==1,"no_upload_grant")?
+}
+priv fn x_agreed(state:str) -> str fails { BridgeFault } {
+    file_hash_value(obj(["materials",x_files(state,"materials"),"paths",raw(state,"paths")]))?
+}
+
+priv fn x_recover(mut x:Exchange,mode:u32) needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let stage=if mode==1 {"plan"} else {"commit"}
+    let data=x_take(mut x,"k",stage)?
+    ensure(!data.is_empty(),"no_upload_grant")?
+    if mode==1 {
+        let certs=raw(data,"certs")
+        let pinned=raw(x.state,"certs")
+        ensure(file_hash_value(certs)?==file_hash_value(pinned)? && sha(j(data,"goal"))==j(x.state,"goalHash"),"no_upload_grant")?
+        x_cert_set(certs,x.me,pinned,num(x.g,"until"))?
+    } else {ensure(j(data,"agreed")==x_agreed(x.state)?,"no_upload_grant")?}
+    x_leases(raw(data,"leases"),x_permits(x.g,x.me,raw(x.state,"paths"),mode==1))?
+    x.leases=raw(data,"leases")
+}
+priv fn x_hello(mut x:Exchange) -> bool needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let me=x.me
+    let until=num(x.g,"until")
+    if !has(raw(x.state,"certs"),me) {
+        let pem=issue_cert(x.dir,until)?
+        ensure(attachment_cert(pem,until)?.spki==cert_info(read_text(join_path(x.dir,"private.pem"))?,true)?.spki,"invalid_certificate")?
+        x_set(mut x,"certs",me,q(pem))?
+    }
+    let pinned=raw(x.state,"certs")
+    let invite=x_take(mut x,"k","open")?
+    ensure(!invite.is_empty() && file_hash_value(raw(invite,"grid"))?==file_hash_value(x.g)? && j(pinned,"k")==j(invite,"cert") &&
+        j(invite,"goalHash")==j(x.state,"goalHash"),"invalid_invitation")?
+    x_send(mut x,"k","hello",obj(["cert",raw(pinned,me)]))?
+    let plan=x_take(mut x,"k","plan")?
+    if plan.is_empty() {return false}
+    let goal=j(plan,"goal")
+    ensure(x_safe(goal,1600) && sha(goal)==j(x.state,"goalHash"),"invalid_invitation")?
+    x_cert_set(raw(plan,"certs"),me,pinned,until)?
+    x_leases(raw(plan,"leases"),x_permits(x.g,me,"",true))?
+    x.leases=raw(plan,"leases")
+    x_persist(mut x,["phase",q("preparing"),"goal",q(goal),"certs",raw(plan,"certs")])?
+    true
+}
+
+priv fn x_prepare(mut x:Exchange) -> bool needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    x_author(mut x)?
+    let me=x.me
+    let g=x.g
+    let optional=has(g,"mode")
+    let all=x_edges(g)
+    for to in x_other(me) {
+        let available:Vec<str>=[]
+        for e in x_filter(all,to,me) {
+            let card=x_card(x.state,e)
+            if optional && (card.is_empty() || !x_has(raw(x.rule,"routes"),j(e,"route"))) {continue}
+            x_check_card(card,e,g,j(raw(x.state,"certs"),me))?
+            available.push(x_id(e))
+            available.push(card)
+        }
+        let contents=obj(["cards",obj(available),"material",x_material(x.state,me)])
+        x_send(mut x,to,"cards",contents)?
+    }
+    for from in x_other(me) {
+        let data=x_take(mut x,from,"cards")?
+        if data.is_empty() {return false}
+        let material=raw(data,"material")
+        x_material_check(g,from,material)?
+        let cards=raw(data,"cards")
+        let n:u64=0
+        for e in x_filter(all,me,from) {
+            let key=x_id(e)
+            if optional && !has(cards,key) {continue}
+            let card=raw(cards,key)
+            x_check_card(card,e,g,j(raw(x.state,"certs"),from))?
+            if x_card(x.state,e).is_empty() {x_set_file(mut x,"cards",key,card)?}
+            else {ensure(file_hash_value(x_card(x.state,e))?==file_hash_value(card)?,"invalid_card")?}
+            n+=1
+        }
+        ensure(cards.starts_with("{") && keys(cards).len()==n,"invalid_card")?
+        if x_material(x.state,from).is_empty() {x_set_file(mut x,"materials",from,material)?}
+        else {ensure(file_hash_value(x_material(x.state,from))?==file_hash_value(material)?,"manifest_conflict")?}
+    }
+    x_persist(mut x,["phase",q("exchanging")])?
+    true
+}
+
+priv fn x_probe(x:Exchange,e:str,attempts:Vec<str>,stage:str,response:str="") -> str needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let data=obj(["phase",q(stage),"response",response.clone(),"route",raw(e,"route"),"mode",raw(x.g,"mode"),
+        "tries","${attempts.len()}","previous",if attempts.is_empty() {""} else {attempts[attempts.len()-1].clone()},
+        "own",js(j(e,"from")==x.me),"live",js(x_current(x)),"now","${now()}","until",raw(x.g,"until"),
+        "card",js(!x_card(x.state,e).is_empty())])
+    let next=txt_attach_probe(data,128)
+    ensure(has(next,"action"),or_text(j(next,"error"),"unsafe_probe"))?
+    next
+}
+priv fn x_reachable(mut x:Exchange,e:str) -> bool needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    if !x_has(raw(x.rule,"routes"),j(e,"route")) {return false}
+    let key=x_id(e)
+    let attempts=items(raw(x_files(x.state,"probes"),key))
+    if j(x_probe(x,e,attempts,"start")?,"action")=="next" {return false}
+    let card=must(x_card(x.state,e),"unsafe_probe")?
+    loop {
+        x_allowed(x)?
+        if j(x_probe(x,e,attempts,"authorized")?,"action")=="ready" {return true}
+        let kind=nth(x_formats(x.g,x.me),0)
+        let digest=j(raw(x_material(x.state,x.me),kind),"sha256")
+        let result=send_batch(x_context(x,e)?,[card.clone()],x_source(x,kind)?,true,digest)?
+        let records=items(raw(result,"results"))
+        let row=nth(records,0)
+        let observed:Vec<str>=[]
+        for entry in items(raw(row,"attempts")) {
+            if observed.len()<5 {observed.push(select_fields(entry,"route,stage,code"))}
+        }
+        let reduced=patch(select_fields(row,"route,status,reason"),["attempts",arr(observed)])
+        let summary=obj(["cloudUploads",raw(result,"cloudUploads"),"length","${records.len()}","result",reduced])
+        let next=x_probe(x,e,attempts,"observed",summary)?
+        attempts.push(must(raw(next,"code"),"unsafe_probe")?)
+        x_set_file(mut x,"probes",key,arr(attempts))?
+        if j(next,"action")!="retry" {return j(next,"action")=="ready"}
+        std.time.sleep(std.time.millis(num(next,"delay").to_i64()))
+    }
+}
+priv fn x_select(mut x:Exchange) -> str needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let selected:Vec<str>=[]
+    if x_formats(x.g,x.me).is_empty() {return "[]"}
+    let eligible=x_eligible(x.g)
+    for to in ["k","a","b"] {
+        let tried:u32=0
+        let reached:u32=0
+        loop {
+            let next=aimp_attach_next(eligible,party(x.me),party(to),tried,reached,bit(j(x.g,"mode")!="auto"))
+            if next==4 {break}
+            ensure(next>=1 && next<=3,"no_shared_route")?
+            let mask=1u32<<(next-1)
+            ensure(tried&mask==0,"invalid_route_plan")?
+            tried=tried | mask
+            let e=x_link(x.me,to,file_route_name(next))
+            if x_reachable(mut x,e)? {reached=reached | mask;selected.push(e)}
+        }
+    }
+    arr(selected)
+}
+
+priv fn x_agreement(mut x:Exchange) -> bool needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let me=x.me
+    let g=x.g
+    let materials=file_hash_value(x_files(x.state,"materials"))?
+    for to in x_other(me) {x_send(mut x,to,"ready",obj(["materials",q(materials)]))?}
+    for from in x_other(me) {
+        let input=x_take(mut x,from,"ready")?
+        if input.is_empty() {return false}
+        ensure(j(input,"materials")==materials,"manifest_conflict")?
+    }
+    if !has(g,"mode") {return true}
+    if !has(x.state,"paths") {
+        if !has(x.state,"proposal") {
+            let proposal=x_select(mut x)?
+            x_persist(mut x,["proposal",proposal])?
+        }
+        let mine=raw(x.state,"proposal")
+        let groups:Vec<str>=[me.clone(),mine.clone()]
+        for to in x_other(me) {x_send(mut x,to,"routes",obj(["paths",mine.clone()]))?}
+        for from in x_other(me) {
+            let proposed=x_take(mut x,from,"routes")?
+            if proposed.is_empty() {return false}
+            groups.push(from.clone())
+            groups.push(raw(proposed,"paths"))
+        }
+        let paths=x_agree(g,me,x.state,obj(groups),raw(x.rule,"routes"))?
+        x_persist(mut x,["paths",paths])?
+    }
+    let agreed=x_agreed(x.state)?
+    for to in x_other(me) {x_send(mut x,to,"commit",obj(["agreed",q(agreed),"leases","{}"]))?}
+    for from in x_other(me) {
+        let data=x_take(mut x,from,"commit")?
+        if data.is_empty() {return false}
+        ensure(j(data,"agreed")==agreed,"route_disagreement")?
+        let permits:Vec<str>=if from=="k" {x_permits(g,me,raw(x.state,"paths"))} else {[]}
+        x_leases(raw(data,"leases"),permits)?
+        if from=="k" {x.leases=raw(data,"leases")}
+    }
+    true
+}

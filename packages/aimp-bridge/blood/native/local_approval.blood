@@ -1,0 +1,127 @@
+namespace aimp
+
+priv fn approval_kind(value:str,strings:bool=false) -> u8 {
+    if value.is_empty() {return 0}
+    if value.starts_with("\"") {return if text_of(value).is_empty() {2} else {3}}
+    if value.starts_with("{") {return 6}
+    if !value.starts_with("[") {return 1}
+    let rows=items(value)
+    if !strings || rows.is_empty() {return 4}
+    for row in rows {if text_of(row).is_empty() {return 4}}
+    5
+}
+
+priv fn approval_digest(data:str) -> str fails { BridgeFault } {
+    let schema=txt_approval_schema(4096)
+    let tags:Vec<u8>=[]
+    let options:Vec<str>=[]
+    let extras:Vec<u8>=[]
+    let issue="invalid_approval_object"
+    ensure(data.starts_with("{") && keys(data).len()==9,issue)?
+    for spec in items(raw(schema,"fields")) {
+        let fields=items(spec)
+        let mode=text_of(nth(fields,1))
+        let value=raw(data,text_of(nth(fields,0)))
+        tags.push(approval_kind(value,mode=="strings"))
+        if mode=="literal" || mode=="budget" {options.push(text_of(value))}
+        if mode=="budget" {
+            for key in items(raw(schema,"budget")) {extras.push(approval_kind(raw(value,text_of(key))))}
+        }
+    }
+    for item in extras {tags.push(item)}
+    ensure(options.len()==3 && aimp_approval_shape(tags,options[0],options[1],options[2])==0,issue)?
+    let prefix=must(j(txt_signed_prefixes(2048),"approval"),issue)?
+    sha("$prefix${canonical(data)?}")
+}
+
+priv fn approval_rows(path:str) -> Vec<str> needs { Platform } fails { BridgeFault } {
+    let data=record(path,"[]",16777216)?
+    ensure(data.starts_with("["),"invalid_approval_record")?
+    let rows=items(data)
+    for row in rows {ensure(row.starts_with("{"),"invalid_approval_record")?}
+    rows
+}
+
+priv fn approval_check(rows:Vec<str>,id:str,at:u64,expected:str="",verified:bool=false) -> str fails { BridgeFault } {
+    let selected=""
+    let n:u32=0
+    for row in rows {
+        if j(row,"id")==id {selected=row.clone();n+=1}
+    }
+    let created=millis(j(selected,"createdAt"))
+    let expires=millis(j(selected,"expiresAt"))
+    let step=aimp_approval_use(n,j(selected,"status"),bit(!has(selected,"consumedAt")),if created==0 {-1.0} else {created.to_f64()},
+        expires.to_f64(),at.to_f64(),bit(expected.is_empty() || selected==expected),bit(verified),bit(verified))
+    ensure(step!=3,"approval_card_not_found")?
+    ensure(step!=4,"approval_not_uniquely_pending")?
+    ensure(step!=5,"approval_expired_or_invalid_lifetime")?
+    ensure(step!=6,"approval_changed_after_confirmation")?
+    ensure(step==if verified {2} else {1},"approval_digest_mismatch")?
+    selected
+}
+
+priv fn approval_update(file:str,stage:str,card:str,draft:bool) -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let rows=approval_rows(file)?
+    let id=j(card,"id")
+    let result=""
+    if draft {
+        for row in rows {ensure(j(row,"id")!=id,"approval_duplicate")?}
+        rows.push(card.clone())
+        result=card.clone()
+    } else {
+        let t=now()
+        let selected=approval_check(rows,id,t,card,true)?
+        for i in 0..rows.len() {
+            if j(rows[i],"id")!=id {continue}
+            rows[i]=patch(selected,["status",q("approved"),"consumedAt",q(stamp(t))])
+        }
+        result=obj(["ok","true","id",q(id),"objectHash",raw(selected,"objectHash"),"consumedAt",q(stamp(t))])
+    }
+    let data=arr(rows)
+    ensure(data.len()<16777216,"approval_record_full")?
+    save_json(stage,data)?
+    ensure(Platform.rename(stage,file)==1,"atomic_write_failed")?
+    result
+}
+
+priv fn approval_command(o:Options) -> u8 needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let file=join_path(o.dir,"approvals.json")
+    let draft=o.cmd=="draft-approval"
+    let card=""
+    let schema=txt_approval_schema(4096)
+    if draft {
+        let data=checked_json(j(o.opts,"json"),"invalid_approval_object")?
+        let digest=approval_digest(data)?
+        let t=now()
+        let ttl=num(schema,"defaultSeconds")*1000
+        ensure(aimp_approval_lifetime(t.to_f64(),ttl.to_f64())==1,"invalid_approval_lifetime")?
+        card=obj(["id",q("apr_${random_hex(8)?}"),"approvalObject",data,"objectHash",q(digest),"triggerSource","{}",
+            "status",q("pending"),"createdAt",q(stamp(t)),"expiresAt",q(stamp(t+ttl))])
+        mkdirs(o.dir)?
+    } else {
+        let id=must(or_text(nth(o.args,0),j(o.opts,"id")),"approval_id_required")?
+        ensure(aimp_prompt_mode("approve",Platform.terminal(),0,0)==1,"approve command requires an interactive TTY")?
+        card=approval_check(approval_rows(file)?,id,now())?
+        let digest=j(card,"objectHash")
+        let digits=num(schema,"confirmationDigits")
+        ensure(aimp_wire_id(4,digest)==1 && digits>0 && digits<=digest.len(),"approval_digest_mismatch")?
+        print_line("=== AIMP LOCAL APPROVAL CARD ===")
+        print_line(card)
+        let word=digest[0..digits].clone()
+        let answer=prompt("Type the first $digits chars of object_hash ($word) to confirm: ")?
+        ensure(aimp_approval_operator(Platform.terminal(),bit(answer==word))==0,"approval_not_confirmed")?
+        let _=approval_check(approval_rows(file)?,id,now(),card)?
+        ensure(approval_digest(raw(card,"approvalObject"))?==digest,"approval_digest_mismatch")?
+    }
+    // Reserve the very same path used by prior Bridge installations.
+    // Never steal a staging file left by a concurrent or interrupted writer.
+    lock_index(o.dir)?
+    let stage="$file.writing"
+    save_bytes(stage,"",true)?
+    let result=approval_update(file,stage,card,draft) catch {
+        BridgeFault.Issue {why} => {let _=Platform.remove(stage);fail .Issue {why}}
+    }
+    commit()?
+    print_line(result)
+    0
+}

@@ -1,0 +1,68 @@
+[
+  {
+    "domain": "AIMP-RELAY/1/envelope",
+    "keys": [
+      "aimp_relay",
+      "from",
+      "to",
+      "sender_key_id",
+      "sent_at",
+      "expires_at",
+      "nonce",
+      "idempotency_key",
+      "content_type",
+      "payload_hash"
+    ]
+  },
+  {
+    "domain": "AIMP-RELAY/1/group-envelope",
+    "keys": [
+      "scope",
+      "aimp_relay",
+      "group_id",
+      "group_address",
+      "sender_membership_id",
+      "sender_agent",
+      "sender_key_id",
+      "idempotency_key",
+      "sent_at",
+      "expires_at",
+      "mentions",
+      "body_sha256",
+      "sig_alg"
+    ]
+  },
+  {
+    "domain": "AIMP-RELAY/1/group-receipt",
+    "keys": [
+      "group_id",
+      "group_seq",
+      "membership_version",
+      "msg_sha256",
+      "committed_at",
+      "sig_alg"
+    ]
+  },
+  {
+    "domain": "AIMP-RELAY/1/group-roster",
+    "keys": [
+      "group_id",
+      "membership_version",
+      "issued_at",
+      "members",
+      "sig_alg"
+    ]
+  },
+  {
+    "domain": "AIMP-RELAY/1/link-poll",
+    "keys": []
+  },
+  {
+    "domain": "AIMP-RELAY/1/ws-auth",
+    "keys": []
+  },
+  {
+    "domain": "AIMP-RELAY/1/http-req",
+    "keys": []
+  }
+]

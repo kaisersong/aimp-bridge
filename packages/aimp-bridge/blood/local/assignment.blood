@@ -1,0 +1,272 @@
+namespace aimp
+
+// Scope the authenticated goal only. No filename, model response or peer
+// evidence is allowed to set another participant's assignment.
+@derive(Copy)
+priv struct Marker { who: u32, skip: u64 }
+
+priv fn marker_slot(c: u32) -> u32 {
+    let v = fold16(c)
+    if v == 107 { return 1 }
+    if v == 97 { return 2 }
+    if v == 98 { return 3 }
+    0
+}
+
+priv fn role_marker(s: [u8], letters: [u8], preview: bool) -> Marker {
+    let i = blanks16(s,0)
+    let start = i
+    let who: u32 = 0
+    let skip: u64 = 0
+    let none = Marker {who: 0, skip: 0}
+    let count: u32 = 0
+    while count < 32 && i < letters.len() {
+        let c = unit(s,i)
+        let width = letters[i].to_u64()
+        if width == 0 && c != 95 && c != 46 && c != 45 { break }
+        i += (if width == 2 { 2 } else { 1 })
+        count += 1
+    }
+    i = blanks16(s,i)
+    if unit(s,i) == 40 {
+        let at = if preview { i+1 } else { blanks16(s,i+1) }
+        let close = if preview { at+1 } else { blanks16(s,at+1) }
+        if unit(s,close) == 41 {
+            who = marker_slot(unit(s,at))
+            skip = close+1
+        }
+    }
+    if who == 0 && marker_slot(unit(s,start)) != 0 {
+        let colon = blanks16(s,start+1)
+        if unit(s,colon) == 58 {
+            who = marker_slot(unit(s,start))
+            skip = colon+1
+        }
+    }
+    if who == 0 && token_at(s,start,"协作者",false) {
+        let at = blanks16(s,start+3)
+        let role = marker_slot(unit(s,at))
+        if role > 1 && !word16(unit(s,at+1)) {
+            who = role
+            skip = at+1
+        }
+    }
+    if who == 0 && token_at(s,start,"小k",true) && (preview || !word16(unit(s,start+2))) {
+        who = 1
+        skip = start+2
+    }
+    if who == 0 { return none }
+    skip = blanks16(s,skip)
+    if unit(s,skip) == 58 { skip = blanks16(s,skip+1) }
+    Marker {who: who, skip: skip}
+}
+
+priv fn separator(c: u32) -> bool {
+    c == 0x3002 || c == 59 || c == 33 || c == 63 || c == 13 || c == 10
+}
+
+priv fn word_width(s: [u8], at: u64, words: str) -> u64 {
+    let start: u64 = 0
+    for i in 0..(words.len()+1) {
+        if i == words.len() || words.byte(i) == 44 {
+            let token = words[start..i]
+            if token_at(s,at,token,false) { return utf16_size(token).to_u64() }
+            start = i+1
+        }
+    }
+    0
+}
+
+@derive(Copy)
+priv struct Period { value: u32, end: u64 }
+priv const MISSING_PERIOD: u32 = 255
+priv const MANY_PERIODS: u32 = 254
+
+priv fn cn_value(c: u32) -> u32 {
+    if c == 0x4e24 { return 2 }
+    let i: u32 = 0
+    for n in "一二三四五六七八九十".chars() {
+        i += 1
+        if c == n { return i }
+    }
+    0
+}
+
+priv fn period_at(s: [u8], pos: u64) -> Period {
+    let none = Period { value: MISSING_PERIOD, end: 0 }
+    let at = blanks16(s,pos)
+    let c = unit(s,at)
+    let next = unit(s,at+1)
+    let value: u32 = 0
+    let last = at+1
+    if digit16(c) {
+        value = c-48
+        if digit16(next) {
+            value = 10*value+next-48
+            last += 1
+        }
+    } else {
+        value = cn_value(c)
+        if value == 0 { return none }
+        if cn_value(next) != 0 {
+            if value != 10 || (next != 0x4e00 && next != 0x4e8c) { return none }
+            value += cn_value(next)
+            last += 1
+        }
+    }
+    let stop = blanks16(s,last)
+    if unit(s,stop) != 0x671f { return none }
+    Period {value: value, end: stop+1}
+}
+
+priv fn combine_period(a: u32, b: u32) -> u32 {
+    if a == MISSING_PERIOD { return b }
+    if b == MISSING_PERIOD || a == b { return a }
+    MANY_PERIODS
+}
+
+priv fn initial(c: u32, values: str) -> bool {
+    for v in values.chars() { if c == v { return true } }
+    false
+}
+
+priv fn declared_count(s: [u8]) -> u32 {
+    let result = period_at(s,0).value
+    for i in 0..(s.len()/2) {
+        if !initial(unit(s,i),"共生设绘提供构各连包模") { continue }
+        let size = word_width(s,i,"共,生成,设计,绘制,提供,构造,各自,各,连续,包含,模拟")
+        if size != 0 { result = combine_period(result,period_at(s,i+size).value) }
+    }
+    result
+}
+
+priv fn highest_at(s: [u8], pos: u64) -> u64 {
+    word_width(s,pos,"最高值,最高点,最高,尖峰,峰值")
+}
+
+priv fn peak_at(s: [u8], pos: u64) -> u32 {
+    if unit(s,pos) == 0x7b2c {
+        let n = period_at(s,pos+1)
+        if n.value == MISSING_PERIOD { return MISSING_PERIOD }
+        let i = blanks16(s,n.end)
+        i = blanks16(s,i+word_width(s,i,"为,是,达到,出现,设置为,设为"))
+        i = blanks16(s,i+word_width(s,i,"唯一的,唯一"))
+        let h = highest_at(s,i)
+        if h == 0 { return MISSING_PERIOD }
+        i += h
+        i += word_width(s,i,"值,点")
+        if word_width(s,i,"之一,或,与,和") != 0 { return MISSING_PERIOD }
+        return n.value
+    }
+    let h = highest_at(s,pos)
+    if h == 0 { return MISSING_PERIOD }
+    let i = pos+h
+    if unit(s,i) == 0x671f { i += 1 }
+    i = blanks16(s,i)
+    let p = word_width(s,i,"出现在,安排在,设在,位于,在,是,为")
+    if p != 0 {
+        i = blanks16(s,i+p)
+        if unit(s,i) == 0x7b2c { return period_at(s,i+1).value }
+    }
+    MISSING_PERIOD
+}
+
+@derive(Copy)
+priv struct Constraints { trend: u32, peak: u32 }
+
+priv fn clause(s: [u8]) -> Constraints {
+    let empty = Constraints {trend: 0, peak: MISSING_PERIOD}
+    let peak = MISSING_PERIOD
+    let trend: u32 = 0
+    for i in 0..(s.len()/2) {
+        let c = unit(s,i)
+        if c < 0x4e00 { continue }
+        if initial(c,"不无非勿禁避可例假或并与和") && word_width(s,i,"不,无,非,勿,禁止,避免,可选,例如,假设,或者,并列,或第,与第,和第") > 0 { return empty }
+        if c == 0x7b2c || c == 0x6700 || c == 0x5c16 || c == 0x5cf0 {
+            peak = combine_period(peak,peak_at(s,i))
+        }
+        if c == 0x9010 && token_at(s,i,"逐期",false) {
+            let at = i+2+word_width(s,i+2,"缓慢,平稳,持续,严格")
+            if word_width(s,at,"增长,上升,增加,递增") > 0 { trend |= 1 }
+            if word_width(s,at,"下降,降低,减少,递减") > 0 { trend |= 2 }
+        }
+    }
+    Constraints {trend: trend, peak: peak}
+}
+
+priv fn constraints(s: [u8]) -> Constraints {
+    let start: u64 = 0
+    let trend: u32 = 0
+    let peak = MISSING_PERIOD
+    for i in 0..(s.len()/2+1) {
+        if i == s.len()/2 || unit(s,i) == 44 || unit(s,i) == 0x3002 {
+            let part = clause(s[start*2..i*2])
+            trend |= part.trend
+            peak = combine_period(peak,part.peak)
+            start = i+1
+        }
+    }
+    Constraints {trend: trend, peak: peak}
+}
+
+priv fn compatible(c: Constraints, count: u32) -> bool {
+    if c.trend == 3 || (count != MISSING_PERIOD && (count < 2 || count > 12)) { return false }
+    if c.peak == MISSING_PERIOD { return true }
+    if c.peak < 1 || c.peak > 12 || c.peak > count { return false }
+    if c.trend == 1 && count != MISSING_PERIOD && c.peak != count { return false }
+    c.trend != 2 || c.peak == 1
+}
+
+// Words are recognised over the NFKC text. The host supplies Unicode
+// letter/number widths using the same ICU tables as its normalizer.
+// Return flags, byte lengths, then two disjoint UTF-16LE output buffers.
+@export("aimp_assignment") pub fn aimp_assignment(raw: [u8], letters: [u8], slot: u32, mut dst: [u8]) -> u32 {
+    let size = letters.len()
+    if size*2 != raw.len() || slot < 1 || slot > 3 || dst.len() != 16+2*raw.len() { return 0 }
+    for i in 0..16 { dst[i] = 0 }
+    let split = 16+raw.len()
+    let common: u64 = 16
+    let own = split
+    let started = false
+    let start: u64 = 0
+    for i in 0..(size+1) {
+        if i < size && !separator(unit(raw,i)) {
+            if unit(raw,i) != 44 || role_marker(raw[(i+1)*2..],letters[i+1..],true).who == 0 { continue }
+        }
+        let left = start
+        let right = i
+        start = i+1
+        while left < right && js_space(unit(raw,left)) { left += 1 }
+        while right > left && js_space(unit(raw,right-1)) { right -= 1 }
+        if left == right { continue }
+        let label = role_marker(raw[2*left..2*right], letters[left..right], false)
+        if label.who != 0 {
+            dst[1] = 1
+            if label.who != slot { continue }
+        }
+        let shared = label.who == 0
+        let pos = if shared { common } else { own }
+        if (shared && pos != 16) || (!shared && started) {
+            dst[pos] = 2
+            dst[pos+1] = 48
+            pos += 2
+        }
+        for j in (2*(left+label.skip))..(2*right) {
+            dst[pos] = raw[j]
+            pos += 1
+        }
+        if shared { common = pos } else { own = pos; started = true }
+    }
+    write_be(mut dst,8,(common-16).to_u32())
+    write_be(mut dst,12,(own-split).to_u32())
+    if own > split {
+        let count = declared_count(dst[split..own])
+        if count == MISSING_PERIOD { count = declared_count(dst[16..common]) }
+        let c = constraints(dst[split..own])
+        if !compatible(c,count) { dst[0] = 1 }
+        dst[2] = c.trend.to_u8()
+        if count != MISSING_PERIOD { dst[3] = count.to_u8() }
+        if c.peak != MISSING_PERIOD { dst[4] = c.peak.to_u8() }
+    }
+    dst.len().to_u32()
+}

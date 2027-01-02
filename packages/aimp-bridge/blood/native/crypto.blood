@@ -1,0 +1,54 @@
+namespace aimp
+
+// Only native Blood std.crypto operates on the seed. Device credentials use the
+// original Ed25519 PKCS#8 / raw public-key format. Validate both halves on load.
+priv fn sha(bytes:[u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+priv fn b64(bytes:[u8]) -> str { std.enc.base64_str(bytes,.Standard) }
+
+priv fn random_hex(size:u64) -> str needs {std.sys.Random} fails { BridgeFault } {
+    let bytes=std.sys.Random.bytes(size) ?? fail .Issue {why:"random_unavailable"}
+    std.enc.hex_str(bytes)
+}
+
+priv fn fingerprint(pub64:str) -> str {
+    let key=std.enc.base64_decode_vec(pub64,.Standard) ?? return ""
+    if key.len()!=32 || b64(key)!=pub64 {return ""}
+    "SHA256:${b64(std.crypto.sha256(key))}"
+}
+
+priv fn new_device() -> str needs {std.sys.Random} fails { BridgeFault } {
+    let seed=std.crypto.ed25519_keygen() ?? fail .Issue {why:"random_unavailable"}
+    let public=b64(std.crypto.ed25519_public(seed))
+    let bytes=std.bytes.Bytes.zeroed(0)
+    bytes.push_hex_decoded("302e020100300506032b657004220420") ?? fail .Issue {why:"invalid_key"}
+    bytes.push_bytes(seed)
+    obj(["publicKeyB64",q(public),"privateKeyPkcs8B64",q(b64(bytes)),"keyFingerprint",q(fingerprint(public))])
+}
+
+priv fn signing_seed(kp:str) -> Vec<u8> fails { BridgeFault } {
+    let pk=j(kp,"privateKeyPkcs8B64")
+    let bytes=std.enc.base64_decode_vec(pk,.Standard) ?? fail .Issue {why:"invalid_key"}
+    if bytes.len()!=48 || b64(bytes)!=pk || std.enc.hex_str(bytes[0..16])!="302e020100300506032b657004220420" {
+        fail .Issue {why:"invalid_key"}
+    }
+    let pub64=b64(std.crypto.ed25519_public_slice(bytes[16..48]))
+    ensure(pub64==j(kp,"publicKeyB64") && fingerprint(pub64)==j(kp,"keyFingerprint"),"identity_mismatch")?
+    bytes
+}
+
+priv fn sign_data(kp:str,message:[u8]) -> str fails { BridgeFault } {
+    ensure(!message.is_empty(),"signing_input_missing")?
+    let bytes=signing_seed(kp)?
+    b64(std.crypto.ed25519_sign_slice(bytes[16..48],message))
+}
+
+priv fn verify_data(pub64:str,sig64:str,message:[u8]) -> bool {
+    let key=std.enc.base64_decode_vec(pub64,.Standard) ?? return false
+    let sig=std.enc.base64_decode_vec(sig64,.Standard) ?? return false
+    if key.len()!=32 || sig.len()!=64 || message.is_empty() || b64(key)!=pub64 || b64(sig)!=sig64 {return false}
+    let pk=[0u8;32]
+    let signature=[0u8;64]
+    for i in 0..32 {pk[i]=key[i]}
+    for i in 0..64 {signature[i]=sig[i]}
+    std.crypto.ed25519_verify_bytes(pk,message,signature) is .Valid
+}

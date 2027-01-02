@@ -1,0 +1,130 @@
+namespace aimp
+
+// UTF-16 ordering is part of the protocol even on UTF-8 platforms. Use
+// the same code-unit stream for the local redactor and canonical key order.
+priv fn utf16_units(s:str,big:bool) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.zeroed(0)
+    for c in s.chars() {
+        if c>65535 {
+            let high=(0xd800+((c-65536)>>10)).to_u16()
+            let low=(0xdc00+((c-65536)&1023)).to_u16()
+            if big {b.push_u16_be(high);b.push_u16_be(low)}
+            else {b.push_u16_le(high);b.push_u16_le(low)}
+        } else if big {b.push_u16_be(c.to_u16())}
+        else {b.push_u16_le(c.to_u16())}
+    }
+    b
+}
+
+priv struct Member {
+    key:str,
+    pos:str,
+    data:str
+}
+
+priv fn decimal_text(n:f64) -> str fails { BridgeFault } {
+    if n==0.0 {return "0"}
+    let input=std.json.Value.from_f64(n).encode()
+    ensure(input!="null","invalid_json_number")?
+    let sign=if input.starts_with("-") {"-"} else {""}
+    let unsigned=input[sign.len()..input.len()].clone()
+    let pieces=unsigned.split("e")
+    let exponent=if pieces.len()==1 {0i64} else {std.num.parse_i64(pieces[1].replace("+","")) ?? fail .Issue {why:"invalid_json_number"}}
+    let digits=pieces[0].replace(".","")
+    let shift=std.bytes.find_byte(pieces[0],0,pieces[0].len(),46).to_i64()+exponent
+    let left:u64=0
+    while left<digits.len() && digits.byte(left)==48 {left+=1;shift-=1}
+    let right=digits.len()
+    while right>left && digits.byte(right-1)==48 {right-=1}
+    if right==left {return "0"}
+    let coefficient=digits[left..right].clone()
+    let out=sign.clone()
+    if shift>21 || shift<= -6 {
+        out.push(coefficient[0..1])
+        if coefficient.len()>1 {out.push(".");out.push(coefficient[1..coefficient.len()])}
+        out.push("e")
+        if shift>0 {out.push("+")}
+        let e=shift-1
+        out.push("$e")
+    } else if shift<=0 {
+        out.push("0.")
+        for i in 0..(0-shift).to_u64() {out.push("0")}
+        out.push(coefficient)
+    } else if shift.to_u64()>=coefficient.len() {
+        out.push(coefficient)
+        for i in coefficient.len()..shift.to_u64() {out.push("0")}
+    } else {
+        out.push(coefficient[0..shift.to_u64()])
+        out.push(".")
+        out.push(coefficient[shift.to_u64()..coefficient.len()])
+    }
+    out
+}
+
+priv fn canonical_node(n:std.json.DocNode) -> str fails { BridgeFault } {
+    if n.is_object() {
+        let fields=Vec.new<Member>()
+        let it=n.fields()
+        loop {
+            let .Some(f)=it.next(n) else {break}
+            let key=f.key_str()
+            let pos=std.enc.hex_str(utf16_units(key,true))
+            fields.push(Member {key,pos,data:canonical_node(f.value)?})
+        }
+        fields.sort_by(|a,b| std.bytes.cmp(a.pos,b.pos))
+        let pairs:Vec<str>=[]
+        for field in fields {pairs.push(field.key.clone());pairs.push(field.data.clone())}
+        return obj(pairs)
+    }
+    if n.is_array() {
+        let it=n.elems()
+        let out:Vec<str>=[]
+        loop {
+            let .Some(v)=it.next(n) else {break}
+            out.push(canonical_node(v)?)
+        }
+        return arr(out)
+    }
+    if n.is_number() {return decimal_text(n.as_f64() ?? fail .Issue {why:"invalid_json_number"})?}
+    n.encode()
+}
+
+priv fn canonical(input:str) -> str fails { BridgeFault } {
+    let d=document(input) ?? fail .Issue {why:"invalid_document"}
+    canonical_node(d.root())?
+}
+
+priv fn projection(kind:u32,data:str) -> str fails { BridgeFault } {
+    let spec=txt_signing_schema(kind,512).split("\n")
+    ensure(spec.len()==2,"invalid_schema")?
+    let pairs:Vec<str>=[]
+    for key in spec[1].split(",") {
+        let value=raw(data,key)
+        ensure(!value.is_empty(),"missing_projection_field")?
+        pairs.push(key.clone())
+        pairs.push(value)
+    }
+    let sorted=canonical(obj(pairs))?
+    txt_signing_data(kind,sorted,"","","","",sorted.len()+96)
+}
+
+priv fn json_type(value:str) -> str {
+    if value.starts_with("\"") {return "string"}
+    if value=="true" || value=="false" {return "boolean"}
+    if value=="null" || value.starts_with("{") || value.starts_with("[") {return "object"}
+    if value.is_empty() {return "undefined"}
+    "number"
+}
+
+priv fn shape_of(value:str) -> str {
+    let pairs:Vec<str>=[]
+    for key in keys(value) {pairs.push(key.clone());pairs.push(q(json_type(raw(value,key))))}
+    obj(pairs)
+}
+
+priv fn keyset(data:str) -> str {
+    let names:Vec<str>=[]
+    for k in keys(data) {names.push(if k.is_empty() {"%"} else {k.replace("%","%25").replace(",","%2C")})}
+    names.sort_by(|a,b| std.bytes.cmp(a,b))
+    std.text.join(names,",")
+}

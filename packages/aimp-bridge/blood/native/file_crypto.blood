@@ -1,0 +1,151 @@
+namespace aimp
+
+// Data objects are nonce || ciphertext || tag; compact offers carry a
+// separate authenticated key for each recipient. All AEAD and base64 use
+// Blood's standard library. X.509 and RSA-OAEP use the platform EVP adapter.
+priv struct CertInfo {bits:u32,start:u64,end:u64,fp:str,spki:str}
+
+priv fn file_profile_data() -> str {txt_file_profile(2048)}
+
+priv fn cert_info(pem:str,private_key:bool=false) -> CertInfo needs { Platform } fails { BridgeFault } {
+    ensure(!pem.is_empty() && pem.len()<=16384 && !pem.contains("\u{0}"),"integrity_failed")?
+    if !private_key {
+        ensure(pem.starts_with("-----BEGIN CERTIFICATE-----") && js_trim(pem).ends_with("-----END CERTIFICATE-----") &&
+            pem.split("-----BEGIN").len()==2,"integrity_failed")?
+    }
+    parse_cert_info(take_text(Platform.cert(pem,bit(private_key)),"integrity_failed")?,private_key)?
+}
+
+priv fn parse_cert_info(facts:str,private_key:bool=false) -> CertInfo fails { BridgeFault } {
+    let parts=facts.split("\n")
+    let bits=std.num.parse_u64(nth(parts,0)) ?? 0
+    let start=std.num.parse_u64(nth(parts,1)) ?? 0
+    let end=std.num.parse_u64(nth(parts,2)) ?? 0
+    let fp=nth(parts,3)
+    let spki=nth(parts,4)
+    ensure(bits>0 && bits<65536 && (private_key || (start>0 && end>start && fp.len()==95 && spki.len()==64)),"integrity_failed")?
+    CertInfo {bits:bits.to_u32(),start,end,fp,spki}
+}
+
+priv fn attachment_cert(pem:str,until:u64) -> CertInfo needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    let cert=cert_info(pem)?
+    ensure(pem.len()<5000 && aimp_exchange_certificate("rsa",cert.bits,cert.start.to_f64(),cert.end.to_f64(),now().to_f64(),until.to_f64())==1,"invalid_certificate")?
+    cert
+}
+
+priv fn issue_cert(dir:str,until:u64) -> str needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    mkdirs(dir)?
+    let pubfile=join_path(dir,"public.pem")
+    let privfile=join_path(dir,"private.pem")
+    if Platform.kind(pubfile)==0 {
+        let pem=take_text(Platform.issue("AIMP attachment",3072,86400),"certificate_generation_failed")?
+        let prefix="-----BEGIN CERTIFICATE-----"
+        let parts=pem.split(prefix)
+        ensure(parts.len()==2 && parts[0].starts_with("-----BEGIN PRIVATE KEY-----"),"certificate_generation_failed")?
+        let cert="$prefix${parts[1]}"
+        let _=attachment_cert(cert,until)?
+        save_bytes(privfile,parts[0],true)?
+        save_bytes(pubfile,cert,true)?
+    }
+    let pub=read_text(pubfile,"",5000)?
+    let _=attachment_cert(pub,until)?
+    pub
+}
+
+priv fn b64url(data:[u8]) -> str {std.enc.base64_str(data,.UrlNoPad)}
+
+priv fn url_bytes(text:str) -> Vec<u8> fails { BridgeFault } {
+    let data=std.enc.base64_decode_vec(text,.UrlNoPad) ?? fail .Issue {why:"integrity_failed"}
+    ensure(!data.is_empty() && b64url(data)==text,"integrity_failed")?
+    data
+}
+
+priv fn data_key() -> Vec<u8> needs {std.sys.Random} fails { BridgeFault } {
+    std.sys.Random.bytes(file_key_bytes().to_u64()) ?? fail .Issue {why:"random_unavailable"}
+}
+
+priv fn data_nonce() -> Vec<u8> needs {std.sys.Random} fails { BridgeFault } {
+    std.sys.Random.bytes(file_nonce_bytes().to_u64()) ?? fail .Issue {why:"random_unavailable"}
+}
+
+priv fn gcm(open:bool,key:[u8],nonce:[u8],aad:[u8],data:[u8]) -> std.bytes.Bytes fails { BridgeFault } {
+    ensure(key.len()==32 && nonce.len()==12,"integrity_failed")?
+    let out=std.bytes.Bytes.new()
+    if open {
+        std.crypto.aes_gcm_open(key,nonce,aad,data,mut out) ?? fail .Issue {why:"integrity_failed"}
+    } else {
+        std.crypto.aes_gcm_seal(key,nonce,aad,data,mut out) ?? fail .Issue {why:"integrity_failed"}
+    }
+    out
+}
+
+priv fn seal_blob(data:[u8],key:[u8]) -> std.bytes.Bytes needs {std.sys.Random} fails { BridgeFault } {
+    ensure(aimp_sealed_object(0,data.len().to_f64(),0)==1,"integrity_failed")?
+    let nonce=data_nonce()?
+    let bytes=gcm(false,key,nonce,j(file_profile_data(),"domain"),data)?
+    let out=std.bytes.Bytes.new()
+    out.push_bytes(nonce)
+    out.push_bytes(bytes.view_of())
+    out
+}
+
+priv fn open_blob(data:[u8],key:[u8]) -> std.bytes.Bytes fails { BridgeFault } {
+    ensure(aimp_sealed_object(1,data.len().to_f64(),key.len().to_u32())==1,"integrity_failed")?
+    gcm(true,key,data[0..12],j(file_profile_data(),"domain"),data[12..data.len()])?
+}
+
+priv fn jwe_header(attachment:bool) -> str {
+    let header=raw(file_profile_data(),"header")
+    b64url(if attachment {patch(header,["typ",q("aimp-attachment-session+jwe")])} else {header})
+}
+
+priv fn safe_offer(data:str,depth:u32=0) -> bool {
+    if depth>12 || depth==0 && !data.starts_with("{") {return false}
+    if data.starts_with("{") {
+        for key in keys(data) {
+            if key=="__proto__" || key=="constructor" || key=="prototype" || !safe_offer(raw(data,key),depth+1) {return false}
+        }
+    } else if data.starts_with("[") {
+        for v in items(data) {
+            if !safe_offer(v,depth+1) {return false}
+        }
+    }
+    true
+}
+
+priv fn seal_offer(cert:str,value:str,attachment:bool=false) -> str needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    let c=cert_info(cert)?
+    ensure(aimp_offer_key(0,1,c.bits,c.start.to_f64(),c.end.to_f64(),now().to_f64())==1,"integrity_failed")?
+    let text=canonical(value)?
+    ensure(if attachment {text.len()<116000} else {text.len()<=32768 && safe_offer(text)},"integrity_failed")?
+    let header=jwe_header(attachment)
+    let key=data_key()?
+    let envelope=take_bytes(Platform.oaep(0,cert,key),"integrity_failed")?
+    let nonce=data_nonce()?
+    let ciphertext=gcm(false,key,nonce,header,text)?
+    let end=ciphertext.len()-16
+    std.text.join([header,b64url(envelope.view_of()),b64url(nonce),b64url(ciphertext.view_range(0,end)),
+        b64url(ciphertext.view_range(end,end+16))],".")
+}
+
+priv fn open_offer(pem:str,token:str,attachment:bool=false) -> str needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    ensure(token.len()<=if attachment {160000} else {file_tokens().to_u64()},"integrity_failed")?
+    let parts=token.split(".")
+    ensure(parts.len()==5 && parts[0]==jwe_header(attachment),"integrity_failed")?
+    let c=cert_info(pem,true)?
+    ensure(aimp_offer_key(1,1,c.bits,0.0,0.0,now().to_f64())==1,"integrity_failed")?
+    let encrypted=url_bytes(parts[1])?
+    let nonce=url_bytes(parts[2])?
+    let body=url_bytes(parts[3])?
+    let tag=url_bytes(parts[4])?
+    ensure(nonce.len()==12 && tag.len()==16 && encrypted.len()*8==c.bits.to_u64(),"integrity_failed")?
+    let key=take_bytes(Platform.oaep(1,pem,encrypted),"integrity_failed")?
+    let data=std.bytes.Bytes.new()
+    data.push_bytes(body)
+    data.push_bytes(tag)
+    let plain=gcm(true,key.view_of(),nonce,parts[0],data.view_of())?
+    let value=plain.to_str() ?? fail .Issue {why:"integrity_failed"}
+    ensure(checked_json(value,"integrity_failed")?==value && canonical(value)?==value,"integrity_failed")?
+    ensure(if attachment {value.len()<116000} else {value.len()<=32768 && safe_offer(value)},"integrity_failed")?
+    value
+}

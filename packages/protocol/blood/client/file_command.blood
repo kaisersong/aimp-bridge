@@ -1,0 +1,76 @@
+namespace aimp
+
+// Host paths, file bytes and credentials never enter this parser. Non-empty
+// paths arrive as "+", stdin as "-", the optional id as a validity marker.
+priv fn file_required(opts: std.json.DocNode, allowed: str, required: str) -> bool {
+    if !cli_options(opts,"data-dir,state-dir,json,$allowed") { return false }
+    let all = opts.fields()
+    loop {
+        let .Some(entry) = all.next(opts) else { break }
+        let value = entry.value.as_str() ?? return false
+        if value.is_empty() { return false }
+    }
+    for key in required.split(",") {
+        if opts.get(key) is .None { return false }
+    }
+    true
+}
+
+@export("aimp_file_command") pub fn aimp_file_command(name: [u8], input: [u8], positional: u32, duplicate: u32, cards: u32, mut dst: [u8]) -> u32 {
+    let reject = "{}"
+    if positional != 1 || duplicate != 0 || cards > 32 { return emit_text(reject,mut dst) }
+    let cmd = std.text.from_utf8_slice(name) ?? return emit_text(reject,mut dst)
+    let doc = strict(input) ?? return emit_text(reject,mut dst)
+    let opts = doc.root()
+    let policy = if opts.get("policy") is .Some(_) { field(opts,"policy") } else { "auto" }
+    if transport_mask(policy) > 15 { return emit_text(reject,mut dst) }
+    if (cards == 0) != (opts.get("card") is .None) { return emit_text(reject,mut dst) }
+    let only = field(opts,"only")
+    let source = field(opts,"cloud")
+    let port: u32 = 47531
+    let load = "false"
+    let valid = false
+    if cmd == "identity" {
+        valid = file_required(opts,"out","out")
+    } else if cmd == "card" {
+        valid = file_required(opts,"from,cert,port,policy,out","from,cert,policy,out")
+        if opts.get("port") is .Some(_) {
+            let raw = field(opts,"port")
+            if raw.is_empty() || raw.len() > 5 { return emit_text(reject,mut dst) }
+            port = 0
+            for i in 0..raw.len() {
+                let digit = raw.byte(i)
+                if digit < 48 || digit > 57 { return emit_text(reject,mut dst) }
+                port = port * 10 + (digit-48).to_u32()
+            }
+            if !file_port(port) { return emit_text(reject,mut dst) }
+        }
+    } else if cmd == "serve" {
+        valid = cards == 1 && file_required(opts,"card,key,only,policy","card,key") &&
+            (only.is_empty() || cli_in(only,"local,lan,tailscale"))
+    } else if cmd == "send" || cmd == "prepare" || cmd == "preflight" {
+        valid = cards != 0 && file_required(opts,"card,file,policy,cloud","card,file,policy") &&
+            !(cmd == "prepare" && source == "-")
+        if cmd != "prepare" && !source.is_empty() { load = "true" }
+    } else if cmd == "fetch" || cmd == "prepare-fetch" {
+        valid = cards == 1 && file_required(opts,"card,key,id,policy","card,key,id") && field(opts,"id") == "+"
+    } else if cmd == "status" {
+        valid = file_required(opts,"id,cloud,policy","id") && field(opts,"id") == "+"
+        if !source.is_empty() { load = "true" }
+    }
+    if !valid { return emit_text(reject,mut dst) }
+    let out = "{\"action\":\"$cmd\",\"policy\":\"$policy\",\"port\":$port,\"loadCloud\":$load"
+    if !only.is_empty() { out.push(",\"only\":\"$only\"") }
+    out.push("}")
+    emit_text(out,mut dst)
+}
+
+@export("aimp_file_exit") pub fn aimp_file_exit(name: [u8], raw: [u8]) -> u32 {
+    let cmd = std.text.from_utf8_slice(name) ?? return 2
+    let status = std.text.from_utf8_slice(raw) ?? return 2
+    if status == "received" { return 0 }
+    if (cmd == "send" || cmd == "preflight") && (status == "ready" || status == "waiting") { return 0 }
+    2
+}
+
+priv fn file_port(port: u32) -> bool { port >= 1024 && port <= 65535 }

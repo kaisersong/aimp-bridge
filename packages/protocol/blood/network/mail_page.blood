@@ -1,0 +1,124 @@
+namespace aimp
+
+// Transport framing for pages larger than one guest invocation. The host
+// already decoded valid JSON. Return byte offsets of array element objects
+// under a root property. A string, an escape or UTF-8 may span chunks.
+// Each full row and the remaining skeleton must still pass the duplicate-
+// key check. State is caller-owned, no page contents survive a call.
+@export("aimp_page_spans") pub fn aimp_page_spans(input: [u8], state: u32, mut dst: [u8]) -> u32 {
+    let depth = state >> 4
+    let quoted = (state & 1) != 0
+    let escape = (state & 2) != 0
+    let array = (state & 4) != 0
+    let item = (state & 8) != 0
+    let edges = ""
+    for i in 0..input.len() {
+        let c = input[i]
+        if quoted {
+            if escape { escape = false }
+            else if c == 92 { escape = true }
+            else if c == 34 { quoted = false }
+            continue
+        }
+        if c == 34 { quoted = true; continue }
+        if c == 123 || c == 91 {
+            if depth == 1 { array = c == 91 }
+            if array && depth == 2 && c == 123 {
+                item = true
+                edges.push("+$i,")
+            }
+            depth += 1
+            if depth > 68 { return 0 }
+        } else if c == 125 || c == 93 {
+            if depth == 0 { return 0 }
+            depth -= 1
+            if depth == 2 && item {
+                item = false
+                let end = i+1
+                edges.push("-$end,")
+            }
+            if depth == 1 { array = false }
+        }
+        if edges.len() > dst.len() { return 0 }
+    }
+    let next = (depth << 4) | yn(quoted) | (yn(escape) << 1) | (yn(array) << 2) | (yn(item) << 3)
+    emit_text("$next:$edges",mut dst)
+}
+
+// Only indices leave the guest. Never promote an unverified hint, a
+// duplicate id, or an item still present in the current HTTP page to an ACK.
+priv fn page_id(row: std.json.DocNode) -> str {
+    let id = field(row,"id")
+    if id.is_empty() || utf16_size(id) > 128 { return "" }
+    id
+}
+
+priv fn page_plan(root: std.json.DocNode, mut dst: [u8]) -> u32 {
+    let me = field(root,"address")
+    let rows = root.get("rows") ?? return 0
+    let hints = root.get("hints") ?? return 0
+    if me.is_empty() || !rows.is_array() || !hints.is_array() { return 0 }
+    let seen = Set.new<str>()
+    let conflict = Set.new<str>()
+    let each = hints.elems()
+    let size: u32 = 0
+    loop {
+        let .Some(hint) = each.next(hints) else { break }
+        size += 1
+        if size > mail_limit(10) { return 0 }
+        let id = page_id(hint)
+        if !id.is_empty() && !seen.insert(id.clone()) { let _ = conflict.insert(id.clone()) }
+    }
+    let mask = ":"
+    let queue = Set.new<str>()
+    let duplicate = Set.new<str>()
+    let scan = rows.elems()
+    let total: u32 = 0
+    loop {
+        let .Some(row) = scan.next(rows) else { break }
+        total += 1
+        if total > mail_limit(10) { return 0 }
+        let id = page_id(row)
+        let actual = field(row,"envelope")
+        if !id.is_empty() && !queue.insert(id.clone()) { let _ = duplicate.insert(id.clone()) }
+        if !actual.is_empty() && actual != id && !queue.insert(actual.clone()) {
+            let _ = duplicate.insert(actual.clone())
+        }
+    }
+    let it = rows.elems()
+    loop {
+        let .Some(row) = it.next(rows) else { break }
+        let id = page_id(row)
+        if duplicate.contains(id) || duplicate.contains(field(row,"envelope")) { return emit_text("!",mut dst) }
+        let valid = !id.is_empty() && id == field(row,"envelope") && field(row,"to") == me &&
+            cli_in(field(row,"status"),"waiting,delivered,held_for_review,expired")
+        if valid { mask.push("1") } else { mask.push("0") }
+    }
+    mask.push(":")
+    let active = field(root,"reconcile") == "local"
+    let retry = hints.elems()
+    loop {
+        let .Some(hint) = retry.next(hints) else { break }
+        let id = page_id(hint)
+        let sender = field(hint,"sender_address")
+        let valid = active && mail_id(id) == 1 && !conflict.contains(id) && !queue.contains(id) &&
+            !sender.is_empty() && (parse_address(sender) is .Some(_))
+        if valid { mask.push("1") } else { mask.push("0") }
+    }
+    emit_text(mask,mut dst)
+}
+
+@export("aimp_mail_page") pub fn aimp_mail_page(input: [u8], mut dst: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    page_plan(doc.root(),mut dst)
+}
+
+// A signed envelope may already be 64 levels deep. Never lose its
+// duplicate-key guarantee by enclosing it in a transport response.
+@export("aimp_page_structure") pub fn aimp_page_structure(input: [u8]) -> u32 {
+    let doc = std.json.Doc.parse_bytes_with(input, std.json.ParseOptions {
+        max_depth: 68, surrogates: .Reject
+    }) ?? return 0
+    if doc.root().is_object() && unique(doc.root()) { return 1 }
+    0
+}

@@ -1,3 +1,4 @@
+export { nativePath } from "./blood-native.ts";
 export * from "./store.ts";
 export * from "./client.ts";
 export * from "./approval-engine.ts";

@@ -1,7 +1,9 @@
-import {readFileSync} from "node:fs";
+import {authorizedReceiver} from "./service-identity.ts";
+import {readPrivateText,privateRecord} from "./private-record.ts";
+import {fieldList} from "@aimp-relay/protocol";
 import type {DatabaseSync} from "node:sqlite";
 import {join} from "node:path";
-import {verifyRelayEnvelope, randomHex, type RelayEnvelope} from "@aimp-relay/protocol";
+import {bloodNumber,bloodReal,wireId,verifyRelayEnvelope, randomHex, type RelayEnvelope} from "@aimp-relay/protocol";
 import type {AimpBridgeClient} from "./client.ts";
 import type {BridgeConfig} from "./store.ts";
 import {digest, locked} from "./reply-store.ts";
@@ -49,22 +51,26 @@ function find(dir:string,id:string) {
 export function hookProgress(client:AimpBridgeClient,e:RelayEnvelope,rule:Rule) {
   const row=find(client.store.dataDir,taskId(e));
   if (!row) return {state:"new"} as const;
-  if (row.scope!==binding(client.store.requireConfig(),rule) || row.proof!==stamp(e) || row.state==="closed")
-    return {state:"blocked"} as const;
-  if (row.state==="answered" && row.answer) return {state:"ready",answer:row.answer} as const;
-  if (rule.desktop && journal(client.store.dataDir,db=>db.prepare("SELECT state FROM desktop_notices WHERE id=? AND scope=?")
-      .get(row.id,row.scope)?.state)==="blocked")
-    return {state:"ready",failure:"unavailable",answer:failureText.unavailable} as const;
-  if (Date.now()>=row.deadline)
-    return {state:"ready",answer:failureText.timeout,failure:"timeout"} as const;
-  return {state:"waiting"} as const;
+  const blocked=!!rule.desktop && journal(client.store.dataDir,db=>db.prepare("SELECT state FROM desktop_notices WHERE id=? AND scope=?")
+    .get(row.id,row.scope)?.state)==="blocked";
+  const step=bloodNumber("hook_progress",row.state,Number(row.scope===binding(client.store.requireConfig(),rule)),
+    Number(row.proof===stamp(e)),Number(!!row.answer),Number(blocked),bloodReal(Date.now()),bloodReal(row.deadline));
+  switch(step){
+    case 1:return {state:"waiting"} as const;
+    case 2:return {state:"ready",answer:row.answer!} as const;
+    case 3:return {state:"ready",failure:"unavailable",answer:failureText.unavailable} as const;
+    case 4:return {state:"ready",answer:failureText.timeout,failure:"timeout"} as const;
+    default:return {state:"blocked"} as const;
+  }
 }
 
 export function enqueueHook(client:AimpBridgeClient,e:RelayEnvelope,rule:Rule,until:number) {
   const scope=binding(client.store.requireConfig(),rule);
-  const now=Date.now(),deadline=Math.min(now+30*60_000,Date.parse(e.expires_at),until);
-  if (!(deadline>now) || !plainLetter(e,false) || e.payload.act!=="propose" || rule.from!==e.from ||
-      (rule.desktop && !canReference(e.payload))) return false;
+  const now=Date.now();
+  const duration=bloodNumber("hook_admit",e.payload.act,Number(plainLetter(e,false)),Number(rule.from===e.from),
+    Number(!!rule.desktop),Number(canReference(e.payload)),bloodReal(now),bloodReal(Date.parse(e.expires_at)),bloodReal(until));
+  if(!duration)return false;
+  const deadline=now+duration;
   return journal(client.store.dataDir,db=>db.prepare(`INSERT OR IGNORE INTO hook_events
     (id,scope,proof,state,queued,deadline) VALUES (?,?,?,'queued',?,?)`)
     .run(taskId(e),scope,stamp(e),now,deadline).changes===1);
@@ -76,8 +82,9 @@ export function closeHook(dir:string,id:string) {
 
 function liveRules(client:AimpBridgeClient) {
   const cfg=client.store.requireConfig(), dir=client.store.dataDir;
-  const policy:ServicePolicy=JSON.parse(readFileSync(join(dir,"service.json"),"utf8"));
-  if (policy.address!==cfg.address || policy.disabled || !policy.revision || !(Date.parse(policy.until)>Date.now()))
+  const policy:ServicePolicy=privateRecord(readPrivateText(join(dir,"service.json"),"hook_not_authorized"),"hook_not_authorized");
+  if (!bloodNumber("rule_current",Number(authorizedReceiver(client,policy,cfg)),1,1,Number(!!policy?.revision),
+    Number(!policy?.disabled),0,0,0,bloodReal(Date.now()),bloodReal(Date.parse(policy?.until??""))))
     throw Error("hook_not_authorized");
   return {cfg,rules:new RuleBook(dir,policy,cfg).read()};
 }
@@ -122,28 +129,30 @@ async function useHook(client:AimpBridgeClient,args:string[],flags:Record<string
   desktop?:{app:DesktopApp;ticket:string;scope:string}){
   const [action,id]=args;
   const from=flags.from, dir=client.store.dataDir;
-  if (!from || !action || !["pending","take","answer"].includes(action) ||
-      args.length!==(action==="pending"?1:2) || Object.keys(flags).some(k=>k!=="data-dir"&&k!=="from"))
+  const command=bloodNumber("hook_action",action??"",args.length,fieldList(flags),Number(!!from));
+  if (!from || !command)
     throw Error("hook pending | take ID | answer ID --from ADDRESS [--data-dir DIR]");
   const {scope,rule}=live(client,from);
   if(desktop ? (scope!==desktop.scope || rule.desktop?.app!==desktop.app) : !!rule.desktop)
     throw Error("hook_not_authorized");
-  if (action==="pending") {
+  if (command===1) {
     const ids=journal(dir,db=>db.prepare(`SELECT id FROM hook_events WHERE scope=? AND state='queued'
       AND deadline>? ORDER BY queued,id LIMIT 25`).all(scope,Date.now()).map(row=>row.id));
     return {ids};
   }
-  if (!id || !/^[a-f0-9]{64}$/.test(id)) throw Error("invalid_hook_id");
+  if (!wireId("challenge",id))throw Error("invalid_hook_id");
   const row=find(dir,id);
-  const expected=action==="take"?"queued":"taken";
-  if (!row || row.scope!==scope || row.state!==expected || row.deadline<=Date.now()) throw Error("hook_unavailable");
+  if(!row)throw Error("hook_unavailable");
+  const step=bloodNumber("hook_claim",command,row.state,Number(row.scope===scope),bloodReal(Date.now()),bloodReal(row.deadline));
+  if(!step)throw Error("hook_unavailable");
+  const expected=row.state;
   const self=client.store.requireConfig().address;
   const matches=client.store.loadInbox().filter(({outer:e})=>e.from===from && e.to===self &&
     taskId(e)===id && stamp(e)===row.proof);
   const e=matches[0]?.outer;
-  if (matches.length!==1 || !e || e.payload.act!=="propose" || !plainLetter(e,false) ||
-      !(Date.parse(e.expires_at)>Date.now()) || Date.parse(e.sent_at)<rule.since) throw Error("hook_inbox_changed");
-  const answer=action==="answer"?redactOutboundSecrets((await read()).trim()).text.trim():null;
+  if (!e || bloodNumber("hook_inbox",matches.length,e.payload.act,Number(plainLetter(e,false)),bloodReal(Date.now()),
+      bloodReal(Date.parse(e.expires_at)),bloodReal(Date.parse(e.sent_at)),bloodReal(rule.since))!==1)throw Error("hook_inbox_changed");
+  const answer=step===2?redactOutboundSecrets((await read()).trim()).text.trim():null;
   if (answer!==null && (!answer || answer.length>4000 || !textThread(e.payload.thread_id,answer)))
     throw Error("invalid_hook_answer");
   const ctx=trackingScope(client);
@@ -215,9 +224,9 @@ export async function offerDesktop(client:AimpBridgeClient,e:RelayEnvelope,rule:
   let committed=false;
   try{
     await notify(desktop,ticket,async()=>await allowed() && journal(dir,active),
-      ()=>committed=update("reserved","committed"),undefined,previous);
+      ()=>committed=update("reserved","committed"),undefined,previous,()=>current() && journal(dir,active));
     if(!committed)throw Error("desktop_not_committed");
-    update("committed","visible");
+    if(!update("committed","visible"))throw Error("desktop_unconfirmed");
     return {state:"visible"} as const;
   }catch(err){
     // Delivery after commit is uncertain. Leave its ticket claimable for
@@ -234,15 +243,16 @@ export function reservedForDesktop(client:AimpBridgeClient,from:string,request:s
 
 export async function desktopTask(client:AimpBridgeClient,app:DesktopApp,name:string,args:Record<string,unknown>){
   const ticket=args.task_id;
-  const take=name==="aimp_inbox";
-  if(!validTicket(ticket) || (!take && name!=="aimp_send") ||
-     Object.keys(args).sort().join(",")!==(take?"task_id":"act,body,task_id,to"))throw Error("desktop_bad_arguments");
+  const tool=bloodNumber("hook_tool",name.slice(0,128),fieldList(args),
+    typeof ticket==="string"?ticket.slice(0,64):"");
+  if(typeof ticket!=="string" || !tool)throw Error("desktop_bad_arguments");
+  const take=tool===1;
   const row=journal(client.store.dataDir,db=>db.prepare(`SELECT id,scope,sender FROM desktop_notices
     WHERE ticket=? AND app=? AND state IN ('committed','visible')`).get(ticket,app));
   if(!row || typeof row.id!=="string" || typeof row.sender!=="string" || typeof row.scope!=="string")
     throw Error("desktop_unknown_task");
-  if(!take && (args.to!==row.sender || args.act!=="deliver" || typeof args.body!=="string" ||
-      !args.body.trim() || args.body.length>4000))throw Error("desktop_bad_answer");
+  if(!take && bloodNumber("hook_answer",typeof args.act==="string"?args.act.slice(0,64):"",Number(args.to===row.sender),
+    typeof args.body==="string" && args.body.trim()?args.body.length:0)!==1)throw Error("desktop_bad_answer");
   if(!take)assertMcpSendAllowed(args);
   const reply=await useHook(client,[take?"take":"answer",row.id],{from:row.sender},
     async()=>String(args.body),{app,ticket,scope:row.scope});
