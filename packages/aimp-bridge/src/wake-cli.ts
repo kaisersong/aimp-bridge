@@ -13,7 +13,7 @@ const usage="wake init|check|notice-pin|listen|authorize|revoke --data-dir DIR";
 const known:Record<string,string[]>={
   init:["from","to","relay","provider","vm","companion","confirm-stdin"],
   check:["locate-main","notice-pin","lease-file"],"notice-pin":["lease-file"],
-  listen:["once","lease-file","locate-main","notice-pin"],authorize:["from","host-key","confirm-stdin"],revoke:["from","confirm-stdin"],
+  listen:["once","lease-file","locate-main","notice-pin","find-pinned-history"],authorize:["from","host-key","confirm-stdin"],revoke:["from","confirm-stdin"],
 };
 function privatePath(path:string,dir=false){
   const stat=lstatSync(path);
@@ -25,7 +25,10 @@ export async function wakeCli(client:AimpBridgeClient,args:string[],flags:Record
   const action=args[0]??"",dir=client.store.dataDir;
   if(args.length!==1 || !Object.hasOwn(known,action) || !isAbsolute(flags["data-dir"]??"") ||
     Object.keys(flags).some(k=>k!=="data-dir"&&!known[action]!.includes(k)) ||
-    ["once","confirm-stdin","locate-main"].some(k=>flags[k]!==undefined && flags[k]!=="true"))throw Error(usage);
+    ["once","confirm-stdin","locate-main","find-pinned-history"].some(k=>flags[k]!==undefined && flags[k]!=="true"))throw Error(usage);
+  const findPinnedHistory=flags["find-pinned-history"]==="true";
+  if(findPinnedHistory && (flags["locate-main"]!=="true" || !flags["notice-pin"] || !flags["lease-file"]))
+    throw Error("host_history_requires_pinned_navigation");
   if(!trackingAvailable)throw Error("host_sqlite_required");
   if(action==="authorize"||action==="revoke"){
     console.log(JSON.stringify(await changeHostWake(client,action,flags)));return;
@@ -105,7 +108,7 @@ export async function wakeCli(client:AimpBridgeClient,args:string[],flags:Record
         if(!reserveNotification(dir,e))return;
         const record=(state:string,extra?:object)=>log(state,{event:e.event,message:e.message,...extra});
         record("issued",{queued:e.queued,issued:e.issued,expires:e.expires});
-        try{ await notifyMuse(binding,e,record,undefined,live,locate,pin!==undefined?proof:undefined); }
+        try{ await notifyMuse(binding,e,record,undefined,live,locate,pin!==undefined?proof:undefined,{findPinnedHistory}); }
         catch(err){
           const code=err instanceof Error && /^host_[a-z_]+$/.test(err.message)?err.message:"host_provider_failed";
           record("stopped",{code});
