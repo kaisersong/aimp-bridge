@@ -1,12 +1,11 @@
+import { apiPath, apiPaths } from "@aimp-relay/protocol";
 /**
  * AIMP Group G1 Bridge ↔ Relay HTTP/WS contract (PR-G1-3).
  *
- * Paths follow the live Relay prefix `/aimp/v1/...` (same style as
- * `/aimp/v1/messages`, `/aimp/v1/friends`). PR-G1-2 should implement these
- * endpoints; the Bridge stays independently compilable and is tested against
- * a Mock Relay.
+ * The Blood endpoint table is checked against the Relay router at build time.
+ * Both workspace builds also exercise the client against a mock transport.
  *
- * Canonical paths (also accepted aliases listed in GROUP_RELAY_PATH_ALIASES):
+ * Canonical paths (GROUP_RELAY_PATH_ALIASES is a legacy display-only export):
  *   GET  /aimp/v1/groups
  *   GET  /aimp/v1/groups/:id
  *   POST /aimp/v1/groups/:id/messages
@@ -22,30 +21,29 @@
  *   { type: "group.purge", group_id, membership_id, reason }
  */
 
+import { groupLimits, MAX_OFFLINE_TTL_MS } from "@aimp-relay/protocol";
 import type { GroupEnvelope, GroupReceipt, GroupRoster } from "@aimp-relay/protocol";
 
-export const GROUP_NAME_CACHE_TTL_MS = 5 * 60 * 1000;
-export const GROUP_MEMBER_FULL_LIST_MAX = 15;
-export const GROUP_MEMBER_TOP_ACTIVE = 10;
-export const GROUP_HISTORY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-export const GROUP_AGENT_WAKE_WINDOW_MS = 10 * 60 * 1000;
-export const GROUP_AGENT_WAKE_MAX = 5;
-export const GROUP_AGENT_SEND_WINDOW_MS = 60 * 1000;
-export const GROUP_AGENT_SEND_MAX = 5;
-export const GROUP_AUTO_WAKE_TTL_MS = 10 * 60 * 1000;
+export const GROUP_NAME_CACHE_TTL_MS:number = groupLimits[11];
+export const GROUP_MEMBER_FULL_LIST_MAX:number = groupLimits[12];
+export const GROUP_MEMBER_TOP_ACTIVE:number = groupLimits[13];
+export const GROUP_HISTORY_RETENTION_MS = MAX_OFFLINE_TTL_MS;
+export const GROUP_AGENT_WAKE_WINDOW_MS:number = groupLimits[1];
+export const GROUP_AGENT_SEND_WINDOW_MS:number = groupLimits[9];
+export const GROUP_AUTO_WAKE_TTL_MS = GROUP_AGENT_WAKE_WINDOW_MS;
 
 export const GROUP_RELAY_PATHS = {
-  list: "/aimp/v1/groups",
-  relayKey: "/aimp/v1/groups/relay-key",
-  detail: (groupId: string) => `/aimp/v1/groups/${encodeURIComponent(groupId)}`,
-  messages: (groupId: string) => `/aimp/v1/groups/${encodeURIComponent(groupId)}/messages`,
-  roster: (groupId: string) => `/aimp/v1/groups/${encodeURIComponent(groupId)}/roster`,
-  wakeGrants: (groupId: string) => `/aimp/v1/groups/${encodeURIComponent(groupId)}/wake-grants`,
-  pull: (groupId: string) => `/aimp/v1/groups/${encodeURIComponent(groupId)}/pull`,
-  ack: (groupId: string) => `/aimp/v1/groups/${encodeURIComponent(groupId)}/ack`,
+  list: apiPaths.groupList,
+  relayKey: apiPaths.groupKey,
+  detail: (groupId: string) => apiPath("groupDetail",groupId),
+  messages: (groupId: string) => apiPath("groupSend",groupId),
+  roster: (groupId: string) => apiPath("groupRoster",groupId),
+  wakeGrants: (groupId: string) => apiPath("groupGrant",groupId),
+  pull: (groupId: string) => apiPath("groupPull",groupId),
+  ack: (groupId: string) => apiPath("groupAck",groupId),
 } as const;
 
-/** User-facing aliases documented for PR-G1-2 alignment (`/v1/groups...`). */
+/** Legacy presentation aliases. The signed client always uses GROUP_RELAY_PATHS. */
 export const GROUP_RELAY_PATH_ALIASES = {
   list: "/v1/groups",
   messages: "/v1/groups/:id/messages",
@@ -112,6 +110,7 @@ export interface GroupDelivery {
   membership_id: string;
   membership_version: number;
   envelope: GroupEnvelope;
+  envelope_json?:string;
   receipt: GroupReceipt;
   trace_id?: string;
 }

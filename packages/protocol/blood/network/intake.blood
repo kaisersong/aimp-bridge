@@ -1,0 +1,86 @@
+namespace aimp
+
+// These shapes carry member names and JSON types only. Cookies, invitation
+// tokens and new account credentials stay with the host. Inspect every
+// object (including objects inside lists) before accepting a mutation.
+priv fn input_texts(row: std.json.DocNode, names: str) -> bool {
+    for key in names.split(",") {
+        if row.get(key) is .Some(v) && !v.is_null() && v.as_str() is .None { return false }
+    }
+    true
+}
+
+priv fn control_fields(kind: str, row: std.json.DocNode) -> bool {
+    if kind == "account" {
+        if row.get("issue_session") is .Some(v) && v.as_bool() is .None { return false }
+        return input_texts(row,"email,handle,display_name,owner_token,invite_code,challenge_id,email_code")
+    }
+    if kind == "email" { return input_texts(row,"email,challenge_id,email_code") }
+    if kind == "enroll" { return input_texts(row,"agent_name,requested_handle,public_key_b64,runtime,alias") }
+    if kind == "approve" { return input_texts(row,"user_code,expected_fingerprint,agent_name,display_name") }
+    if kind == "poll" { return input_texts(row,"device_code,sig") }
+    if kind == "accept" { return input_texts(row,"invite_token") }
+    if kind == "confirm" { return input_texts(row,"handle,address") }
+    if kind == "share" || kind == "object" { return true }
+    if kind == "lower" { return input_texts(row,"agent_id") }
+    false
+}
+
+@export("aimp_control_shape") pub fn aimp_control_shape(name: [u8], input: [u8]) -> u32 {
+    let kind = std.text.from_utf8_slice(name) ?? return 0
+    let doc = std.json.Doc.parse_bytes_with(input, std.json.ParseOptions {
+        max_depth: 64, surrogates: .Reject
+    }) ?? return 0
+    let row = doc.root()
+    if !row.is_object() { return 0 }
+    if !unique(row) { return 2 }
+    if kind.starts_with("group.") { return group_shape(kind,row) }
+    if !control_fields(kind,row) { return 3 }
+    1
+}
+
+// The host stops reading at this many bytes, even for chunked bodies.
+// Wrapped group posts have a separate envelope limit after unwrapping.
+@export("aimp_request_limit") pub fn aimp_request_limit(name: [u8]) -> u32 {
+    let route = std.text.from_utf8_slice(name) ?? return 0
+    if route == "message.send" { return envelope_limit() }
+    if route == "host.authorize" { return 2_048 }
+    if route == "auth.login" || route == "mail.receipt" { return 16_384 }
+    1_048_576
+}
+
+// Preserve the external error families used by sign-in and host binding.
+@export("aimp_request_refusal") pub fn aimp_request_refusal(name: [u8], overflow: u32) -> u32 {
+    let route = std.text.from_utf8_slice(name) ?? return 0
+    if route == "host.authorize" { return 1 }
+    if route == "auth.login" { return 2 }
+    if overflow == 1 { return 3 }
+    0
+}
+
+// A platform exception can contain a database value, URL, incoming text
+// or credentials. Only enumerated request failures leave the service.
+@export("aimp_relay_failure") pub fn aimp_relay_failure(code: u32, mut dst: [u8]) -> u32 {
+    if code == 1 { return emit_text("400:invalid_json",mut dst) }
+    if code == 2 { return emit_text("400:invalid_host_wake",mut dst) }
+    if code == 3 { return emit_text("400:invalid_email",mut dst) }
+    if code == 4 { return emit_text("413:payload_too_large",mut dst) }
+    emit_text("500:internal_error",mut dst)
+}
+
+// Map wire-shape outcomes in one place. Host JSON decoding and the
+// streaming byte limit both use this projection, regardless of transport.
+@export("aimp_control_problem") pub fn aimp_control_problem(route: [u8], cause: u32, mut dst: [u8]) -> u32 {
+    let name = std.text.from_utf8_slice(route) ?? return emit_text("400:invalid_json",mut dst)
+    if cause == 2 { return emit_text("400:duplicate_json_keys",mut dst) }
+    if cause == 3 && name == "poll" { return emit_text("400:invalid_poll_payload",mut dst) }
+    if cause == 3 && name == "enroll" { return emit_text("400:invalid_device_request",mut dst) }
+    if cause == 4 { return emit_text("403:acl_denied",mut dst) }
+    if cause == 5 { return emit_text("400:invalid_seqs",mut dst) }
+    if cause == 6 { return emit_text("400:invalid_acked_seq",mut dst) }
+    if cause == 7 { return emit_text("400:invalid_group_seq",mut dst) }
+    if cause == 8 { return emit_text("400:invalid_agent_ids",mut dst) }
+    if cause == 9 { return emit_text("400:agent_ids_required",mut dst) }
+    if cause == 10 { return emit_text("413:payload_too_large",mut dst) }
+    emit_text("400:invalid_json",mut dst)
+}

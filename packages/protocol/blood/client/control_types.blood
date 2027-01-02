@@ -1,0 +1,46 @@
+namespace aimp
+
+priv fn phase_id(s: str) -> u32 {
+    if s == "negotiating" { return 1 }
+    if s == "preparing" { return 2 }
+    if s == "exchanging" { return 3 }
+    if s == "analyzing" { return 4 }
+    if s == "confirming" { return 5 }
+    if s == "summarizing" { return 6 }
+    if s == "completed" { return 7 }
+    if s == "failed" { return 8 }
+    if s == "cancelled" { return 9 }
+    0
+}
+
+priv fn packet_name(s: str) -> bool {
+    if !s.starts_with("msg_") || s.len() > 128 { return false }
+    let split = std.bytes.find_byte(s,4,s.len(),95)
+    if split == 4 || split+1 >= s.len() { return false }
+    for i in 4..split {
+        if s.byte(i) < 48 || s.byte(i) > 57 { return false }
+    }
+    for i in split+1..s.len() {
+        let c = s.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 122) { return false }
+    }
+    true
+}
+
+// Enforce direction before choosing the open/JWE decoder. 1 public
+// introduction, 2 encrypted control. The guest never needs a private key,
+// the text of a task, signed URLs, a certificate body or a model response.
+priv fn control_role(stage: str, from: str, to: str) -> u32 {
+    if party(from) > 2 || party(to) > 2 || from == to { return 0 }
+    if from == "k" {
+        if stage == "open" { return 1 }
+        if stage == "plan" || stage == "finish" || stage == "stop" { return 2 }
+    }
+    if to == "k" {
+        if stage == "hello" { return 1 }
+        if stage == "proof" || stage == "failure" { return 2 }
+    }
+    if stage == "cards" || stage == "ready" || stage == "routes" || stage == "commit" ||
+        stage == "sent" || stage == "analysis" { return 2 }
+    0
+}

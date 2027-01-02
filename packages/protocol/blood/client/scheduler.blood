@@ -1,0 +1,92 @@
+namespace aimp
+
+// Each advance supplies fresh observations to the scheduler. State changes
+// persist before the next effect. Slots 3, 5-7 are once per advance. Slots
+// 4 and 8-12 require a committed phase change or a return to the caller.
+@export("aimp_exchange_effect") pub fn aimp_exchange_effect(phase: [u8], member: u32, now: f64, until: f64, retry: f64, closed: u32, authorized: u32, restore: u32, listening: u32, reported: u32) -> u32 {
+    let stage = phase_id(std.text.from_utf8_slice(phase) ?? return 0)
+    if stage == 0 || member > 2 || (stage == 6 && member != 0) || closed > 1 ||
+        authorized > 1 || listening > 1 || reported > 1 || restore > 2 { return 0 }
+    if closed == 1 || stage >= 7 { return 1 }
+    if !(now >= 0.0 && now < until) { return 2 }
+    if !(retry >= 0.0) { return 0 }
+    if now < retry { return 1 }
+    if authorized == 0 { return 3 }
+    if stage == 1 { return 4 }
+    if restore != 0 {
+        if member == 0 { return 0 }
+        return 4+restore
+    }
+    if listening == 0 && (stage < 5 || reported == 0) { return 7 }
+    6+stage
+}
+
+// Credentials are compared by the host. A replacement rule with the
+// same participants cannot extend an existing grid past its deadline.
+@export("aimp_exchange_binding") pub fn aimp_exchange_binding(slot: [u8], owner: u32, same: u32, left: u32, right: u32, since: f64, start: f64, until: f64, deadline: f64, mode: u32, requested: u32, allowed: u32) -> u32 {
+    let me = party(std.text.from_utf8_slice(slot) ?? return 0)
+    if owner != 1 || same != 1 || me == 0 || me > 2 || mode > 1 || requested == 0 ||
+        requested > 7 || allowed > 7 || !(since >= 0.0 && since <= start && start < until && until <= deadline) { return 0 }
+    if (me == 1 && right != 1) || (me == 2 && left != 1) { return 0 }
+    let share = requested & allowed
+    if share == 0 || (mode == 0 && share != requested) { return 0 }
+    1
+}
+
+@export("aimp_exchange_routes") pub fn aimp_exchange_routes(input: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let list = doc.root().get("routes") ?? return 0
+    if (exchange_set(list,"lan,tailscale,r2") ?? return 0) > 0 { return 1 }
+    0
+}
+
+@export("aimp_exchange_rule") pub fn aimp_exchange_rule(input: [u8], now: f64) -> u32 {
+    let doc = strict(input) ?? return 0
+    let rule = doc.root().get("rule") ?? return 0
+    let policy = doc.root().get("policy") ?? return 0
+    let start = host_time(rule,"since") ?? return 0
+    let deadline = host_time(rule,"until") ?? return 0
+    let earliest = host_time(policy,"since") ?? return 0
+    let coordinator = field(rule,"coordinator")
+    let peer = field(rule,"peer")
+    if object_size(rule) != 7 || !decision_id(field(rule,"id")) || !decision_id(field(rule,"group")) ||
+        field(rule,"group") != field(policy,"id") || coordinator != field(policy,"coordinator") ||
+        peer != field(policy,"peer") || coordinator.is_empty() || peer.is_empty() || coordinator == peer ||
+        policy.get("keyword") is .Some(_) || earliest > start || !(start.to_f64() <= now && now < deadline.to_f64()) ||
+        (host_time(policy,"until") ?? return 0) != deadline { return 0 }
+    let list = rule.get("routes") ?? return 0
+    if (exchange_set(list,"lan,tailscale,r2") ?? return 0) > 0 { return 1 }
+    0
+}
+
+// A field layout is admitted separately. Do not copy an entire capability
+// URL into the scheduler. Its actual origin, signature metadata and pairing
+// are verified by the R2 client before any use.
+@export("aimp_exchange_grants") pub fn aimp_exchange_grants(input: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let expected = doc.root().get("tickets") ?? return 0
+    let bindings = doc.root().get("leases") ?? return 0
+    if !expected.is_array() || expected.len() > 10 || !bindings.is_object() ||
+        expected.len() != object_size(bindings).to_u64() { return 0 }
+    let names = Set.new<str>()
+    let it = expected.elems()
+    loop {
+        let .Some(v) = it.next(expected) else { break }
+        let key = v.as_str() ?? return 0
+        if field(bindings,key) != "ackGet,ackPut,get,put" || !names.insert(key) { return 0 }
+    }
+    1
+}
+
+@export("aimp_exchange_control") pub fn aimp_exchange_control(inbound: u32, count: u32, collision: u32, prior: u32, same: u32) -> u32 {
+    if inbound > 1 || collision != 0 || prior > 1 || same > 1 { return 0 }
+    if inbound == 1 {
+        if count == 0 { return 1 }
+        if prior != 0 && same == 0 { return 0 }
+        return 2
+    }
+    if count > 1 || (count == 0 && prior != 0) { return 0 }
+    if count == 0 { return 2 }
+    if prior == 1 { return 1 }
+    0
+}

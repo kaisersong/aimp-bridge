@@ -1,3 +1,6 @@
+import {withProfileControl} from "./reply-store.ts";
+import {authorizedReceiver,receiverStamp} from "./service-identity.ts";
+import {readPrivateText,privateRecord} from "./private-record.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, appendFileSync } from "node:fs";
@@ -5,13 +8,13 @@ import { homedir, userInfo } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import http from "node:http";
-import { normalizeFederatedAddress } from "@aimp-relay/protocol";
+import { bloodNumber, bloodReal } from "@aimp-relay/protocol";
 import type { AimpBridgeClient } from "./client.ts";
 import { RuleBook } from "./rules.ts";
 import { autoReply } from "./auto-reply.ts";
 
 type Startup = "login" | "boot" | "external";
-export type ServicePolicy = { address:string; from:string; since:string; until:string; startup:Startup; dist:string; proxy?:string; disabled?:boolean; revision?:string };
+export type ServicePolicy = { address:string; from:string; since:string; until:string; startup:Startup; dist:string; proxy?:string; disabled?:boolean; revision?:string; receiver?:string };
 type Job = { label:string; node:string; cli:string; data:string; until?:string; startup:Startup };
 type Flags = Record<string,string>;
 const farFuture = "9999-12-31T23:59:59.000Z";
@@ -20,20 +23,21 @@ export function policyFor(address:string, flags:Flags, now=Date.now()):ServicePo
   const {from, until, startup="login", since=new Date(now).toISOString()}=flags;
   const dist=flags["xiaok-dist"]??"";
   const rulesOnly=flags["rules-only"]==="true";
-  if (rulesOnly && from) throw Error("--rules-only cannot be used with --from");
-  if (!rulesOnly && (!from || normalizeFederatedAddress(from)!==from || address===from)) throw Error("provide one exact --from address");
-  if (startup!=="login" && startup!=="boot" && startup!=="external") throw Error("--startup login|boot|external");
-  if (startup==="external" && !rulesOnly) throw Error("external requires --rules-only");
-  if ((!rulesOnly || dist) && (!isAbsolute(dist) || !existsSync(join(dist,"ai/agent.js")))) throw Error("provide --xiaok-dist ABSOLUTE_PATH");
   const end=until==="revoked"?farFuture:until;
-  if (!end || !(Date.parse(since)<=now && Date.parse(end)>now)) throw Error("provide valid --since and --until ISO_DATE|revoked");
+  const installed=!dist?0:isAbsolute(dist) && existsSync(join(dist,"ai/agent.js"))?1:2;
+  const status=bloodNumber("service_install",address,from??"",startup,Number(rulesOnly),installed,
+    bloodReal(Date.parse(since)),bloodReal(Date.parse(end??"")),bloodReal(now));
+  if(status!==1)throw Error([
+    "--rules-only cannot be used with --from","provide one exact --from address","--startup login|boot|external",
+    "external requires --rules-only","provide --xiaok-dist ABSOLUTE_PATH","provide valid --since and --until ISO_DATE|revoked",
+  ][status-2]??"invalid_service_options");
   const proxy=flags["https-proxy"];
   if(proxy){
     const url=new URL(proxy);
     if(url.protocol!=="http:"||url.username||url.password||url.pathname!=="/"||url.search||url.hash) throw Error("expected an HTTP CONNECT proxy without credentials");
     if(!proxySupport())throw Error("this Node version lacks setGlobalProxyFromEnv");
   }
-  return {address,from:from??"",since:new Date(since).toISOString(),until:new Date(end).toISOString(),startup,dist,proxy};
+  return {address,from:from??"",since:new Date(since).toISOString(),until:new Date(end!).toISOString(),startup:startup as Startup,dist,proxy};
 }
 
 function proxySupport(){
@@ -168,7 +172,7 @@ function manage(job:Job, action:string, snapshot?:string){
   for(let attempt=0;;attempt++){
     try {run("/bin/launchctl",["bootstrap",domain,file]);return;}
     catch(err){
-      if(attempt>=4||!(err instanceof Error)||!err.message.includes("Bootstrap failed: 5"))throw err;
+      if(!bloodNumber("service_bootstrap",attempt,Number(err instanceof Error && err.message.includes("Bootstrap failed: 5"))))throw err;
       command("/bin/sleep",["1"]);
     }
   }
@@ -181,31 +185,42 @@ function save(file:string,body:string) {
 }
 
 export function policyStillActive(file:string,revision:string) {
-  try { return readFileSync(file,"utf8")===revision; }
+  try { return readPrivateText(file,"invalid_service_policy")===revision; }
   catch { return false; }
 }
 
 export async function service(client:AimpBridgeClient, action:string|undefined, flags:Flags, scheduler=manage){
-  if(!action||!["install","status","remove","run"].includes(action))
-    throw Error("service install|status|remove --data-dir DIR [--startup login|boot|external (--from ADDRESS --xiaok-dist DIR | --rules-only) --until ISO_DATE|revoked]");
   const data=realpathSync(client.store.dataDir);
+  const work=()=>applyService(client,data,action??"",flags,scheduler);
+  if(action==="remove" || action==="install")return withProfileControl(data,"service-admin",work);
+  return work();
+}
+
+async function applyService(client:AimpBridgeClient,data:string,action:string,flags:Flags,scheduler:typeof manage){
   const file=join(data,"service.json"),log=join(data,"service.jsonl");
   const label="space.aimp.bridge."+createHash("sha256").update(data).digest("hex").slice(0,20);
-  const original=existsSync(file)?readFileSync(file,"utf8"):undefined;
-  const prev:ServicePolicy|undefined=original===undefined?undefined:JSON.parse(original);
+  const original=existsSync(file)?readPrivateText(file,"invalid_service_policy"):undefined;
+  const prev:ServicePolicy|undefined=original===undefined?undefined:privateRecord(original,"invalid_service_policy");
   // An interrupted install can leave a scheduler entry without a policy.
   const orphanBoot=process.platform==="darwin" && existsSync(join("/Library/LaunchDaemons",label+".plist"));
   const job:Job={data,label,node:process.execPath,cli:fileURLToPath(import.meta.url),startup:prev?.startup??(orphanBoot?"boot":"login")};
-  if(action==="run"){
-    if(!prev || prev.disabled || !original)return;
+  const unit=bloodNumber("service_unit",action,Number(!!prev),
+    prev?.disabled===undefined?0:typeof prev.disabled==="boolean"?Number(prev.disabled):2,
+    Number(action==="run" && !!prev && authorizedReceiver(client,prev)),
+    bloodReal(Date.parse(prev?.since??"")),bloodReal(Date.parse(prev?.until??"")),bloodReal(Date.now()));
+  if(unit===0)throw Error("service install|status|remove --data-dir DIR [--startup login|boot|external (--from ADDRESS --xiaok-dist DIR | --rules-only) --until ISO_DATE|revoked]");
+  if(unit===4)return;
+  if(unit===6)throw Error("service enrollment changed");
+  if(unit===9)throw Error("invalid_service_policy");
+  if(unit===5 || unit===7){
+    if(!prev || !original)throw Error("invalid_service_policy");
     console.log=(...args:unknown[])=>{
-      if(existsSync(log)&&statSync(log).size>4*1024*1024)renameSync(log,log+".1");
+      if(existsSync(log)&&bloodNumber("service_journal",bloodReal(statSync(log).size)))renameSync(log,log+".1");
       appendFileSync(log,args.join(" ")+"\n",{mode:0o600});
     };
-    if(Date.parse(prev.until)<=Date.now()){
+    if(unit===5){
       console.log(JSON.stringify({event:"expired",at:new Date().toISOString()}));return;
     }
-    if(client.store.requireConfig().address!==prev.address)throw Error("service enrollment changed");
     if(prev.proxy){
       const configure=proxySupport();
       if(!configure)throw Error("Node proxy support required");
@@ -224,41 +239,61 @@ export async function service(client:AimpBridgeClient, action:string|undefined, 
     }
     const book=new RuleBook(data,prev,client.store.requireConfig());
     return autoReply(client,{from:prev.from,since:prev.since,until:prev.until,"xiaok-dist":prev.dist},
-      ()=>policyStillActive(file,original),()=>book.read());
+      ()=>policyStillActive(file,original)&&authorizedReceiver(client,prev),()=>book.read());
   }
-  if(action==="install"){
-    const policy={...policyFor(client.store.requireConfig().address,flags),revision:randomUUID()};
-    if(prev && prev.startup!==policy.startup)throw Error("remove the existing service before switching startup mode");
+  if(unit===8){
+    const cfg=client.store.requireConfig();
+    const policy={...policyFor(cfg.address,flags),revision:"receiver_"+randomUUID(),receiver:receiverStamp(client,cfg)};
+    const prepare=(observed:number)=>bloodNumber("service_prepare",Number(!!prev),
+      Number(prev?.startup===policy.startup),Number(policy.startup==="external"),Number(orphanBoot),observed);
+    let step=prepare(0);
     job.startup=policy.startup;
     job.until=policy.until;
-    // Save the actual scheduler definition in memory, including the old Node
-    // and CLI paths. Never serialize a task definition into the user policy.
-    const snapshot=prev ? scheduler(job,"snapshot") : undefined;
-    if(!prev && (orphanBoot || (job.startup!=="external" && !/^absent$/i.test(scheduler(job,"status")??""))))
-      throw Error("remove the orphaned service before installing");
-    save(file,JSON.stringify(policy,null,2));
-    try{scheduler(job,action);}
-    catch(e){
-      try {
-        if(original)save(file,original);
-        else save(file,JSON.stringify({...policy,disabled:true}));
-        if(snapshot)scheduler(job,"restore",snapshot);
+    let snapshot:string|undefined;
+    if(step===1){
+      snapshot=scheduler(job,"snapshot");
+      step=prepare(1);
+    }else if(step===2){
+      step=prepare(/^absent$/i.test(scheduler(job,"status")??"")?1:2);
+    }
+    if(step===4)throw Error("remove the existing service before switching startup mode");
+    if(step!==3)throw Error("remove the orphaned service before installing");
+    const next=JSON.stringify(policy,null,2);
+    if(!authorizedReceiver(client,policy))throw Error("service enrollment changed");
+    if(original===undefined?existsSync(file):!policyStillActive(file,original))throw Error("service policy changed");
+    save(file,next);
+    let failure:unknown;
+    let installed=false;
+    try{scheduler(job,"install");installed=true;}
+    catch(error){failure=error;}
+    const decision=bloodNumber("service_commit",Number(policyStillActive(file,next)),
+      Number(authorizedReceiver(client,policy)),Number(installed),Number(!!original),Number(!!snapshot));
+    if(decision===0)throw Error("service policy changed",{cause:failure});
+    if(decision!==1){
+      const err=installed?Error("service enrollment changed"):failure;
+      try{
+        const replacement=decision===4?JSON.stringify({...policy,disabled:true}):original!;
+        save(file,replacement);
+        if(decision===2)scheduler(job,"restore",snapshot);
         else scheduler(job,"remove");
-        if(!original)unlinkSync(file);
-      } catch(rollback){
-        throw new AggregateError([e,rollback],"Service installation failed and rollback was incomplete: "+String(e)+" / "+String(rollback));
+        if(!policyStillActive(file,replacement))throw Error("service policy changed");
+        if(decision===4)unlinkSync(file);
+      }catch(rollback){
+        throw new AggregateError([err,rollback],"Service installation failed and rollback was incomplete: "+String(err)+" / "+String(rollback));
       }
-      throw e;
+      throw err;
     }
     RuleBook.retire(data,prev?.revision);
     console.log(JSON.stringify({label,action,log,...policy}));return;
   }
-  // Stop authorization before touching the OS. Preserve this disabled marker
-  // when scheduler access fails, so the user can retry removal safely.
-  if(action==="remove" && prev)save(file,JSON.stringify({...prev,disabled:true}));
-  const state=scheduler(job,action);
-  if(action==="remove" && prev){
-    RuleBook.retire(data,prev.revision);
+  // Revoke local permission before stopping the OS job. Preserve any newer
+  // policy even if a scheduler action or manual update ran concurrently.
+  const marker=unit===3?JSON.stringify({...prev,disabled:true}):undefined;
+  if(marker!==undefined)save(file,marker);
+  const state=scheduler(job,unit===1?"status":"remove");
+  if(marker!==undefined){
+    if(!policyStillActive(file,marker))throw Error("service policy changed");
+    RuleBook.retire(data,prev!.revision);
     unlinkSync(file);
   }
   console.log(JSON.stringify({label,state:state||"removed",log,...prev}));

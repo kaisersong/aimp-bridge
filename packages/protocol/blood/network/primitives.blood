@@ -1,0 +1,30 @@
+namespace aimp
+
+// Shared by the Relay, full Bridge and native receipt reader.
+priv fn cli_in(key: str, list: str) -> bool {
+    for item in list.split(",") {
+        if item == key { return true }
+    }
+    false
+}
+
+priv fn wire_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 45 || c == 95) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn host_time(row: std.json.DocNode, name: str) -> Option<u64> {
+    let cell = row.get(name) ?? return .None
+    let value = cell.as_u64() ?? return .None
+    if value > 9_007_199_254_740_991 { return .None }
+    .Some(value)
+}
+
+priv fn grant_tier(tier: str) -> bool { tier == "L2" || tier == "L3" }
+priv fn snapshot_tier(tier: str) -> bool { tier == "L1" || grant_tier(tier) }

@@ -1,0 +1,41 @@
+namespace aimp
+
+test "Muse approves two original notices only in the same editor area" {
+    let a="wake_0123456789abcdef0123456789abcdef"
+    let b="wake_fedcba9876543210fedcba9876543210"
+    let pair=obj(["events",arr([q(a),q(b)])])
+    let web=ax_parse("{\"role\":\"AXWebArea\",\"element_index\":1}")
+    let main=ax_parse("{\"role\":\"AXButton\",\"label\":\"主聊天\",\"enabled\":true,\"element_index\":2,\"parent_index\":1}")
+    let data=obj(["role",q("AXStaticText"),"value",q("用户消息：${muse_notice_text(a)?}"),"element_index","3","parent_index","1"])
+    let left=ax_parse(data)
+    let right=ax_parse(patch(data,["value",q("用户消息：${muse_notice_text(b)?}"),"element_index","4"]))
+    let input=ax_parse("{\"role\":\"AXTextArea\",\"label\":\"消息\",\"enabled\":true,\"element_token\":\"e1\",\"element_index\":6,\"parent_index\":1}")
+    let waiting=ax_parse("{\"role\":\"AXStaticText\",\"value\":\"仍在发送中\",\"element_index\":5,\"parent_index\":1}")
+    assert muse_pinned([web.clone(),left.clone(),right.clone()],input,pair)?==2
+    assert muse_pinned([web.clone(),left.clone()],input,pair)?==1
+    assert muse_pinned([web.clone(),left.clone(),right.clone(),left.clone()],input,pair)?==0
+    assert muse_pinned([web.clone(),right.clone(),ax_parse(patch(data,["parent_index","9"]))],input,pair)?==0
+    let target="{\"pid\":89,\"window_id\":55}"
+    let h=patch(target,["total_element_count","5","returned_element_count","5","truncated","false","window_title",q("Muse"),"app_name",q("Muse")])
+    let frame=AxFrame {head:h,rows:[web,main,left,right,input]}
+    assert muse_composer(frame,target,"",pair)?=="e1"
+    frame.rows[2]=waiting
+    assert (muse_composer(frame,target,"",pair) ?? "refused")=="refused"
+    assert muse_sample(frame,target,muse_notice_text(b)?,true,0,false,22000.0)?!=2
+}
+
+test "stable node facts required before a wake" {
+    let base="{\"UserID\":18,\"Online\":false,\"Active\":false,\"LastSeen\":\"2027-01-01T00:00:00.000Z\"}"
+    let a=patch(base,["ID",q("alpha"),"HostName",q("node-a"),"DNSName",q("node-a.example")])
+    let b=patch(base,["ID",q("beta"),"HostName",q("node-b"),"DNSName",q("node-b.example")])
+    let info=obj(["BackendState",q("Running"),"Self","{\"Online\":true,\"ID\":\"gamma\",\"UserID\":18}","Peer",obj(["1",a.clone(),"2",b.clone()])])
+    let names:Vec<str>=["node-a","node-b"]
+    let time:u64=1798761600000
+    assert raw(muse_presence(info,names,time+60000)?,"offline")=="true"
+    assert raw(muse_presence(info,names,time+20000)?,"observe")=="true"
+    let changed=patch(info,["Peer",obj(["1",a,"2",patch(b,["UserID","21"])])])
+    assert (muse_presence(changed,names,time+60000) ?? "refused")=="refused"
+    assert aimp_muse_observe(1,0,1,1,1,1,1,1,0,0,0,0,20000.0)!=2
+    assert aimp_muse_observe(1,0,1,0,1,1,1,1,0,0,0,0,20000.0)==4
+    assert aimp_muse_observe(1,0,1,0,1,1,1,1,0,0,1,1,19000.0)==2
+}

@@ -1,4 +1,4 @@
-import { it, expect, vi } from "vitest";
+import { it, expect, vi, onTestFinished } from "vitest";
 import { execFile } from "node:child_process";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -124,12 +124,14 @@ it("binds mailbox requests to the enrolled device and never displays a proof or 
 
 it("explains pairing prerequisites without claiming which mailbox is unverified",async({onTestFinished})=>{
   const {client}=setup(onTestFinished);
+  await client.initKeyPair();
   vi.spyOn(client,"signedFetch").mockResolvedValue(Response.json({error:"owner_link_unavailable"},{status:409}));
   await expect(owner(client,["request","alice"],{},async()=>"")).rejects.toThrow(/owner_link_unavailable HTTP 409.*双方都已验证邮箱/);
 });
 
 it("requires the correct account, current pending link, confirmation and unchanged enrollment",async({onTestFinished})=>{
   const {client,friend,store,cfg}=setup(onTestFinished);
+  await client.initKeyPair();
   const send=vi.spyOn(client,"signedFetch").mockResolvedValue(Response.json({id:linkID,status:"revoked"}));
   const confirm=vi.fn(async()=>pairCode);
   const accept=()=>owner(client,["accept",linkID],{},confirm);
@@ -148,7 +150,7 @@ it("requires the correct account, current pending link, confirmation and unchang
   store.saveConfig(cfg);
   friend.owner_link={...friend.owner_link,status:"active",expires_at:null};
   await owner(client,["revoke",linkID],{},confirm);
-  expect(send).toHaveBeenCalledWith("POST","/aimp/v1/owner-links",{action:"revoke",id:linkID},cfg.relayUrl);
+  expect(send).toHaveBeenCalledWith("POST","/aimp/v1/owner-links",{action:"revoke",id:linkID},cfg.relayUrl,expect.any(Function));
 });
 
 it("accepts same-account L3 only for a pair of active exact addresses",()=>{
@@ -333,7 +335,7 @@ async function assistantFixture(clean:Cleanup,app:"workbuddy"|"lingeebuild"="wor
     expect(r.error).toBeUndefined();
     return JSON.parse((r.result as {content:{text:string}[]}).content[0]!.text);
   };
-  return {add,addr,call,rpc,inspect,data,send,keys,friend,file,policy,book,directory};
+  return {add,addr,call,rpc,inspect,data,send,keys,friend,file,policy,book,directory,store};
 }
 
 it("offers the bound KTeam assistant instead of guessing a similarly named contact and tracks the request once",async({onTestFinished})=>{
@@ -654,6 +656,7 @@ it("does not dispatch a scheduled task or imply a running process for externally
   const log=vi.spyOn(console,"log").mockImplementation(()=>{});
   onTestFinished(()=>log.mockRestore());
   rmSync(file);
+  await client.initKeyPair();
   const flags={startup:"external",until:"revoked","rules-only":"true"};
   await service(client,"install",flags);
   await service(client,"status",{});
@@ -721,4 +724,214 @@ it("requires two visible and answered hooks under the same WorkBuddy rule and se
     ...old!.desktop!,anchors:["9".repeat(64),"b".repeat(64)],
   }}));
   expect(await inspect("f",changed)).toBeUndefined();
+});
+
+it("rechecks both grants and the original owner link after local confirmation",async({onTestFinished})=>{
+  const {client,friend,book}=setup(onTestFinished);
+  const log=vi.spyOn(console,"log").mockImplementation(()=>{});
+  onTestFinished(()=>log.mockRestore());
+  await expect(rules(client,["set"],{from:peer,target:"codex"},async()=>{
+    friend.my_exposed_agents![0]!.tier="L1";
+    return "";
+  })).rejects.toThrow(/授权已变化/);
+  expect(book.read()).toEqual([]);
+  friend.my_exposed_agents![0]!.tier="L3";
+  friend.owner_link={id:linkID,status:"active",requester:"alice",expires_at:null};
+  await expect(rules(client,["set"],{from:peer,target:"hook"},async()=>{
+    friend.owner_link={...friend.owner_link!,id:"f".repeat(32)};
+    return "";
+  })).rejects.toThrow(/授权已变化/);
+  expect(book.read()).toEqual([]);
+  await rules(client,["set"],{from:peer,target:"codex"},async()=>"");
+  vi.mocked(client.listFriends).mockRejectedValue(new Error("offline"));
+  await rules(client,["disable"],{from:peer},async()=>"");
+  expect(book.read()[0]?.enabled).toBe(false);
+  await rules(client,["remove"],{from:peer},async()=>"");
+  expect(book.read()).toEqual([]);
+});
+
+it("never restores the default handler from an empty or malformed rule file",({onTestFinished})=>{
+  const {dir,cfg,policy}=setup(onTestFinished);
+  const path=join(dir,"automation-rules.json");
+  const book=new RuleBook(dir,{...policy,from:peer},cfg);
+  expect(book.read()).toMatchObject([{from:peer,target:"xiaok"}]);
+  for(const raw of ["","null","[]","{}","false",'{"revision":1}','{"revision":"","rules":[]}','{"revision":"old","rules":[]}']){
+    writeFileSync(path,raw);
+    expect(()=>book.read(),raw).toThrow("invalid_automation_rules");
+  }
+});
+
+it.each(["show","prompt","result"] as const)("does not publish private pairing data after changing account during %s",async(when)=>{
+  const {store,client,cfg}=setup(onTestFinished);
+  await client.initKeyPair();
+  const out=vi.spyOn(console,"log").mockImplementation(()=>{});
+  const confirm=vi.fn(async()=>"");
+  const changed=()=>store.saveConfig({...cfg,deviceId:"other"});
+  const post=vi.spyOn(client,"signedFetch").mockImplementation(async()=>{
+    changed();
+    return Response.json({id:linkID,status:"pending",code:pairCode,expires_at:Date.now()+600000});
+  });
+  if(when!=="result"){
+    const data=await client.listFriends();
+    vi.mocked(client.listFriends).mockImplementationOnce(async()=>{changed();return data});
+  }
+  try{
+    await expect(owner(client,when==="show"?["list"]:["request","alice"],{},confirm))
+      .rejects.toThrow(/enrollment_changed|账号已变化/);
+    expect(out).not.toHaveBeenCalled();
+    expect(confirm).toHaveBeenCalledTimes(when==="result"?1:0);
+    expect(post).toHaveBeenCalledTimes(when==="result"?1:0);
+  }finally{out.mockRestore()}
+});
+it.each(["identity","mutable","status"] as const)("binds a signed permission reply to its original request (%s)", async(mode)=>{
+  const {store,client,cfg}=setup(onTestFinished);
+  await client.initKeyPair();
+  const initial={action:"accept" as const,id:linkID};
+  const send=vi.spyOn(client,"signedFetch").mockImplementation(async()=>{
+    if(mode==="identity")store.saveConfig({...cfg,deviceId:"other"});
+    if(mode==="mutable")initial.id="b".repeat(32);
+    return Response.json({id:initial.id,status:"accepted"},{status:mode==="status"?202:200});
+  });
+  await expect(client.changePermission(initial)).rejects.toThrow(/enrollment_changed|invalid_permission_receipt/);
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("exposes only the public contact schema in both MCP tools and resources",async({onTestFinished})=>{
+  const {store,inspect,directory,friend,addr,data}=await assistantFixture(onTestFinished);
+  const hidden="private-extension";
+  Object.assign(directory,{enrolled:false,relay_url:hidden,help:hidden,
+    desktop_assistant:{address:hidden},address:hidden,routes:[{address:hidden}],groups:[{name:hidden}]});
+  Object.assign(friend,{reason:hidden,assistant:hidden,granted_tier:"L3",collab_count:3,
+    turn_brake:{turn_limit:6,paused:true,paused_threads:["thread-a"],window_turns:1,
+      window_cap:8,window_minutes:15,notified_at:null,other:hidden},
+    permission_requests:[{id:"req",status:"pending",reason:hidden,comment:hidden,tier:"L2",expires_at:80}],
+    bilateral_requests:[{id:"request",status:"withdrawn",reason:hidden,memo:hidden,return_tier:"L2"}]});
+  Object.assign(friend.owner_link!,{reason:hidden});
+  Object.assign(friend.peer_exposed_agents![0]!,{alias:hidden,prompt:hidden});
+  const tool=data(await inspect());
+  const result=await handleMcpRequest({jsonrpc:"2.0",method:"resources/read",params:{uri:"aimp://contacts"},id:1},store);
+  expect(result.error).toBeUndefined();
+  const resource=JSON.parse((result.result as {contents:{text:string}[]}).contents[0]!.text);
+  for(const view of [tool,resource]){
+    expect(JSON.stringify(view)).not.toContain(hidden);
+    expect(view.address).toBe(self);
+    expect(view.friends).toHaveLength(1);
+    expect(view.friends[0]).toMatchObject({
+      handle:"alice",since:friend.since,collab_count:3,granted_tier:"L3",
+      owner_link:{id:linkID,status:"active",requester:"alice",expires_at:null},
+      turn_brake:{turn_limit:6,paused_threads:["thread-a"],notified_at:null},
+      permission_requests:[{id:"req",tier:"L2",status:"pending",expires_at:80}],
+      bilateral_requests:[{id:"request",status:"withdrawn",return_tier:"L2"}],
+    });
+    expect(view.friends[0].peer_exposed_agents[1]).toMatchObject({address:addr,tier:"L3"});
+  }
+  expect(tool.enrolled).toBe(true);
+  expect(tool.desktop_assistant.address).toBe(addr);
+  expect(resource).not.toHaveProperty("desktop_assistant");
+  expect(resource).not.toHaveProperty("groups");
+  expect(resource).not.toHaveProperty("enrolled");
+  expect(resource.friends).toEqual(tool.friends);
+});
+
+it.each(["owner","permission"] as const)("rejects a %s proof naming a different web account",async kind=>{
+  const {client}=setup(onTestFinished);
+  await client.initKeyPair();
+  vi.spyOn(client,"signedFetch").mockResolvedValue(Response.json(kind==="owner"?
+    {status:"pending",id:linkID,code:pairCode,expires_at:Date.now()+120000}:
+    {status:"accepted",id:linkID},{headers:{"X-AIMP-Account":"alice"}}));
+  const log=vi.spyOn(console,"log").mockImplementation(()=>{});
+  try{
+    if(kind==="owner")await expect(owner(client,["request","alice"],{},async()=>"" )).rejects.toThrow(/无法确认关联结果/);
+    else await expect(client.changePermission({action:"accept",id:linkID})).rejects.toThrow(/invalid_permission_receipt/);
+    expect(log).not.toHaveBeenCalled();
+  }finally{log.mockRestore();}
+});
+
+it("does not sign invalid, indeterminate or accessor-backed permission input from the SDK",async()=>{
+  const {client}=setup(onTestFinished);
+  await client.initKeyPair();
+  const post=vi.spyOn(client,"signedFetch").mockResolvedValue(Response.json({id:linkID,status:"accepted"}));
+  const read=vi.fn(()=>linkID);
+  for(const input of [{action:"accept",id:"not-an-id"},{action:"accept",id:linkID,other:true},
+    {action:"request_both",agent:"desk",peer:"alice",return_agent:"other",outbound_tier:"L1",return_tier:"L1",tier:"L2",reason:"sample"},
+    {action:"accept",get id(){return read()}}]){
+    await expect(client.changePermission(input as Parameters<AimpBridgeClient["changePermission"]>[0]))
+      .rejects.toThrow("invalid_permission_request");
+  }
+  expect(post).not.toHaveBeenCalled();
+  expect(read).not.toHaveBeenCalled();
+});
+
+it("does not disclose a new pairing code or approve a pending request that expired at the prompt",async()=>{
+  const {client,friend}=setup(onTestFinished);
+  await client.initKeyPair();
+  const now=Date.now();
+  friend.owner_link={id:linkID,status:"pending",requester:"alice",expires_at:now+60000};
+  const post=vi.spyOn(client,"signedFetch").mockResolvedValue(Response.json({id:linkID,status:"active"}));
+  const clock=vi.spyOn(Date,"now").mockReturnValue(now);
+  try{
+    await expect(owner(client,["accept",linkID],{},async()=>{
+      clock.mockReturnValue(now+60000);
+      return pairCode;
+    })).rejects.toThrow(/当前账号无法执行此关联操作/);
+    expect(post).not.toHaveBeenCalled();
+  }finally{clock.mockRestore();}
+});
+
+it("never copies an arbitrary Relay string into a local consent error",async()=>{
+  const {client}=setup(onTestFinished);
+  await client.initKeyPair();
+  const error=()=>Response.json({error:"private_account_info"},{status:409});
+  vi.spyOn(client,"signedFetch").mockImplementation(async()=>error());
+  await expect(client.changePermission({action:"accept",id:linkID})).rejects.toThrow("invalid_permission_receipt");
+  await expect(owner(client,["request","alice"],{},async()=>"")).rejects.toThrow("owner_link_failed HTTP 409");
+});
+
+it("keeps subscriber, socket and storage values out of MCP replies and operational logs",async()=>{
+  const {store,client}=setup(onTestFinished);
+  await client.initKeyPair();
+  const privateText="file:///private/test-key?cookie=private";
+  const throwStorage=vi.spyOn(store,"loadInbox").mockImplementation(()=>{throw new Error(privateText);});
+  try{
+    for(const req of [
+      {method:"resources/read",params:{uri:"aimp://inbox"}},
+      {method:"tools/call",params:{name:"aimp_inbox",arguments:{}}},
+    ]){
+      const res=await handleMcpRequest({jsonrpc:"2.0",id:1,...req},store);
+      expect(res.error?.code).toBe(-32000);
+      expect(JSON.stringify(res)).not.toContain(privateText);
+    }
+  }finally{throwStorage.mockRestore();}
+  const runtime={wsConnected:false,lastWsError:privateText,eventBus:new AimpEventBus(),subscribedResources:new Set<string>()};
+  const res=await handleMcpRequest({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"aimp_status",arguments:{}}},store,runtime);
+  expect(res.result).toBeTruthy();
+  expect(JSON.stringify(res)).not.toContain(privateText);
+});
+
+it("returns a bounded public diagnostic for unavailable contacts and ambiguous sends",async()=>{
+  const {store,client}=setup(onTestFinished);
+  await client.initKeyPair();
+  const secret="private_user_diagnostic";
+  const call=(name:string,args:Record<string,unknown>)=>handleMcpRequest({jsonrpc:"2.0",id:1,method:"tools/call",params:{name,arguments:args}},store);
+  const mocked=vi.spyOn(AimpBridgeClient.prototype,"signedFetch").mockRejectedValue(new Error(secret));
+  try{
+    const contacts=await call("aimp_list_contacts",{});
+    expect(contacts.error).toEqual({code:-32000,message:"contact_directory_unavailable"});
+    const sent=await call("aimp_send",{to:peer,body:"ordinary message"});
+    expect(sent.error?.code).toEqual(-32000);
+    expect(sent.error?.message).not.toContain(secret);
+    expect(JSON.stringify(await call("aimp_send",{to:peer,body:"ordinary message",act:secret}))).not.toContain(secret);
+    expect(JSON.stringify(await call(secret,{}))).not.toContain(secret);
+    expect(JSON.stringify(await handleMcpRequest({jsonrpc:"2.0",id:2,method:secret},store))).not.toContain(secret);
+  }finally{mocked.mockRestore();}
+});
+
+it("returns the exact reply reference refusal before submission and hides arbitrary suffixes",async()=>{
+  const {diagnostic}=await import("../src/diagnostics.ts");
+  expect(diagnostic("send",new Error("invalid_reply_reference: local transcript"))).toEqual({
+    code:-32602,message:"invalid_reply_reference",
+  });
+  expect(diagnostic("send",new Error("private transcript"))).toEqual({
+    code:-32000,message:"send_unconfirmed_check_status_do_not_resend",
+  });
 });

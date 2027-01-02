@@ -1,0 +1,253 @@
+namespace aimp
+
+priv fn desktop_binding(app:str,request:str,reply:str,foreground:bool) -> str needs { Platform, std.sys.Env, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    ensure(aimp_wire_id(1,request)==1 && reply.starts_with("msg_") && reply.len()>=16 && reply.len()<=104 &&
+        wire_id(reply),"desktop_reference_required")?
+    let binding=obj(["app",q(app),"anchors",arr([q(sha(q(request))),q(sha(q(reply)))]),"foreground",if foreground {"true"} else {""}])
+    let host=host_application(app)?
+    bind_window(mut host,binding) catch {
+        BridgeFault.Issue {why} => {driver_end(host);fail .Issue {why}}
+    }
+    driver_end(host)
+    binding
+}
+
+priv fn bind_window(mut host:Window,binding:str) needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    window_check(mut host)?
+    let frame=host_capture(host)?
+    desktop_window(host,frame,binding)?
+    ensure(desktop_proof(frame.rows,binding)==2,"desktop_chat_changed")?
+    let _=desktop_editor(frame.rows,binding)?
+}
+
+priv struct HistoryPane {
+    pin:str,token:str
+}
+
+priv fn work_pane(rows:Vec<Ax>) -> HistoryPane {
+    let absent=HistoryPane {pin:"",token:""}
+    if rows.is_empty() || rows[0].role!="AXWindow" {return absent}
+    let area=ax_first(rows,"AXWebArea","WorkBuddy")
+    if area.number==NO_SLOT {return absent}
+    let w=rows[0].box
+    let f=ax_first(rows,"AXTextArea").box
+    let split:u32=0
+    let x=0.0
+    for r in rows {
+        if r.role=="AXSplitter" && r.parent==area.number {split+=1;x=r.box.x}
+    }
+    let heads:u32=0
+    let title=""
+    let header_box=""
+    for r in rows {
+        let b=r.box
+        if r.role=="AXStaticText" && r.parent==area.number && b.x>x && b.h>=12.0 && b.y>=w.y && b.y+b.h<=w.y+60.0 && !js_trim(r.text).is_empty() {
+            heads+=1
+            title=r.text.clone()
+            header_box="${b.x},${b.y},${b.w},${b.h}"
+        }
+    }
+    if title.is_empty() {return absent}
+    let buttons:u32=0
+    let item=NO_SLOT
+    for r in rows {
+        if r.role=="AXButton" && r.parent==area.number && r.enabled && r.box.w>0.0 && r.box.x<x && r.box.x+r.box.w<=x && r.label.starts_with("$title ") {
+            item=r.number
+            buttons+=1
+        }
+    }
+    if item==NO_SLOT {return absent}
+    let matches:u32=0
+    let token=""
+    let score=100000000.0
+    let start=w.y+88.0
+    let end=f.y-24.0
+    let mid=(start+end)/2.0
+    for r in rows {
+        if r.role!="AXStaticText" {continue}
+        if r.parent==item && r.text==title {matches+=1}
+        let b=r.box
+        if !r.token.is_empty() && b.w>=32.0 && b.h>=10.0 && b.x>=f.x && b.x+b.w<=f.x+f.w && b.y>start && b.y+b.h<end {
+            let delta=if b.y>=mid {b.y-mid} else {mid-b.y}
+            if delta<score {score=delta;token=r.token.clone()}
+        }
+    }
+    if aimp_desktop_pane(ax_count(rows,"AXWebArea","WorkBuddy"),split,heads,utf16_size(title),buttons,matches,
+        x,f.x,f.y,f.w,f.h,w.x,w.y,w.w,w.h)!=1 {return absent}
+    let pin=sha(arr([q(title),q("${w.x},${w.y},${w.w},${w.h},$x"),q(header_box),q("${f.x},${f.w}")]))
+    HistoryPane {pin,token}
+}
+
+priv fn prior_notices(r:Receiver,e:str,rule:str,rows:Vec<Ax>,ticket:str) -> bool needs { Platform } fails { BridgeFault } {
+    let scope=hook_scope(r.s,rule)?
+    let sender=j(e,"from")
+    hook_open(r.s.dir)?
+    let found=query("SELECT n.ticket,n.id,h.proof FROM desktop_notices n JOIN hook_events h ON n.id=h.id AND n.scope=h.scope WHERE n.scope=? AND n.app='workbuddy' AND n.sender=? AND n.id<>? AND n.state='visible' AND h.state='closed' AND h.queued<=h.taken AND h.taken<=h.answered AND h.answered<h.deadline ORDER BY n.updated DESC,n.id DESC LIMIT 2",
+        [scope,sender.clone(),service_key(e)],3)?
+    commit()?
+    if found.len()!=2 {return false}
+    let messages=journal(r.s.dir)?
+    let composer=ax_first(rows,"AXTextArea").number
+    let web=ax_first(rows,"AXWebArea","WorkBuddy").number
+    let results:Vec<u32>=[]
+    let indices:Vec<u64>=[]
+    let tag=profile_tag(r.s.cfg)
+    for i in 0..2 {
+        let prior=found[1-i]
+        if prior[0]==ticket || aimp_hook_ticket(prior[0])!=1 {return false}
+        let matches:u32=0
+        for msg in messages {
+            let letter=raw(msg,"outer")
+            if visible(msg,r.s.cfg,tag) && j(letter,"from")==sender && j(letter,"to")==r.s.address &&
+                j(letter,"sender_key_id")==j(e,"sender_key_id") && service_key(letter)==prior[1] && hook_proof(letter)==prior[2] {matches+=1}
+        }
+        if matches!=1 {return false}
+        let notice=desktop_notice(prior[0])?
+        let count:u32=0
+        let parent=NO_SLOT
+        let index=NO_SLOT
+        for row in rows {
+            if row.role=="AXStaticText" && row.text==notice {count+=1;index=row.number;parent=row.parent}
+        }
+        results.push(aimp_host_row(count,bit(parent==web && web!=NO_SLOT),bit(index!=NO_SLOT && composer!=NO_SLOT),index.to_f64(),composer.to_f64()))
+        indices.push(index)
+    }
+    aimp_desktop_prior(2,if found[0][0]==found[1][0] {1} else {2},1,1,results[0],results[1],bit(indices[0]<indices[1]))==1
+}
+
+priv fn desk_active(r:Receiver,e:str,rule:str) -> bool needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    if !live_rule(r,e,rule) {return false}
+    let scope=hook_scope(r.s,rule)?
+    scalar("SELECT 1 FROM hook_events WHERE id=? AND scope=? AND state='queued' AND proof=? AND deadline>?",
+        [service_key(e),scope,hook_proof(e),"${now()}"])?=="1"
+}
+
+priv fn desk_reserve(r:Receiver,e:str,rule:str,ticket:str) -> bool needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    hook_open(r.s.dir)?
+    if !desk_active(r,e,rule)? {commit()?;return false}
+    execute("INSERT OR IGNORE INTO desktop_notices(id,ticket,scope,app,sender,state,updated) VALUES (?,?,?,?,?,'reserved',?)",
+        [service_key(e),ticket.clone(),hook_scope(r.s,rule)?,j(raw(rule,"desktop"),"app"),j(e,"from"),"${now()}"])?
+    let ok=Platform.changes()==1
+    commit()?
+    ok
+}
+
+priv fn desk_move(r:Receiver,e:str,rule:str,ticket:str,prior:str,next:str) -> bool needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    hook_open(r.s.dir)?
+    if next=="committed" && !desk_active(r,e,rule)? {commit()?;return false}
+    execute("UPDATE desktop_notices SET state=?,updated=? WHERE id=? AND scope=? AND ticket=? AND state=?",
+        [next.clone(),"${now()}",service_key(e),hook_scope(r.s,rule)?,ticket.clone(),prior.clone()])?
+    let updated=Platform.changes()==1
+    commit()?
+    updated
+}
+
+priv fn desk_read(r:Receiver,e:str,rule:str,mut host:Window,measure:bool) -> AxFrame needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    ensure(service_allowed(r,e,rule)?,"desktop_grant_changed")?
+    hook_open(r.s.dir)?
+    let active=desk_active(r,e,rule)?
+    commit()?
+    ensure(active,"desktop_grant_changed")?
+    window_check(mut host)?
+    let frame=host_capture(host,measure)?
+    desktop_window(host,frame,raw(rule,"desktop"))?
+    frame
+}
+
+priv fn seek_editor(r:Receiver,e:str,rule:str,mut host:Window,pin:str,mut frame:AxFrame,expected:str,mut finished:u64) needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let binding=raw(rule,"desktop")
+    let profile=txt_desktop_profile(4096)
+    for i in 0..64 {
+        let view=work_pane(frame.rows)
+        let _=desktop_editor(frame.rows,binding,expected,!expected.is_empty())?
+        let draft=expected.is_empty() || ax_first(frame.rows,"AXTextArea").value==expected
+        let mode=aimp_desktop_seek(bit(view.pin==pin && !pin.is_empty()),bit(draft),desktop_proof(frame.rows,binding),bit(!view.token.is_empty()),i.to_u32())
+        if mode==2 {return}
+        ensure(mode!=4,"desktop_unconfirmed_draft")?
+        ensure(mode==3 && !view.token.is_empty(),"desktop_chat_changed")?
+        ensure(console_idle(finished),"desktop_console_busy")?
+        ensure(live_rule(r,e,rule),"desktop_grant_changed")?
+        let act=obj(["scroll",obj(["element_token",q(view.token),"direction",q("up"),"amount",raw(profile,"scroll")])])
+        let _=host_gesture(host,[act],true)?
+        finished=std.sys.Clock.now()
+        std.time.sleep(std.time.millis(num(profile,"waitHistory").to_i64()))
+        frame=desk_read(r,e,rule,mut host,expected.is_empty())?
+    }
+    fail .Issue {why:"desktop_chat_changed"}
+}
+
+// Once committed, even a driver timeout cannot cause a second submission.
+priv fn desk_notify(r:Receiver,e:str,rule:str,ticket:str,mut host:Window,mut committed:bool) needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let binding=raw(rule,"desktop")
+    let fg=raw(binding,"foreground")=="true"
+    let direct=host.app=="grokbot"
+    let message=desktop_notice(ticket)?
+    let initial=desk_read(r,e,rule,mut host,!direct)?
+    let profile=txt_desktop_profile(4096)
+    let pin=if fg && host.app=="workbuddy" {work_pane(initial.rows).pin} else {""}
+    let proof=desktop_proof(initial.rows,binding)
+    let scrolled:u64=0
+    if proof==1 && !pin.is_empty() {
+        ensure(prior_notices(r,e,rule,initial.rows,ticket)?,"desktop_chat_changed")?
+        unique_ticket(initial.rows,ticket,false)?
+        seek_editor(r,e,rule,mut host,pin,mut initial,"",mut scrolled)?
+    }
+    ensure(desktop_proof(initial.rows,binding)==2,"desktop_chat_changed")?
+    let token=desktop_editor(initial.rows,binding)?
+    unique_ticket(initial.rows,ticket,false)?
+    let edit=editor_gesture(initial,token,message,binding)?
+    if fg {ensure(console_idle(scrolled),"desktop_console_busy")?}
+    ensure(live_rule(r,e,rule),"desktop_grant_changed")?
+    let _=host_gesture(host,edit,fg && !direct)?
+    let finished=std.sys.Clock.now()
+    let last=finished
+    std.time.sleep(std.time.millis(num(profile,"waitEdit").to_i64()))
+    let next=desk_read(r,e,rule,mut host,false)?
+    if !pin.is_empty() {seek_editor(r,e,rule,mut host,pin,mut next,message,mut last)?}
+    ensure(desktop_proof(next.rows,binding)==2,"desktop_chat_changed")?
+    let button=desktop_editor(next.rows,binding,message,true)?
+    unique_ticket(next.rows,ticket,true)?
+    if last!=finished {ensure(console_idle(last),"desktop_console_busy")?}
+    ensure(live_rule(r,e,rule) && desk_move(r,e,rule,ticket,"reserved","committed")?,"desktop_grant_changed")?
+    committed=true
+    let _=host_gesture(host,[obj(["click",obj(["element_token",q(button)])])])?
+    std.time.sleep(std.time.millis(num(profile,"waitSubmit").to_i64()))
+    let after=host_capture(host)?
+    desktop_window(host,after,binding,true)?
+    ensure(desktop_proof(after.rows,binding,ticket)==3,"desktop_unconfirmed")?
+    ensure(desk_move(r,e,rule,ticket,"committed","visible")?,"desktop_unconfirmed")?
+}
+
+priv fn desk_attempt(r:Receiver,e:str,rule:str,ticket:str,mut committed:bool) needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let host=host_application(j(raw(rule,"desktop"),"app"))?
+    desk_notify(r,e,rule,ticket,mut host,mut committed) catch {
+        BridgeFault.Issue {why} => {driver_end(host);fail .Issue {why}}
+    }
+    driver_end(host)
+}
+
+priv fn offer_desktop(r:Receiver,e:str,rule:str) needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let binding=raw(rule,"desktop")
+    if binding.is_empty() || !can_reference(raw(e,"payload")) {return}
+    if raw(binding,"foreground")=="true" {
+        hook_open(r.s.dir)?
+        let possible=desk_active(r,e,rule)? && scalar("SELECT 1 FROM desktop_notices WHERE id=?",[service_key(e)])?.is_empty()
+        commit()?
+        if !possible || !console_idle() {return}
+    }
+    let ticket="d_${random_hex(12)?}"
+    if !desk_reserve(r,e,rule,ticket)? {return}
+    let committed=false
+    let issue=""
+    desk_attempt(r,e,rule,ticket,mut committed) catch {
+        BridgeFault.Issue {why} => {
+            Platform.close()
+            let known=items(raw(txt_desktop_profile(4096),"errors"))
+            issue="host_tool_unavailable"
+            for name in known {if text_of(name)==why {issue=why.clone()}}
+        }
+    }
+    let mode=if issue.is_empty() {"visible"} else if committed {"unconfirmed"} else {"blocked"}
+    if !committed {let _=desk_move(r,e,rule,ticket,"reserved","blocked")?}
+    limited_log(r.log,"desktop_$mode",obj(["id",q(service_key(e)),"app",raw(binding,"app"),"reason",maybe_text(issue)]))
+}

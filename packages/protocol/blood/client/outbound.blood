@@ -1,0 +1,72 @@
+namespace aimp
+
+// Signed task failure text is part of the legacy wire format. An identical
+// unsigned sentence is ordinary text. Never accept a model-selected code
+// outside this catalog.
+@export("aimp_task_catalog") pub fn aimp_task_catalog(mut dst: [u8]) -> u32 {
+    let out = "{\"input_rejected\":\"任务处理失败。接收端无法按本地安全规则处理这份输入。\","
+    out.push("\"timeout\":\"任务处理失败。接收端未在时限内完成本次文本任务。\",")
+    out.push("\"invalid_result\":\"任务处理失败。接收端未生成可交付的完整结果。\",")
+    out.push("\"unavailable\":\"任务处理失败。接收端未能完成处理，请核对接收端记录。\"}")
+    emit_text(out,mut dst)
+}
+
+@export("aimp_task_failure") pub fn aimp_task_failure(input: [u8], mut dst: [u8]) -> u32 {
+    let id = std.text.from_utf8_slice(input) ?? return 0
+    if id.len() <= 40 || id.len() > 128 || !id.starts_with("evt_f1_") || !wire_id(id) { return emit_text("-",mut dst) }
+    let end = id.len()-33
+    if id.byte(end) != 95 || !lower_hex(id[end+1..id.len()]) { return emit_text("-",mut dst) }
+    emit_text(id[7..end],mut dst)
+}
+
+// Flags are presence facts: request, reply, retry identity, private file,
+// inline data, explicit failure. They convey no text or secret values.
+// 1 ordinary message, 2 ordinary retry, 3 tracked request, 4 signed reply,
+// 5 failure, 6 private transfer, 7 invalid task, 8 invalid file, 9 bad reply.
+@export("aimp_outgoing") pub fn aimp_outgoing(flags: u32, verb: [u8], ref: [u8], thread: [u8], start: [u8], units: u32, peer: u32, safe: u32, fault: u32) -> u32 {
+    if flags >= 64 { return 0 }
+    let act = std.text.from_utf8_slice(verb) ?? return 0
+    if flags & 32 != 0 && (flags & 6 != 6 || act != "deliver" || fault != 1) { return 7 }
+    if flags & 8 != 0 && (act != "deliver" || flags & 16 != 0) { return 8 }
+    if flags & 3 != 0 {
+        let parent = std.text.from_utf8_slice(ref) ?? return 9
+        if peer != 1 || safe != 1 || !request_id(parent) || flags & 24 != 0 ||
+            units > 4000 || start.is_empty() || decide_text_thread(thread,start) != 1 { return 9 }
+        if flags & 1 != 0 {
+            if flags & 6 != 0 || !cli_in(act,"chat,inform,propose") { return 9 }
+            return 3
+        }
+        if !cli_in(act,"chat,inform,deliver") { return 9 }
+        if flags & 32 != 0 { return 5 }
+        return 4
+    }
+    if flags & 8 != 0 { return 6 }
+    if flags & 4 != 0 { return 2 }
+    1
+}
+
+// Forward only known public Relay errors. An arbitrary error string or a
+// complete response body can contain private address books or peer text.
+@export("aimp_client_error") pub fn aimp_client_error(http: u32, key: [u8]) -> u32 {
+    decide_client_error(http, key)
+}
+
+priv fn decide_client_error(http: u32, key: [u8]) -> u32 {
+    if http < 400 || http >= 600 || key.len() > 80 { return 0 }
+    let text = std.text.from_utf8_slice(key) ?? return 0
+    if cli_in(text,"invalid_json,duplicate_json_keys,invalid_address,invalid_recipient_address,invalid_ack_ids,invalid_request,payload_too_large,invalid_utf8,invalid_body") { return 1 }
+    if cli_in(text,"missing_device_signature_headers,timestamp_out_of_window,unknown_device,key_revoked,invalid_device_signature,http_nonce_replayed,unauthorized,account_changed") { return 1 }
+    if cli_in(text,"sender_mismatch,sender_key_mismatch,cross_user_approval_forbidden,permission_denied,permission_denied_tier_l1,permission_denied_tier_l2,permission_denied_tier_l3,friendship_required,friendship_revoked,friendship_pending_confirmation,acl_denied,turn_limit_reached") { return 1 }
+    if cli_in(text,"recipient_not_active,recipient_device_revoked,invalid_envelope,invalid_payload,invalid_nonce,invalid_idempotency_key,invalid_signature,envelope_expired,nonce_replayed,idempotency_conflict") { return 1 }
+    if cli_in(text,"payload_hash_mismatch,body_hash_mismatch,document_changed,invalid_timestamp,expires_before_sent,sent_at_too_far_in_future,sent_at_too_old") { return 1 }
+    if cli_in(text,"attachment_hash_mismatch,attachment_too_large,invalid_attachment,mailbox_full,message_not_found,rate_limited,internal_error,not_found") { return 1 }
+    0
+}
+
+// Only an authoritative refusal closes a submission. Rate limits, conflicts,
+// I/O uncertainty and crashes cannot give the caller permission to resend.
+@export("aimp_wait_rejected") pub fn aimp_wait_rejected(http: u32) -> u32 {
+    if http == 400 || http == 401 || http == 403 || http == 404 ||
+        http == 410 || http == 413 || http == 422 { return 1 }
+    0
+}

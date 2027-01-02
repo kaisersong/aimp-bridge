@@ -1,0 +1,242 @@
+namespace aimp
+
+// Reserve an identity mismatch before any recipient lookup. Relationship
+// errors take precedence over device discovery even for a real address.
+@export("aimp_direct_sender") pub fn aimp_direct_sender(address: u32, key: u32) -> u32 {
+    if address != 1 { return 1 }
+    if key != 1 { return 2 }
+    0
+}
+
+@export("aimp_direct_peer") pub fn aimp_direct_peer(found: u32, status: [u8]) -> u32 {
+    decide_direct_peer(found, status)
+}
+
+priv fn decide_direct_peer(found: u32, status: [u8]) -> u32 {
+    if found != 1 { return 1 }
+    let state = std.text.from_utf8_slice(status) ?? return 4
+    if state == "removed" { return 2 }
+    if state == "pending_inviter_confirm" { return 3 }
+    if state == "active" { return 0 }
+    4
+}
+
+// Same owner is L3. No agent grant means deny even when there is a
+// relationship. Legacy grants may inherit a valid directional tier.
+@export("aimp_direct_tier") pub fn aimp_direct_tier(own: u32, exposed: u32, grant: u32, inherited: u32) -> u32 {
+    decide_direct_tier(own, exposed, grant, inherited)
+}
+
+priv fn decide_direct_tier(own: u32, exposed: u32, grant: u32, inherited: u32) -> u32 {
+    if own == 1 { return 3 }
+    if exposed != 1 { return 0 }
+    if grant >= 1 && grant <= 3 { return grant }
+    if grant == 0 && inherited >= 1 && inherited <= 3 { return inherited }
+    0
+}
+
+@export("aimp_direct_device") pub fn aimp_direct_device(total: u32, active: u32) -> u32 {
+    decide_direct_device(total, active)
+}
+
+priv fn decide_direct_device(total: u32, active: u32) -> u32 {
+    if total == 0 { return 404 }
+    if active == 0 || active > total { return 410 }
+    200
+}
+
+// Low bit releases an outstanding turn. Bit two counts a new collaboration.
+// Higher bits are the HTTP status forwarded to the sender.
+@export("aimp_direct_effect") pub fn aimp_direct_effect(own: u32, reserved: u32, success: u32, replay: u32, error: [u8]) -> u32 {
+    let status: u32 = 200
+    let flags: u32 = 0
+    if success != 1 {
+        let code = std.text.from_utf8_slice(error) ?? ""
+        status = 400
+        if code == "rate_limited" { status = 429 }
+        if code == "mailbox_full" { status = 507 }
+        if code == "nonce_replayed" || code == "idempotency_conflict" { status = 409 }
+    }
+    if success != 1 || replay != 0 {
+        if reserved == 1 { flags = 1 }
+    } else if own == 0 { flags = 2 }
+    status * 4 + flags
+}
+
+@export("aimp_direct_read") pub fn aimp_direct_read(mailbox: u32, sender: u32) -> u32 {
+    if mailbox == 1 || sender == 1 { return 1 }
+    0
+}
+
+// Consume the signed bytes before the JSON adapter materializes the ids.
+// 0 syntax/ambiguous, 1 valid, 2 invalid shape or limit.
+@export("aimp_ack_ids") pub fn aimp_ack_ids(input: [u8], limit: u32) -> u32 {
+    let doc = std.json.Doc.parse_bytes_with(input, std.json.ParseOptions {
+        max_depth: 32, surrogates: .Reject
+    }) ?? return 0
+    if !unique(doc.root()) { return 0 }
+    if !doc.root().is_object() { return 2 }
+    let ids = doc.root().get("ids") ?? return 2
+    if !ids.is_array() { return 2 }
+    let count: u32 = 0
+    let it = ids.elems()
+    loop {
+        let .Some(v) = it.next(ids) else { break }
+        count += 1
+        if count > limit { return 2 }
+        let value = v.as_str() ?? return 2
+        if value.is_empty() || utf16_size(value) > 128 { return 2 }
+    }
+    1
+}
+
+@export("aimp_mail_id") pub fn aimp_mail_id(input: [u8]) -> u32 {
+    mail_id(std.text.from_utf8_slice(input) ?? return 0)
+}
+
+priv fn mail_id(id: str) -> u32 {
+    if !id.starts_with("msg_") || id.len() < 7 || id.len() > 128 { return 0 }
+    let suffix: u64 = 0
+    for i in 4..id.len() {
+        let c = id.byte(i)
+        if c >= 48 && c <= 57 { continue }
+        if suffix == 0 && i > 4 && c == 95 { suffix = i + 1; continue }
+        if suffix == 0 || c < 97 || c > 122 { return 0 }
+    }
+    if suffix > 0 && suffix < id.len() { return 1 }
+    0
+}
+
+// A reconfirm hint alone is never authority to ACK. Only the exact stored
+// signed envelope binding to the current account and pin may be verified.
+@export("aimp_reconfirm") pub fn aimp_reconfirm(blocked: u32, requested: u32, local: u32, id: u32, sender: u32, recipient: u32, key: u32) -> u32 {
+    if blocked == 0 && requested == 1 && local == 1 && id == 1 &&
+        sender == 1 && recipient == 1 && key == 1 { return 1 }
+    0
+}
+
+@export("aimp_match_reply") pub fn aimp_match_reply(sender: u32, recipient: u32, key: u32, request: u32, thread: u32, question: u32, answer: u32, id: u32, sent: f64, created: f64, expires: f64) -> u32 {
+    if sender == 1 && recipient == 1 && key == 1 && request == 1 && thread == 1 &&
+        id == 1 && decide_response(question,answer) == 1 &&
+        sent >= created - 60000.0 && sent < expires { return 1 }
+    0
+}
+
+// Reconciliation is read-only. A silent timeout permits just one lookup.
+// A matched answer never substitutes for the delivery observation.
+@export("aimp_check_receipt") pub fn aimp_check_receipt(id: u32, delivery: [u8], matched: u32, state: [u8], reason: [u8]) -> u32 {
+    if id != 1 { return 0 }
+    let observation = std.text.from_utf8_slice(delivery) ?? return 0
+    if observation == "delivered" || observation == "expired" { return 0 }
+    let phase = std.text.from_utf8_slice(state) ?? return 0
+    let why = std.text.from_utf8_slice(reason) ?? return 0
+    if matched == 1 { return 2 }
+    if phase == "pending" || (phase == "closed" && why == "expired") { return 1 }
+    0
+}
+
+@export("aimp_receipt_pause") pub fn aimp_receipt_pause(plan: u32, status: [u8], attempt: u32) -> u32 {
+    if plan != 2 || (std.text.from_utf8_slice(status) ?? "") != "waiting" { return 0 }
+    if attempt == 0 { return 200 }
+    if attempt == 1 { return 500 }
+    if attempt == 2 { return 1000 }
+    0
+}
+
+@export("aimp_receipt_binding") pub fn aimp_receipt_binding(id: u32, sender: u32, address: u32, matched: u32, status: u32) -> u32 {
+    if id == 1 && sender == 1 && (address == 0 || matched == 1) && status >= 1 && status <= 4 { return 1 }
+    0
+}
+
+// Public result projections. Status 202 describes a committed submission,
+// never an inbox ACK. The recipient evidence is a separate status column.
+@export("aimp_direct_api") pub fn aimp_direct_api(mut dst: [u8]) -> u32 {
+    let out = "{\"accepted\":202,\"statuses\":[null,\"waiting\",\"delivered\",\"held_for_review\",\"expired\"],"
+    out.push("\"sender\":[null,\"sender_mismatch\",\"sender_key_mismatch\"],")
+    out.push("\"peer\":[null,{\"error\":\"friendship_required\",\"code\":\"acl_denied\"},")
+    out.push("{\"error\":\"acl_denied\",\"detail\":\"friendship_revoked\"},")
+    out.push("{\"error\":\"friendship_pending_confirmation\",\"code\":\"acl_denied\"},")
+    out.push("{\"error\":\"acl_denied\",\"detail\":\"friendship_required\"}],")
+    out.push("\"device\":{\"404\":{\"error\":\"recipient_not_active\",\"detail\":\"No registered device for recipient address\"},")
+    out.push("\"410\":{\"error\":\"recipient_device_revoked\",\"detail\":\"Recipient address has no active device\"}},")
+    out.push("\"missing\":[\"invalid_envelope\",null,\"invalid_payload\",\"invalid_nonce\",\"invalid_idempotency_key\",\"invalid_signature\"],")
+    out.push("\"ack\":[\"invalid_json\",null,\"invalid_ack_ids\"],")
+    out.push("\"socketQuery\":[\"token\",\"key\",\"api_key\",\"sig\",\"signature\",\"auth\",\"secret\"]}")
+    emit_text(out,mut dst)
+}
+
+// These are type/length facts, never credentials or body bytes. Required
+// before accessing payload properties or binding a replay identifier in SQL.
+@export("aimp_direct_shape") pub fn aimp_direct_shape(body: u32, nonce: u32, id: u32, sig: u32) -> u32 {
+    decide_direct_shape(body, nonce, id, sig)
+}
+
+priv fn decide_direct_shape(body: u32, nonce: u32, id: u32, sig: u32) -> u32 {
+    if body != 1 { return 2 }
+    if nonce == 0 { return 3 }
+    if id == 0 { return 4 }
+    if sig == 0 { return 5 }
+    1
+}
+
+@export("aimp_direct_limit") pub fn aimp_direct_limit(kind: u32, size: u32, query: u32) -> u32 {
+    if kind == 0 && size <= envelope_limit() { return 1 }
+    if kind == 1 && size <= 1048576 { return 1 }
+    if kind == 2 && size <= 2048 && query == 0 { return 1 }
+    0
+}
+
+@export("aimp_direct_failure") pub fn aimp_direct_failure(raw: [u8]) -> u32 {
+    let reason = std.text.from_utf8_slice(raw) ?? return 0
+    if reason.starts_with("payload_too_large") { return 1 }
+    if reason == "envelope_expired" { return 2 }
+    0
+}
+
+// Select the direction based on the authenticated owner. Never fall back to
+// the other direction if the two persisted endpoints don't match the caller.
+@export("aimp_sender_grant") pub fn aimp_sender_grant(first: u32, second: u32, a: u32, b: u32) -> u32 {
+    decide_sender_grant(first, second, a, b)
+}
+
+priv fn decide_sender_grant(first: u32, second: u32, a: u32, b: u32) -> u32 {
+    if first > 1 || second > 1 || first == second { return 0 }
+    let grant = if first == 1 { a } else { b }
+    if grant > 3 { return 0 }
+    if grant == 0 { return 1 }
+    grant
+}
+
+// 1 poll the local mailbox, 2 query the relationship, 3 consume the
+// authenticated nonce and deny the cross-owner poll.
+@export("aimp_pending_peer") pub fn aimp_pending_peer(present: u32, own: u32, checked: u32, status: [u8]) -> u32 {
+    if present == 0 || own == 1 { return 1 }
+    if checked == 0 { return 2 }
+    if (std.text.from_utf8_slice(status) ?? "") == "active" { return 1 }
+    3
+}
+
+// The caller supplies a single snapshot of the pair and effective exposure.
+// 1..3 = effective level, 11..14 = friendship refusal, 0 = private or corrupt.
+// Explicit malformed grants cannot silently inherit a broader friendship tier.
+@export("aimp_direct_admission") pub fn aimp_direct_admission(own: u32, found: u32, status: [u8], first: u32, second: u32, granted: u32, level: u32, a: u32, b: u32) -> u32 {
+    if own == 1 { return decide_direct_tier(1,0,0,0) }
+    if own != 0 { return 0 }
+    let peer = decide_direct_peer(found,status)
+    if peer != 0 { return 10 + peer }
+    let inherited = decide_sender_grant(first,second,a,b)
+    if inherited == 0 || granted != 1 || level == 0 { return 0 }
+    decide_direct_tier(0,1,level,inherited)
+}
+
+@export("aimp_direct_devices") pub fn aimp_direct_devices(sender: u32, total: u32, active: u32) -> u32 {
+    if sender != 1 { return 403 }
+    decide_direct_device(total,active)
+}
+
+// Grant expiry is checked before interpreting a duplicate. A previous
+// reservation never supplies authority for a new request.
+@export("aimp_authorized_turn") pub fn aimp_authorized_turn(valid: u32, inserted: u32, duplicate: u32, consecutive: u32, limit: u32) -> u32 {
+    if valid != 1 { return 5 }
+    decide_turn_result(inserted,duplicate,consecutive,limit)
+}

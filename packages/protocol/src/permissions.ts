@@ -1,4 +1,6 @@
-import { bloodPermission } from "./blood.generated.ts";
+import { bloodNumber, bloodReal } from "./network-core.ts";
+import vocabulary from "./vocabulary.generated.json" with {type:"json"};
+import { documentCodes, materialOutcomes, permissionOutcomes } from "./outcomes.generated.ts";
 import {
   MAX_ENVELOPE_BYTES,
   PERMISSION_TIER_NAMES,
@@ -12,16 +14,16 @@ import {
 } from "./types.ts";
 import { base64ToBytes, sha256Hex, timingSafeEqualStrings } from "./crypto.ts";
 
-const DISCUSSION_ACTS = new Set<string>(["chat", "inform", "clarify", "progress"]);
-const PROPOSAL_ACTS = new Set<string>(["propose", "counter", "deliver", "review"]);
+// Only aliases enumerated by the compiled Blood module are specialized.
+// Unknown words are checked by the live classifier and never retained.
+const tiers = new Map(Object.entries(vocabulary.tier));
+const acts = new Map(Object.entries(vocabulary.speech));
 
 export function normalizePermissionTier(input: unknown): PermissionTier | null {
   if (typeof input !== "string") return null;
   const norm = input.normalize("NFKC").trim().toLowerCase();
-  if (norm === "l1" || norm === "read_only_qa") return "L1";
-  if (norm === "l2" || norm === "collaborative_proposal") return "L2";
-  if (norm === "l3" || norm === "approval_gated_exec") return "L3";
-  return null;
+  if (norm.length > 32) return null;
+  return ([null,"L1","L2","L3"] as const)[tiers.get(norm) ?? bloodNumber("tier",norm)] ?? null;
 }
 
 export function permissionTierName(tier: PermissionTier): PermissionTierName {
@@ -34,19 +36,22 @@ export function normalizeSpeechAct(act: SpeechAct | string): string {
 
 export function classifySpeechAct(act: SpeechAct | string): MessageIntentCategory {
   const norm = normalizeSpeechAct(act);
-  if (norm === "approve") return "forbidden_approval";
-  if (DISCUSSION_ACTS.has(norm)) return "discussion";
-  if (PROPOSAL_ACTS.has(norm)) return "proposal";
-  return "execution_intent";
+  const categories = ["discussion","proposal","execution_intent","forbidden_approval"] as const;
+  // Unknown acts retain the most conservative classification.
+  const code = acts.get(norm) ?? bloodNumber("speech",norm.length <= 32 ? norm : "");
+  return categories[code-1] ?? "execution_intent";
 }
 
 function hasForgedApprovalDomain(payload: Record<string, unknown> | undefined): boolean {
   if (!payload || typeof payload !== "object") return false;
-  for (const key of ["domain", "aimp_domain", "approval_domain"]) {
+  for (const key of documentCodes.domains) {
     if (key in payload && payload[key] !== undefined && payload[key] !== null) {
       const val = payload[key];
-      const serialized = typeof val === "string" ? val : JSON.stringify(val);
-      if (serialized.normalize("NFKC").toLowerCase().includes("approval")) {
+      let serialized:string;
+      try { serialized=typeof val==="string"?val:JSON.stringify(val); } catch { return true; }
+      if(typeof serialized!=="string") return true;
+      const normalized = serialized.normalize("NFKC").toLowerCase();
+      if (normalized.length > MAX_ENVELOPE_BYTES || bloodNumber("forged_domain",normalized) !== 0) {
         return true;
       }
     }
@@ -80,97 +85,25 @@ export interface PermissionGateDecision {
  */
 export function evaluatePermissionGate(
   tier: PermissionTier,
-  inner: Pick<AimpEnvelope, "act" | "payload">,
+  inner: Pick<AimpEnvelope, "act" | "payload" | "artifacts" | "inline_attachments">,
   opts?: { isSameOwner?: boolean },
 ): PermissionGateDecision {
   const isSameOwner = opts?.isSameOwner === true;
   const category = classifySpeechAct(inner.act);
   const forgedApprovalDomain = hasForgedApprovalDomain(inner.payload);
 
-  const verdict = [
-    "invalid", "forbidden", "same", "discuss", "deny_proposal", "review",
-    "deny_execution_l1", "deny_execution_l2", "hold",
-  ][bloodPermission(
-    ["L1", "L2", "L3"].indexOf(tier) + 1,
-    ["discussion", "proposal", "execution_intent", "forbidden_approval"].indexOf(category),
-    Number(isSameOwner), Number(forgedApprovalDomain),
-  )];
-  if (verdict === "forbidden") {
-    return {
-      allowed: false,
-      category: "forbidden_approval",
-      effectiveTier: tier,
-      code: "cross_user_approval_forbidden",
-      reason: "Cross-user approval domain issuance is strictly forbidden (RL-05)",
-    };
-  }
-
-  if (verdict === "same") {
-    return {
-      allowed: true,
-      category,
-      effectiveTier: "L3",
-      requiresLocalApproval: category === "execution_intent",
-    };
-  }
-
-  if (verdict === "discuss") {
-    return {
-      allowed: true,
-      category,
-      effectiveTier: tier,
-    };
-  }
-
-  if (verdict === "deny_proposal" || verdict === "review") {
-    if (verdict === "deny_proposal") {
-      return {
-        allowed: false,
-        category,
-        effectiveTier: tier,
-        requiredTier: "L2",
-        code: "permission_denied_tier_l1",
-        reason: `Tier L1 (read_only_qa) rejects proposal act "${inner.act}"; requires L2 or higher`,
-      };
-    }
-    return {
-      allowed: true,
-      category,
-      effectiveTier: tier,
-      requiresLocalReview: true,
-    };
-  }
-
-  // execution_intent
-  if (verdict === "deny_execution_l1") {
-    return {
-      allowed: false,
-      category,
-      effectiveTier: tier,
-      requiredTier: "L3",
-      code: "permission_denied_tier_l1",
-      reason: `Tier L1 (read_only_qa) rejects execution intent "${inner.act}"; requires L3`,
-    };
-  }
-  if (verdict === "deny_execution_l2") {
-    return {
-      allowed: false,
-      category,
-      effectiveTier: tier,
-      requiredTier: "L3",
-      code: "permission_denied_tier_l2",
-      reason: `Tier L2 (collaborative_proposal) rejects execution intent "${inner.act}"; requires L3`,
-    };
-  }
-
-  if (verdict !== "hold") throw new Error("invalid_permission_facts");
-  return {
-    allowed: true,
-    category,
-    effectiveTier: "L3",
-    deliveryStatusOverride: "held_for_review",
-    requiresLocalApproval: true,
-  };
+  const level = ["L1", "L2", "L3"].indexOf(tier);
+  const intent = ["discussion", "proposal", "execution_intent", "forbidden_approval"].indexOf(category);
+  const count = (values?:unknown[]) => values === undefined ? 0 : Array.isArray(values) ? values.length : 1;
+  const table = bloodNumber("material_context", count(inner.inline_attachments), count(inner.artifacts),
+    Number(inner.payload?.aimp_file_v1 !== undefined)) ? materialOutcomes : permissionOutcomes;
+  const record = table[level]?.[intent]?.[Number(isSameOwner)]?.[Number(forgedApprovalDomain)];
+  if (!record) throw new Error("invalid_permission_facts");
+  // A copy belongs to this invocation. Interpolate the display text only
+  // after the complete authorization record has been selected.
+  const result:PermissionGateDecision = {...record};
+  if (result.reason) result.reason = result.reason.replace("{act}", () => String(inner.act));
+  return result;
 }
 
 export type InlineAttachmentValidationResult =
@@ -180,6 +113,42 @@ export type InlineAttachmentValidationResult =
       code: "payload_too_large" | "attachment_hash_mismatch" | "invalid_attachment";
       reason: string;
     };
+
+/** Shared by the sender before redaction and by both signed-wire checks.
+ * Only the host decodes bytes and hashes the final, possibly redacted data. */
+export function readInlineAttachment(value: unknown, index: number, totalBytes: number) {
+  const invalid = (reason: string) => ({ ok: false, code:"invalid_attachment", reason } as const);
+  const label = `Inline attachment[${index}]`;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return invalid(label + " must be a plain object");
+  const row = value as Record<string, unknown>;
+  const names = Object.keys(row);
+  const shape = Object.fromEntries(names.map(key => [key, typeof row[key]]));
+  const media = typeof row.media_type === "string" ? row.media_type : "";
+  let kind = 0;
+  try {
+    kind = bloodNumber("inline_form", JSON.stringify(shape), media);
+  } catch (err) {
+    if (!(err instanceof RangeError)) throw err;
+  }
+  if (kind >= 16) return invalid(`unexpected property "${names[kind-16]}" in attachment[${index}]`);
+  if (kind === 3) return invalid(label + " has invalid byte_length");
+  if (kind !== 1 && kind !== 2) return invalid(label + " requires string fields name, media_type, content_b64, sha256");
+  const attachment = value as InlineAttachment;
+  let decoded: Uint8Array<ArrayBuffer>;
+  try { decoded = base64ToBytes(attachment.content_b64); }
+  catch { return invalid(label + " has invalid base64 content"); }
+  const size = bloodNumber("inline_size", decoded.byteLength, totalBytes);
+  if (size !== 1) {
+    const subject = size === 2 ? `${label} size ${decoded.byteLength}` : `Total inline attachments size ${totalBytes + decoded.byteLength}`;
+    return { ok:false, code:"payload_too_large",
+      reason: `${subject} exceeds 256 KiB limit (${MAX_ENVELOPE_BYTES} bytes)` } as const;
+  }
+  if (attachment.byte_length !== undefined &&
+      !bloodNumber("inline_length", bloodReal(attachment.byte_length), decoded.byteLength)) {
+    return invalid(label + " byte_length does not match decoded content");
+  }
+  return { ok:true, text:kind === 2, attachment, decoded } as const;
+}
 
 /**
  * Validate inline attachments against the Phase 1 256 KiB cap and SHA-256 integrity (RL-11).
@@ -203,52 +172,14 @@ export async function validateInlineAttachments(
 
   let totalBytes = 0;
   for (let i = 0; i < attachments.length; i++) {
-    const att = attachments[i] as Partial<InlineAttachment> | null | undefined;
-    if (
-      !att ||
-      typeof att.name !== "string" ||
-      att.name.length === 0 ||
-      typeof att.media_type !== "string" ||
-      att.media_type.length === 0 ||
-      typeof att.content_b64 !== "string" ||
-      typeof att.sha256 !== "string" ||
-      !/^[0-9a-fA-F]{64}$/.test(att.sha256)
-    ) {
-      return {
-        ok: false,
-        code: "invalid_attachment",
-        reason: `Inline attachment[${i}] is malformed or missing valid 64-hex sha256`,
-      };
+    const result = readInlineAttachment(attachments[i], i, totalBytes);
+    if (!result.ok) return result;
+    const { attachment: att, decoded } = result;
+    if (!bloodNumber("inline_meta", att.name.length, att.media_type.length, att.sha256.slice(0,65))) {
+      return { ok:false, code:"invalid_attachment",
+        reason: `Inline attachment[${i}] is malformed or missing valid 64-hex sha256` };
     }
-
-    let decoded: Uint8Array<ArrayBuffer>;
-    try {
-      decoded = base64ToBytes(att.content_b64);
-    } catch {
-      return {
-        ok: false,
-        code: "invalid_attachment",
-        reason: `Inline attachment[${i}] has invalid base64 content`,
-      };
-    }
-
-    if (decoded.byteLength > MAX_ENVELOPE_BYTES) {
-      return {
-        ok: false,
-        code: "payload_too_large",
-        reason: `Inline attachment[${i}] size ${decoded.byteLength} exceeds 256 KiB limit (${MAX_ENVELOPE_BYTES} bytes)`,
-      };
-    }
-
     totalBytes += decoded.byteLength;
-    if (totalBytes > MAX_ENVELOPE_BYTES) {
-      return {
-        ok: false,
-        code: "payload_too_large",
-        reason: `Total inline attachments size ${totalBytes} exceeds 256 KiB limit (${MAX_ENVELOPE_BYTES} bytes)`,
-      };
-    }
-
     const actualSha256 = await sha256Hex(decoded);
     if (!timingSafeEqualStrings(actualSha256, att.sha256.toLowerCase())) {
       return {

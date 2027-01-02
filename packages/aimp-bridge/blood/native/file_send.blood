@@ -1,0 +1,168 @@
+namespace aimp
+
+priv struct RouteChoice {decision:str,target:FileTarget}
+priv struct Upload {key:Vec<u8>,object_key:str,attempted:bool,complete:bool,error:str}
+priv struct FileAttempt {row:str,revision:str,sent:bool}
+
+priv fn validate_recipients(ctx:Files,cards:Vec<str>) needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    ensure(!cards.is_empty() && cards.len()<=32,"unconfigured")?
+    let peers=Set.new<str>()
+    for card in cards {
+        let c=transfer_card(ctx,card,"sender")?
+        let addr=j(raw(c,"receiver"),"address")
+        ensure(peers.insert(addr),"unconfigured")?
+    }
+}
+
+priv fn check_route(ctx:Files,card:str,i:str,lane:str,mut selected:FileTarget) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    file_live(ctx,num(i,"expires"))?
+    let c=raw(card,"value")
+    intent_check(i,card,lane)?
+    if lane=="r2" {storage_probe(ctx)?;return "ready"}
+    let budget=num(raw(file_profile_data(),"probe"),lane)
+    let hit=inspect_transfer(ctx,c,lane,"probe",i,budget)?
+    let result=file_validate(raw(c,"receiver"),hit.record)?
+    ensure(j(result,"type")=="ready" && j(result,"digest")==file_hash_value(i)?,"integrity_failed")?
+    selected=hit.target
+    "ready"
+}
+
+priv fn choose_route(ctx:Files,card:str,common:str) -> RouteChoice needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let c=raw(card,"value")
+    let mask=transfer_routes(ctx,j(c,"policy"))
+    let cursor=aimp_file_cursor(mask,0,"")
+    let events:Vec<str>=[]
+    let start=steady_ms()
+    let target=FileTarget {host:"",source:"",fp:"",port:0,path:""}
+    while cursor!=0 {
+        ensure(events.len()<8 && cursor<=8,"unconfigured")?
+        let lane=file_route_name((cursor-1)/2)
+        let code=""
+        let auth=cursor%2==1
+        if auth {
+            start=steady_ms()
+            file_live(ctx,num(common,"expires"))?
+            code=file_auth(ctx,raw(c,"receiver"))
+        } else {
+            let i=patch(common,["route",q(lane)])
+            code=check_route(ctx,card,i,lane,mut target) catch {
+                BridgeFault.Issue {why} => {
+                    if lane=="local" && why=="refused" {"not_local"} else {why.clone()}
+                }
+            }
+        }
+        let elapsed=steady_ms()-start
+        let event=obj(["route",q(lane),"effect",q(if auth {"authorize"} else {"probe"}),"code",q(code),
+            "path",maybe_text(target.path),"elapsed","$elapsed"])
+        events.push(event)
+        cursor=aimp_file_cursor(mask,cursor,code)
+    }
+    let decision=txt_file_walk(mask,obj(["events",arr(events)]),4096)
+    ensure(!decision.is_empty() && !has(decision,"effect"),"unconfigured")?
+    RouteChoice {decision,target}
+}
+
+priv fn fresh_target(a:FileTarget,b:FileTarget) -> bool {
+    a.host==b.host && a.source==b.source && a.port==b.port && a.fp==b.fp
+}
+
+priv fn put_shared(ctx:Files,mut upload:Upload,bytes:[u8]) needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    if upload.attempted {ensure(upload.complete,or_text(upload.error,"unknown"))?;return}
+    upload.attempted=true
+    upload.key=data_key()?
+    let data=seal_blob(bytes,upload.key)?
+    let url=if ctx.lease.is_empty() {object_grant(ctx.cloud,upload.object_key,"PUT",60)?} else {j(ctx.lease,"put")}
+    storage_put(url,data.view_of()) catch {
+        BridgeFault.Issue {why} => {upload.error=why.clone();fail .Issue {why:why.clone()}}
+    }
+    upload.complete=true
+}
+
+priv fn store_then_notify(ctx:Files,card:str,i:str,mut upload:Upload,mut attempt:FileAttempt,bytes:[u8]) needs {Platform,std.sys.Random,std.sys.Clock} fails { BridgeFault } {
+    let c=raw(card,"value")
+    if upload.object_key.is_empty() {upload.object_key=random_hex(32)?}
+    let proof_id=random_hex(32)?
+    attempt.row=patch(attempt.row,["objectKey",q(upload.object_key),"receiptKey",q(proof_id)])
+    attempt.revision=persist_transfer(ctx,attempt.row)?
+    attempt.sent=true
+    put_shared(ctx,mut upload,bytes)?
+    attempt.row=patch(attempt.row,["phase",q("stored")])
+    attempt.revision=persist_transfer(ctx,attempt.row,attempt.revision)?
+    file_recheck(ctx,card,"sender","r2")?
+    let expiry=num(i,"expires")
+    file_live(ctx,expiry)?
+    let t=now()
+    ensure(t<expiry,"expired")?
+    let seconds=(expiry-t)/1000
+    let get=if ctx.lease.is_empty() {object_grant(ctx.cloud,upload.object_key,"GET",seconds)?} else {j(ctx.lease,"get")}
+    let put=if ctx.lease.is_empty() {object_grant(ctx.cloud,proof_id,"PUT",seconds)?} else {j(ctx.lease,"ackPut")}
+    let offer=obj(["intent",i.clone(),"contentKey",q(b64(upload.key)),"get",q(get),"put",q(put)])
+    let token=seal_offer(j(c,"cert"),file_sign(ctx.s,offer)?)?
+    let message=notify_transfer(ctx,raw(c,"receiver"),i,token)?
+    attempt.row=patch(attempt.row,["messageId",q(message)])
+    attempt.revision=persist_transfer(ctx,attempt.row,attempt.revision)?
+}
+
+priv fn dispatch_transfer(ctx:Files,card:str,choice:RouteChoice,mut upload:Upload,mut attempt:FileAttempt,data:[u8]) needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let i=raw(attempt.row,"intent")
+    let route=j(i,"route")
+    intent_check(i,card,route)?
+    file_recheck(ctx,card,"sender",route)?
+    file_live(ctx,num(i,"expires"))?
+    if route=="r2" {return store_then_notify(ctx,card,i,mut upload,mut attempt,data)?}
+    let target=file_endpoint(raw(card,"value"),route,choice.target.host)?
+    ensure(fresh_target(choice.target,target),"integrity_failed")?
+    file_live(ctx,num(i,"expires"))?
+    attempt.revision=persist_transfer(ctx,attempt.row)?
+    attempt.sent=true
+    let receipt=request_file(ctx,target,"put",i,data,steady_ms()+60000)?
+    storage_proof(card,i,receipt)?
+    attempt.row=patch(attempt.row,["phase",q("received"),"receipt",receipt])
+    attempt.revision=persist_transfer(ctx,attempt.row,attempt.revision)?
+}
+
+priv fn send_one(ctx:Files,card:str,id:str,file:FileBytes,dry:bool,mut upload:Upload) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let c=raw(card,"value")
+    let end=now()+file_ttl().to_u64()
+    if num(c,"expires")<end {end=num(c,"expires")}
+    let common=obj(["type",q("aimp-file/1"),"id",q(id),"version","1","card",q(file_hash_value(card)?),"sha256",q(file.hash),
+        "size","${file.bytes.len()}","name",q(file.name),"media",q(txt_file_media(file.name,32)),"expires","$end"])
+    let choice=choose_route(ctx,card,common)?
+    let summary=patch(choice.decision,["to",raw(raw(c,"receiver"),"address"),"id",q(id),"sha256",q(file.hash),"bytes","${file.bytes.len()}"])
+    let route=j(summary,"route")
+    let prefix=j(summary,"message")
+    if dry || route.is_empty() {return patch(summary,["message",q("${prefix}本次未发送文件。")])}
+    let i=patch(common,["route",q(route)])
+    let row=obj(["intent",i,"card",card.clone(),"phase",q("pending")])
+    let attempt=FileAttempt {row,revision:"",sent:false}
+    let code=""
+    dispatch_transfer(ctx,card,choice,mut upload,mut attempt,file.bytes.view_of()) catch {
+        BridgeFault.Issue {why} => {Platform.close();code=why.clone()}
+    }
+    let result=txt_file_result(file_lane(route),j(attempt.row,"phase"),bit(attempt.sent),bit(has(attempt.row,"messageId")),
+        bit(has(attempt.row,"receipt")),code,512)
+    ensure(!result.is_empty(),"integrity_failed")?
+    if code.is_empty() {prefix=prefix.replace("计划改用","已改用").replace("计划使用","已使用")}
+    let text="$prefix${j(result,"message")}"
+    let message_id=if code.is_empty() {raw(attempt.row,"messageId")} else {""}
+    patch(merge_json(summary,result),["messageId",message_id,"message",q(text)])
+}
+
+priv fn send_batch(ctx:Files,cards:Vec<str>,path:str,dry:bool,expected:str="",ref:str="") -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let file=read_payload(path)?
+    ensure(expected.is_empty() || file.hash==expected,"file_changed")?
+    let mode=aimp_file_batch(cards.len().to_u32(),ctx.policy,file_lane(ctx.only),bit(!ctx.lease.is_empty()),bit(!ctx.cloud.is_empty()))
+    ensure(mode>0,"unconfigured")?
+    if mode==2 {validate_lease(ctx.lease)?}
+    validate_recipients(ctx,cards)?
+    let ids:Vec<str>=[]
+    for i in 0..cards.len() {ids.push(random_hex(16)?)}
+    file_live(ctx)?
+    if !dry && !ref.is_empty() {claim_file_batch(ctx,ref,ids)?}
+    file_live(ctx)?
+    let results:Vec<str>=[]
+    let upload=Upload {key:[],object_key:"",attempted:false,complete:false,error:""}
+    for i in 0..cards.len() {results.push(send_one(ctx,cards[i],ids[i],file,dry,mut upload)?)}
+    let uploads=bit(upload.attempted)
+    obj(["results",arr(results),"cloudUploads","$uploads"])
+}

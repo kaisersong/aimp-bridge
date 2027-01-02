@@ -84,6 +84,9 @@ test("bounded custom model, strict completion and zero tools in isolated xiaok r
           if(req.thinking?.type!=="disabled"||req.reasoning_effort)throw Error("unbounded");
           yield {type:"thinking",delta:"private"};
           if(input==="tool") yield {type:"tool_use"};
+          if(input==="bad-delta")yield {type:"text",delta:55};
+          if(input==="bad-output")yield {type:"text",delta:String.fromCharCode(0)};
+          if(input==="oversized")yield {type:"text",delta:"x".repeat(4097)};
           yield {type:"text",delta:"answer"};
           if(input!=="truncated") yield {type:"done"};
           if(input==="late-error")throw Error("incomplete");
@@ -94,6 +97,28 @@ test("bounded custom model, strict completion and zero tools in isolated xiaok r
   expect(await runCollaborationTurn(dist,"ok",progress)).toBe("answer");
   expect(progress).toHaveBeenCalledWith({kind:"progress",thinkingChars:7,textChars:6});
   expect(JSON.stringify(progress.mock.calls)).not.toMatch(/private|answer/);
-  for (const input of ["tool","truncated","late-error"])
+  for (const input of ["tool","truncated","late-error","bad-delta","bad-output","oversized"])
     await expect(runCollaborationTurn(dist,input,progress)).rejects.toThrow();
+});
+
+test("never extends the idle timer on regressing, fractional or oversized progress",async()=>{
+  const {result,child,update}=start();
+  await vi.advanceTimersByTimeAsync(60_000);
+  update(2,3);
+  await vi.advanceTimersByTimeAsync(115_000);
+  update(1,4);update(3,2);update(3.1,4);update(4,4097);
+  const rejection=expect(result).rejects.toBeInstanceOf(TextTurnTimeout);
+  await vi.advanceTimersByTimeAsync(5_001);
+  await rejection;
+  expect(child.kill).toHaveBeenCalledOnce();
+});
+
+test("invalid private IPC output cannot release a completed response",async()=>{
+  for(const payload of ["control"+String.fromCharCode(0),"x".repeat(4097),{kind:"answer",text:"not text"}]){
+    const {result,child}=start();
+    child.emit("message",payload);
+    await expect(result).rejects.toThrow("xiaok_turn_failed");
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
 });

@@ -1,0 +1,221 @@
+namespace aimp
+
+priv fn desktop_notice(ticket:str) -> str fails { BridgeFault } {
+    ensure(aimp_hook_ticket(ticket)==1,"desktop_invalid_ticket")?
+    let parts=items(raw(txt_desktop_profile(4096),"notice"))
+    ensure(parts.len()==2,"desktop_binding_invalid")?
+    "${text_of(parts[0])}$ticket${text_of(parts[1])}"
+}
+
+priv fn desktop_area(app:str) -> str {
+    if app=="workbuddy" {"WorkBuddy"} else if app=="grokbot" {"Grok Bot"} else {"Lingee"}
+}
+
+priv fn pending_label(label:str) -> bool {
+    let s=std.text.ascii_lower_str(label)
+    for word in ["允许一次","仅本次允许","仅允许一次","始终允许","批准","同意本次","信任并启用","确认执行","全部跳过","中断当前执行","结束当次回复","allow once","allow always","approve","skip all","interrupt","移除附件","移除图片","移除文件","移除上下文","移除引用","删除附件","删除图片","删除文件","删除引用","取消上传","取消编辑","取消回复","取消引用","取消生成","停止","中止生成","正在生成","正在上传","remove attachment","remove file","remove context","remove image","remove photo","cancel upload","cancel edit","cancel reply","stop"] {
+        if s.starts_with(word) {return true}
+    }
+    s=="移除"
+}
+
+priv fn blocked_row(r:Ax,posted:bool) -> bool {
+    if !r.valid || cli_in(r.role,"AXSheet,AXDialog,AXAlert,AXMenu") {return true}
+    if r.role=="AXStaticText" && r.text.len()<112 {
+        let value=std.text.ascii_lower_str(r.text)
+        let simple=value.replace(".","").replace("…","").replace("。","")
+        if cli_in(simple,"仍在发送中,发送中,still sending,sending,未确认送达,发送失败,未发送,delivery unconfirmed,delivery not confirmed,send failed,not sent") {return true}
+        if !posted {
+            for name in ["","grok bot ","workbuddy ","灵基 ","build "] {
+                if simple.starts_with("${name}正在") && cli_in(simple[name.len()..simple.len()],"正在工作,正在生成,正在思考,正在执行,正在回复,正在上传,正在处理") {return true}
+            }
+        }
+    }
+    !posted && (r.role=="AXProgressIndicator" || (cli_in(r.role,"AXButton,AXPopUpButton,AXLink") && pending_label(r.label)))
+}
+
+priv fn desktop_window(host:Window,frame:AxFrame,binding:str,posted:bool=false) fails { BridgeFault } {
+    ensure(aimp_service_desktop(binding)==1,"desktop_binding_invalid")?
+    let blocked=for row in frame.rows {if blocked_row(row,posted) {break true}} else {false}
+    let h=frame.head
+    let count=frame.rows.len()
+    ensure(aimp_desktop_frame(bit(j(h,"app_name")==host.name),bit(j(h,"window_title")==host.name),
+        bit(num(h,"pid")==num(host.target,"pid")),bit(num(h,"window_id")==num(host.target,"window_id")),
+        bit(raw(h,"truncated")=="false"),bit(count==num(h,"total_element_count",NO_SLOT)),bit(count==num(h,"returned_element_count",NO_SLOT)),
+        count.to_u32(),bit(blocked))==1,"desktop_window_changed")?
+}
+
+priv fn ax_reference(text:str,one:str,two:str) -> u8 {
+    if !text.contains("evt_r1_") && !text.contains("msg_") {return 0}
+    let mark:u8=0
+    let i:u64=0
+    while i<text.len() {
+        let c=text.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c==95) {i+=1;continue}
+        let begin=i
+        while i<text.len() && (std.text.is_ascii_alnum(text.byte(i)) || text.byte(i)==95 || text.byte(i)==45) {i+=1}
+        if i-begin<16 || i-begin>104 {continue}
+        let value=text[begin..i].clone()
+        if !value.starts_with("msg_") && aimp_wire_id(1,value)!=1 {continue}
+        let digest=sha(q(value))
+        if digest==one || digest==two {
+            if mark!=0 {return 3}
+            mark=if digest==one {1} else {2}
+        }
+    }
+    mark
+}
+
+priv fn desktop_proof(rows:Vec<Ax>,binding:str,ticket:str="") -> u32 {
+    let notice=if ticket.is_empty() {""} else {desktop_notice(ticket) ?? return 0}
+    let anchors=items(raw(binding,"anchors"))
+    if anchors.len()!=2 {return 0}
+    let one=text_of(anchors[0])
+    let two=text_of(anchors[1])
+    let positions=std.bytes.Bytes.zeroed(131070)
+    let tokens=Set.new<str>()
+    for i in 0..rows.len() {
+        let row=rows[i]
+        if !row.valid {return 0}
+        if row.number<65535 {
+            let pos=2*row.number
+            if positions.byte(pos)!=0 || positions.byte(pos+1)!=0 {return 0}
+            positions.put_u16_be(pos,(i+1).to_u16())
+        }
+        if !row.token.is_empty() && !tokens.insert(row.token.clone()) {return 0}
+    }
+    let frame=std.bytes.Bytes.new()
+    let area=desktop_area(j(binding,"app"))
+    for r in rows {
+        let kind:u8=if r.role=="AXWebArea" && r.label==area {1} else if r.role=="AXStaticText" {3}
+            else if cli_in(r.role,"AXButton,AXTextArea,AXTextField,AXComboBox,AXMenuItem,AXLink,AXPopUpButton,AXCheckBox,AXWebArea") {2} else {0}
+        let parent:u16=0
+        if r.parent<65535 {
+            parent=positions.byte(2*r.parent).to_u16()*256+positions.byte(2*r.parent+1).to_u16()
+            if parent==0 {parent=65535}
+        }
+        let hit:u8=0
+        if !ticket.is_empty() {
+            if r.text.contains(ticket) {hit=if r.text==notice {4} else {5}}
+        } else if kind==3 {hit=ax_reference(r.text,one,two)}
+        frame.push_byte(kind)
+        frame.push_u16_be(parent)
+        frame.push_byte(hit)
+        frame.push_u16_be(if r.number<65535 {(r.number+1).to_u16()} else {0})
+    }
+    aimp_desktop_evidence(frame.view_of(),bit(!ticket.is_empty()))
+}
+
+priv fn ax_count(rows:Vec<Ax>,role:str,label:str="") -> u32 {
+    let n:u32=0
+    for r in rows {if r.role==role && (label.is_empty() || r.label==label) {n+=1}}
+    n
+}
+
+priv fn ax_first(rows:Vec<Ax>,role:str,label:str="") -> Ax {
+    for r in rows {if r.role==role && (label.is_empty() || r.label==label) {return r.clone()}}
+    ax_parse("")
+}
+
+priv fn clean_composer(value:str) -> str {
+    let start:u64=0
+    for c in value.chars() {
+        if c==65279 || c==8203 {start+=3}
+        else if c==10 {start+=1}
+        else {break}
+    }
+    value[start..value.len()].clone().replace(text_of("\"\\u00a0\"")," ")
+}
+
+priv fn desktop_editor(rows:Vec<Ax>,binding:str,expected:str="",draft:bool=false) -> str fails { BridgeFault } {
+    let app=j(binding,"app")
+    let bot=app=="grokbot"
+    let area=desktop_area(app)
+    let input=ax_first(rows,"AXTextArea")
+    let text=clean_composer(input.value)
+    let mode=if bot {ax_count(rows,"AXHeading","Grok Bot")} else if app=="lingeebuild" {ax_count(rows,"AXButton","开发")} else {ax_count(rows,"AXPopUpButton","默认权限")}
+    let secondary=if bot {ax_count(rows,"AXButton","Grok Bot, 主 Bot")+ax_count(rows,"AXButton","Grok Bot, 主 Bot, 未读动态")}
+        else {ax_count(rows,"AXPopUpButton","重命名会话")}
+    let identity=if bot {input.label=="提示词"} else {ax_count(rows,"AXPopUpButton","工作区内修改")==1}
+    let hint:u32=if bot {if input.hint=="给 Grok Bot 发消息" {1} else if input.hint.is_empty() {0} else {2}}
+        else {bit(input.label.starts_with("布置开发任务，") || input.label.starts_with("布置开发任务,"))}
+    let inside=input.parent<NO_SLOT && ax_first(rows,"AXWebArea",area).number==input.parent
+    let empty=if bot {"给 Grok Bot 发消息"} else if app=="workbuddy" {"今天帮你做些什么？@ 添加上下文，/调用技能与指令"} else {""}
+    let marker=text_of("\"\\ufeff\"")
+    let filler=true
+    for c in input.value.chars() {if c!=65279 && c!=8203 {filler=false}}
+    let count:u32=0
+    let active=false
+    let token=""
+    for b in rows {
+        if b.role=="AXButton" && cli_in(std.text.ascii_lower_str(b.label),"发送,发送消息,send,send message") {
+            count+=1
+            active=b.enabled
+            token=b.token.clone()
+        }
+    }
+    let action=aimp_desktop_editor(app,ax_count(rows,"AXTextArea"),bit(input.enabled && input.plain && !input.token.is_empty()),
+        bit(ax_count(rows,"AXWebArea",area)==1),bit(mode==1),bit(secondary==1),bit(identity),hint,bit(inside),
+        if draft {2} else {0},bit(draft && text==expected),bit(text.is_empty()),
+        bit((text.is_empty() || text==empty) && (!text.is_empty() || filler)),
+        bit(input.value==marker || input.value=="$marker\n$empty"),count,bit(active),bit(!token.is_empty()))
+    if action==1 {return input.token.clone()}
+    if action==2 {return token}
+    let errors:Vec<str>=["desktop_composer_unavailable","desktop_main_chat_required","desktop_build_required",
+        "desktop_task_required","desktop_missing_draft","desktop_unconfirmed_draft","desktop_composer_busy"]
+    fail .Issue {why:if action>=3 && action<=9 {errors[(action-3).to_u64()].clone()} else {"desktop_composer_unavailable"}}
+}
+
+priv fn unique_ticket(rows:Vec<Ax>,ticket:str,draft:bool) fails { BridgeFault } {
+    let inputs:u32=0
+    let total:u32=0
+    let children:u32=0
+    let parent=NO_SLOT
+    let text=""
+    for row in rows {
+        if !row.text.contains(ticket) {continue}
+        total+=1
+        if row.role=="AXTextArea" {inputs+=1;parent=row.number;text=row.text.clone()}
+    }
+    if parent!=NO_SLOT {
+        for row in rows {if row.parent==parent && row.role=="AXStaticText" && row.text==text {children+=1}}
+    }
+    ensure(aimp_desktop_copies(bit(draft),inputs,children,total)==1,"desktop_duplicate_notice")?
+}
+
+priv fn editor_gesture(frame:AxFrame,token:str,message:str,binding:str) -> Vec<str> fails { BridgeFault } {
+    let app=j(binding,"app")
+    if app=="grokbot" {return [obj(["set_value",obj(["element_token",q(token),"value",q(message)])])]}
+    ensure(!frame.rows.is_empty(),"desktop_composer_frame")?
+    let root=frame.rows[0]
+    let area=ax_first(frame.rows,"AXTextArea")
+    let f=area.box
+    let w=root.box
+    let width=num(frame.head,"screenshot_width")
+    let height=num(frame.head,"screenshot_height")
+    let rev=num(frame.head,"ui_tree_revision")
+    ensure(width>0 && height>0 && rev>0 && rev<NO_SLOT && w.w>0.0 && w.h>0.0 && f.w>0.0 && f.h>0.0,"desktop_composer_frame")?
+    let profile=txt_desktop_profile(4096)
+    let dx=(f.x+f.w*real_field(profile,"focusX")-w.x)*width.to_f64()/w.w
+    let dy=(f.y+f.h*real_field(profile,"focusY")-w.y)*height.to_f64()/w.h
+    ensure(dx>=0.0 && dx<width.to_f64() && dy>=0.0 && dy<height.to_f64(),"desktop_composer_frame")?
+    let x=(dx+0.5).to_u64()
+    let y=(dy+0.5).to_u64()
+    let px=x.to_f64()*w.w/width.to_f64()+w.x
+    let py=y.to_f64()*w.h/height.to_f64()+w.y
+    let blocked=false
+    for row in frame.rows {
+        let h=row.box
+        if cli_in(row.role,"AXButton,AXPopUpButton,AXLink,AXTextField,AXCheckBox") && px>=h.x && px<=h.x+h.w && py>=h.y && py<=h.y+h.h {blocked=true}
+    }
+    let action=aimp_desktop_bounds(bit(root.role=="AXWindow" && area.token==token && raw(frame.head,"screenshot_frame_valid")=="true"),
+        bit(!message.contains("\n") && !message.contains("\t") && !message.contains("\r")),
+        f.x,f.y,f.w,f.h,w.x,w.y,w.w,w.h,width.to_f64(),height.to_f64(),x.to_f64(),y.to_f64(),bit(blocked))
+    ensure(action==1,if action==2 {"desktop_composer_obscured"} else {"desktop_composer_frame"})?
+    let point=obj(["x","$x","y","$y","ui_tree_revision","$rev"])
+    let edit=obj(["text",q(message),"literal","true"])
+    if app=="workbuddy" && raw(binding,"foreground")=="true" {
+        return [obj(["click",point]),obj(["type_text",patch(edit,["element_token",q(token)])])]
+    }
+    [obj(["type_text",patch(merge_json(edit,point),["delay_ms",if app=="workbuddy" {raw(profile,"delay")} else {""}])])]
+}

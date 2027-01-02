@@ -1,0 +1,54 @@
+namespace aimp
+
+// Specialize the finite grammar at build time. The original signed UTF-16
+// and any unpaired code units stay in the host. Only the display fields
+// are interpolated, exactly once; inserted data cannot become markup.
+priv fn send_acts() -> str { "chat,inform,propose,request,clarify,counter,deliver" }
+
+priv fn peer_tag(kind: u32) -> str {
+    if kind == 2 { return "same-owner-device" }
+    if kind == 1 { return "external-content" }
+    "untrusted_peer"
+}
+
+priv fn peer_terms(words: str) -> str {
+    let out = "["
+    for word in words.split(",") {
+        if out.len() > 1 { out.push(",") }
+        out.push("\"$word\"")
+    }
+    out.push("]")
+    out
+}
+
+@export("aimp_peer_policy") pub fn aimp_peer_policy(mut dst: [u8]) -> u32 {
+    let acts = send_acts()
+    let outbound = peer_terms(acts)
+    let inbound = peer_terms("$acts,accept,reject,cancel,ack")
+    let out = "{\"send\":$outbound,\"receive\":$inbound,\"unknown\":\"unknown\""
+    out.push(",\"text\":{\"&\":\"&amp;\",\"<\":\"&lt;\",\">\":\"&gt;\"}")
+    out.push(",\"attr\":{\"\\\"\":\"&quot;\"}}")
+    emit_text(out,mut dst)
+}
+
+// Ordered pairs of literal prefix and field. The final literal closes the
+// element. Neither a peer nor an agent may supply an element name or role.
+@export("aimp_peer_layout") pub fn aimp_peer_layout(kind: u32, mut dst: [u8]) -> u32 {
+    if kind > 3 { return 0 }
+    let tag = peer_tag(kind)
+    let out = "[\"<$tag from=\\\"\",\"from\",\"\\\" key_fingerprint=\\\"\",\"key\",\"\\\" trust=\\\"\",\"trust\""
+    let suffix = "\" source_level=\"peer\""
+    if kind == 3 {
+        suffix.push(" act=\"")
+        out.push(",\"")
+        out.push(json_fragment(suffix))
+        out.push("\",\"act\"")
+        suffix = "\""
+    }
+    if kind == 0 || kind == 3 { suffix.push(" auto_execute=\"false\"") }
+    suffix.push(">\n")
+    out.push(",\"")
+    out.push(json_fragment(suffix))
+    out.push("\",\"body\",\"\\n</$tag>\"]")
+    emit_text(out,mut dst)
+}

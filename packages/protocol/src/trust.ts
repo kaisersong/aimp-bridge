@@ -1,14 +1,14 @@
-import { bloodTrust } from "./blood.generated.ts";
+import { peerDisplay } from "./peer.ts";
+import { bloodNumber } from "./network-core.ts";
+import { trustOutcomes, effectOutcomes } from "./outcomes.generated.ts";
 import {
   MAX_ENVELOPE_BYTES,
   type DowngradedInboundMessage,
   type RelayEnvelope,
-  type TrustLabel,
 } from "./types.ts";
 import { isSameOwner, normalizeFederatedAddress } from "./address.ts";
 import { utf8ByteLength } from "./jcs.ts";
 
-const DISCUSSION_ACTS = new Set(["chat", "inform"]);
 
 export interface InboundTrustContext {
   recipientAddress: string;
@@ -16,10 +16,6 @@ export interface InboundTrustContext {
   keyPinned: boolean;
   isFriend: boolean;
   receivedAt?: string;
-}
-
-function escapeAttr(val: string): string {
-  return val.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 /**
@@ -43,42 +39,23 @@ export function downgradeInboundMessage(
   const toNorm = normalizeFederatedAddress(ctx.recipientAddress);
   const sameOwner = isSameOwner(fromNorm, toNorm);
 
-  const trust: TrustLabel = (["untrusted", "untrusted", "same-owner", "external"] as const)[
-    bloodTrust(Number(ctx.signatureVerified === true), Number(ctx.keyPinned === true),
-      Number(sameOwner), Number(ctx.isFriend === true))
-  ] ?? "untrusted";
+  const {trust,view,effectiveSourceLevel} = trustOutcomes[Number(ctx.signatureVerified===true)]!
+    [Number(ctx.keyPinned===true)]![Number(sameOwner)]![Number(ctx.isFriend===true)]!;
 
-  const claimedSourceLevel = envelope.payload.source_level;
-  const downgradedFromPrincipal = claimedSourceLevel === "principal";
-  const effectiveSourceLevel = "peer" as const;
-
-  const suppressedReasons: string[] = [];
-  const discussionOnly = DISCUSSION_ACTS.has(envelope.payload.act);
-  if (!discussionOnly) {
-    suppressedReasons.push(`act "${envelope.payload.act}" is non-discussion in Phase 1`);
-  }
-  if (envelope.payload.payload !== undefined) {
-    suppressedReasons.push("inner payload field has no execution effect in Phase 1");
-  }
-  if (envelope.payload.task_ref !== undefined) {
-    suppressedReasons.push("inner task_ref has no commitment effect in Phase 1");
-  }
-  if (envelope.payload.capability_token !== undefined) {
-    suppressedReasons.push("inner capability_token is not honored across relay in Phase 1");
-  }
-  if (downgradedFromPrincipal) {
-    suppressedReasons.push('inner source_level="principal" downgraded to "peer"');
-  }
-
+  const act = envelope.payload.act;
+  const effects = bloodNumber("inbound",typeof act==="string" && act.length<=16?act:"",
+    Number(envelope.payload.payload!==undefined),Number(envelope.payload.task_ref!==undefined),
+    Number(envelope.payload.capability_token!==undefined),Number(envelope.payload.source_level==="principal"));
+  const {downgradedFromPrincipal,discussionOnly,effectSuppressed,suppressedReasons:labels} = effectOutcomes[effects]!;
+  const suppressedReasons = labels.map(s => s.replace("{act}", () => String(act)));
   const innerDowngraded = {
     ...envelope.payload,
     source_level: effectiveSourceLevel,
   };
 
-  const wrappedBody =
-    trust === "same-owner"
-      ? `<same-owner-device from="${escapeAttr(fromNorm)}" key_fingerprint="${escapeAttr(envelope.sender_key_id)}" trust="same-owner" source_level="peer">\n${envelope.payload.body}\n</same-owner-device>`
-      : `<external-content from="${escapeAttr(fromNorm)}" key_fingerprint="${escapeAttr(envelope.sender_key_id)}" trust="${trust}" source_level="peer">\n${envelope.payload.body}\n</external-content>`;
+  const wrappedBody = peerDisplay(view, envelope.payload.body, {
+    from: fromNorm, keyFingerprint: envelope.sender_key_id, trust,
+  });
 
   return {
     envelopeId: envelope.id ?? envelope.nonce,
@@ -87,10 +64,10 @@ export function downgradeInboundMessage(
     senderKeyId: envelope.sender_key_id,
     trust,
     effectiveSourceLevel,
-    claimedSourceLevel,
+    claimedSourceLevel:envelope.payload.source_level,
     downgradedFromPrincipal,
     discussionOnly,
-    effectSuppressed: suppressedReasons.length > 0,
+    effectSuppressed,
     suppressedReasons,
     wrappedBody,
     inner: innerDowngraded,

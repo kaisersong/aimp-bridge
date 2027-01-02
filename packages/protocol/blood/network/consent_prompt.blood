@@ -1,0 +1,195 @@
+namespace aimp
+
+priv fn consent_state(action: str, owner: bool) -> str {
+    if action == "request" || (!owner && action == "request_both") { return "pending" }
+    if action == "decline" || (!owner && action == "decline_both") { return "declined" }
+    if action == "withdraw" || (!owner && action == "withdraw_both") { return "withdrawn" }
+    if action == "accept" && owner { return "active" }
+    if action == "revoke" && owner { return "revoked" }
+    if !owner && action == "lower" { return "lowered" }
+    if !owner && (action == "accept" || action == "accept_both") { return "accepted" }
+    ""
+}
+
+// Bind a change to its own action and id. Only the initiating account can
+// receive a pairing code, and only in the response to a new link request.
+@export("aimp_consent_receipt") pub fn aimp_consent_receipt(input: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let args = doc.root()
+    let row = args.get("row") ?? return 0
+    if !row.is_object() || row.get("error") is .Some(_) { return 0 }
+    let action = field(args,"action")
+    let owner = field(args,"kind") == "owner"
+    if !owner && field(args,"kind") != "permission" { return 0 }
+    let wanted = consent_state(action,owner)
+    if wanted.is_empty() || field(row,"status") != wanted { return 0 }
+    if action == "lower" {
+        if object_size(row) == 1 { return 1 }
+        return 0
+    }
+    let id = field(row,"id")
+    if !decision_id(id) { return 0 }
+    if wanted != "pending" && field(args,"id") != id { return 0 }
+    if owner && wanted == "pending" {
+        let code = field(row,"code")
+        let end = host_time(row,"expires_at") ?? return 0
+        let now = host_time(args,"now") ?? return 0
+        if code.len() != form_size(5) || !lower_hex(code) || end <= now || object_size(row) != 4 { return 0 }
+        return 2
+    }
+    if object_size(row) == 2 { return 1 }
+    0
+}
+
+// Return the selected index plus 16. Detect duplicate id or peer rows even
+// if one row looks valid, so an on-screen confirmation cannot silently refer
+// to another account. The host still verifies enrollment immediately before
+// signing. The code itself is entered only after the local confirmation.
+priv fn owner_prompt(args: std.json.DocNode, actor: str, action: str, target: str, now: u64) -> u32 {
+    let valid = cli_in(action,"request,accept,decline,withdraw,revoke")
+    if !valid || target.is_empty() { return 0 }
+    let rows = args.get("contacts") ?? return 0
+    if !rows.is_array() { return 0 }
+    let selected: u32 = 0
+    let index: u32 = 15
+    let it = rows.elems()
+    loop {
+        let .Some(peer) = it.next(rows) else { break }
+        index += 1
+        let handle = field(peer,"handle")
+        if action == "request" {
+            if handle != target { continue }
+            if peer.get("owner_link") is .Some(link) && !link.is_null() { return 2 }
+        } else {
+            let .Some(link) = peer.get("owner_link") else { continue }
+            if field(link,"id") != target { continue }
+            if !decision_id(target) { return 0 }
+            if action == "revoke" {
+                if field(link,"status") != "active" { return 3 }
+            } else {
+                let issuer = field(link,"requester")
+                let permitted = if action == "withdraw" { issuer == actor } else { issuer == handle }
+                if field(link,"status") != "pending" || !permitted ||
+                    (host_time(link,"expires_at") ?? 0) <= now { return 3 }
+            }
+        }
+        if selected != 0 || !label(handle,false) || handle == actor || field(peer,"status") != "active" { return 1 }
+        selected = index
+    }
+    if selected == 0 { return 1 }
+    selected
+}
+
+priv fn prompt_role(row: std.json.DocNode, paired: bool, withdraw: bool, actor: str, now: u64) -> bool {
+    if field(row,"status") != "pending" || (host_time(row,"expires_at") ?? 0) <= now ||
+        !grant_tier(field(row,"tier")) || !consent_reason(field(row,"reason")) { return false }
+    let from = field(row,if paired { "requester_handle" } else { "friend_handle" })
+    let to = field(row,if paired { "recipient_handle" } else { "owner_handle" })
+    if from == to || !label(from,false) || !label(to,false) { return false }
+    if (withdraw && from != actor) || (!withdraw && to != actor) { return false }
+    if !paired { return label(field(row,"agent_id"),true) }
+    label(field(row,"requester_agent"),true) && label(field(row,"recipient_agent"),true) &&
+        snapshot_tier(field(row,"outbound_tier")) && snapshot_tier(field(row,"return_tier"))
+}
+
+priv fn permission_prompt(args: std.json.DocNode, actor: str, action: str, target: str, now: u64) -> u32 {
+    let paired = action.ends_with("-both")
+    if paired && field(args,"bilateral") != "enabled" { return 4 }
+    let argc = host_time(args,"argc") ?? return 0
+    let agent = field(args,"agent")
+    let tier = field(args,"tier")
+    if action == "lower" {
+        if argc != 4 || args.get("reason") is .Some(_) || !label(target,false) || !label(agent,true) ||
+            target == actor || (tier != "L1" && tier != "L2") { return 0 }
+        return 10
+    }
+    if action == "request" || action == "request-both" {
+        if argc != 4 || !label(target,false) || !label(agent,true) || target == actor || !grant_tier(tier) { return 0 }
+        let explanation = field(args,"reason")
+        if utf16_size(explanation) > 120 || !consent_reason(explanation) { return 0 }
+        for c in explanation.chars() {
+            if c < 32 || (c >= 127 && c <= 159) { return 0 }
+        }
+        let outbound = tier_number(field(args,"outbound")) ?? 0
+        if paired {
+            let back = tier_number(field(args,"back")) ?? 0
+            if outbound == 0 || back == 0 || field(args,"state") != "local_confirmation_required" { return 5 }
+            return 12
+        }
+        if outbound == 0 || outbound >= (tier_number(tier) ?? 0) { return 6 }
+        return 11
+    }
+    if !cli_in(action,"accept,decline,withdraw,accept-both,decline-both,withdraw-both") { return 0 }
+    let stale: u32 = if paired { 7 } else { 8 }
+    if argc != 2 || args.get("reason") is .Some(_) || !decision_id(target) { return stale }
+    let rows = args.get("rows") ?? return stale
+    if !rows.is_array() { return stale }
+    let selected: u32 = 0
+    let index: u32 = 15
+    let it = rows.elems()
+    loop {
+        let .Some(row) = it.next(rows) else { break }
+        index += 1
+        if field(row,"id") != target { continue }
+        if selected != 0 || !prompt_role(row,paired,action.starts_with("withdraw"),actor,now) { return stale }
+        selected = index
+    }
+    if selected == 0 { return stale }
+    selected
+}
+
+@export("aimp_consent_prompt") pub fn aimp_consent_prompt(input: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let args = doc.root()
+    let actor = field(args,"actor")
+    let target = field(args,"target")
+    let action = field(args,"action")
+    let now = host_time(args,"now") ?? return 0
+    if !label(actor,false) { return 0 }
+    let kind = field(args,"kind")
+    if kind == "owner" { return owner_prompt(args,actor,action,target,now) }
+    if kind == "permission" { return permission_prompt(args,actor,action,target,now) }
+    0
+}
+
+// Bind the operation, acting side and expected grant count at compile time.
+// A one-way decision can never select the reciprocal SQL statement and
+// a pairing "accept" must produce an active link, not an accepted grant.
+@export("aimp_consent_outcomes") pub fn aimp_consent_outcomes(owner: u32, mut dst: [u8]) -> u32 {
+    if owner > 1 { return 0 }
+    let out = "{"
+    for key in "request,lower,accept,decline,withdraw,request_both,accept_both,decline_both,withdraw_both,revoke".split(",") {
+        let status = consent_state(key,owner == 1)
+        if status.is_empty() { continue }
+        let scope = if owner == 1 { "owner" } else if key.ends_with("_both") { "bilateral" } else { "directed" }
+        let role = if status == "revoked" { "participant" }
+            else if status == "pending" || status == "withdrawn" { "initiator" }
+            else { "responder" }
+        let op = if status == "pending" { "insert" } else if status == "lowered" { "lower" }
+            else if owner == 1 && status != "active" { "remove" } else { "decide" }
+        let writes: u32 = if status == "accepted" && scope == "bilateral" { 2 }
+            else if status == "accepted" || status == "lowered" { 1 } else { 0 }
+        if key != "request" { out.push(",") }
+        out.push("\"$key\":{\"status\":\"$status\",\"role\":\"$role\",\"operation\":\"$op\",\"scope\":\"$scope\",\"writes\":$writes}")
+    }
+    out.push("}")
+    emit_text(out,mut dst)
+}
+
+@export("aimp_consent_limits") pub fn aimp_consent_limits(mut dst: [u8]) -> u32 {
+    let bytes = form_size(5)/2
+    emit_text("{\"codeBytes\":$bytes,\"attempts\":5,\"receiptStatus\":200}",mut dst)
+}
+
+@export("aimp_consent_applied") pub fn aimp_consent_applied(decisions: u32, writes: u32, wanted: u32) -> u32 {
+    if decisions == 1 && writes == wanted && wanted <= 2 { return 1 }
+    0
+}
+
+@export("aimp_consent_tier") pub fn aimp_consent_tier(start: [u8], goal: [u8], mut dst: [u8]) -> u32 {
+    let a = std.text.from_utf8_slice(start) ?? return 0
+    let b = std.text.from_utf8_slice(goal) ?? return 0
+    let level = tier_number(a) ?? return 0
+    let target = tier_number(b) ?? return 0
+    emit_text(if target > level { b } else { a },mut dst)
+}

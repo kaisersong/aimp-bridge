@@ -1,4 +1,4 @@
-import { bloodPath, bloodRetry } from "@aimp-relay/protocol";
+import { bloodNumber, bloodText } from "@aimp-relay/protocol";
 
 // A route is a preflight decision for one recipient. Never send bytes from a probe.
 const routes = ["local", "lan", "tailscale", "r2"] as const;
@@ -6,13 +6,23 @@ export type Route = typeof routes[number];
 const policies = ["auto","private-only","lan-only","cloud-only","disabled"] as const;
 export type Policy = (typeof policies)[number];
 export function isPolicy(value: unknown): value is Policy {
-  return typeof value === "string" && policies.includes(value as Policy);
+  return typeof value === "string" && value.length <= 16 && bloodNumber("file_policy",value) < 16;
 }
 
-const labels = { local: "本机", lan: "局域网", tailscale: "Tailscale", r2: "R2" };
-const paths = new Map([
-  ["direct", "直连"], ["peer-relay", "节点中继"], ["derp", "DERP 中继"], ["unknown", "底层路径未知"],
-]);
+export function routeIndex(value?: Route) {
+  if(value===undefined)return routes.length;
+  const index=routes.indexOf(value);
+  return index<0 ? routes.length+1 : index;
+}
+export function routeMask(mine:Policy, peer:Policy, only?:Route, effect?:Route) {
+  return isPolicy(mine) && isPolicy(peer)
+    ? bloodNumber("file_routes",mine,peer,routeIndex(only),routeIndex(effect)) : 16;
+}
+export function permits(policy:Policy, route:Route) {
+  const mask=routeMask(policy,policy,route);
+  return route!==undefined && mask>0 && mask<16;
+}
+
 const defaults = { local: 500, lan: 1500, tailscale: 5000, r2: 3000, auth: 2000 };
 
 export type Observation = { code: string; path?: string };
@@ -33,31 +43,9 @@ export type RoutePlan = {
   message: string;
 };
 
-// Only adapter-classified connectivity failures can cause automatic fallback.
-// An explicit rejection, bad packet or unknown remote code never enables a new path.
-const transient = new Map<string, [number, string]>([
-  ["not_local", [1, "收件方不在本机"]],
-  ["lan_not_found", [2, "未发现接收端"]],
-  ["tailscale_unavailable", [3, "无法确认可用的节点和接口"]],
-  ["tailscale_stopped", [4, "本机服务未运行"]],
-  ["peer_not_found", [5, "未找到已绑定的对端节点"]],
-  ["timeout", [6, "连接超时"]],
-  ["unreachable", [7, "网络不可达"]],
-  ["unavailable", [8, "通道不可用"]],
-  ["refused", [9, "连接被拒绝"]],
-  ["handshake_timeout", [10, "已连接，握手超时"]],
-]);
-const stops = new Map([
-  ["auth_unavailable", "无法核实文件授权，请检查 AiMP 服务连接"],
-  ["denied", "访问被拒绝，请核对文件授权及访问策略"],
-  ["expired", "共享授权已过期，请重新确认共享"],
-  ["identity_mismatch", "设备身份不匹配，请核对已登记设备"],
-  ["integrity_failed", "完整性校验失败，请核对文件版本和设备签名"],
-  ["unsupported", "接收端未声明文件接收能力，请检查 Bridge 版本"],
-  ["unconfigured", "服务未配置，请检查传输配置"],
-  ["quota", "存储配额不足，请检查可用空间"],
-  ["unknown", "无法确认连接安全性或错误原因，请检查本机诊断记录"],
-]);
+type Request = {effect:"authorize"|"probe";route:Route};
+type Event = Request & {code:string;path?:string;elapsed:number};
+const token=(raw:unknown)=>typeof raw==="string"&&/^[a-z_-]{1,64}$/.test(raw)?raw:"";
 
 // Resolve the deadline before notifying the adapter. Late connections cannot win
 // the race even if an adapter resolves synchronously from its abort handler.
@@ -77,77 +65,39 @@ async function bounded<T>(check: Check<T>, route: Route, ms: number, timeout: T)
   }
 }
 
-export async function plan({ rules, authorize, probe, budgets }: {
+export async function plan({ rules, authorize, probe, budgets, only }: {
+  only?: Route;
   rules: readonly Policy[];
   authorize: Check<string>;
   probe: Check<Observation>;
   budgets?: Partial<Record<Route | "auth", number>>;
 }): Promise<RoutePlan> {
-  const attempts: Attempt[] = [];
-  function result(status: RoutePlan["status"], reason: string, detail: string,
-    route: Route | null = null, path: string | null = null): RoutePlan {
-    const history = attempts.filter(a => a.code !== "not_local" && a.code !== "ready")
-      .map(a => labels[a.route] + (a.route === "lan" || a.route === "local" ? "" : " ") + a.detail);
-    return { status, reason, route, path, attempts, message: [...history, detail].join("。") };
-  }
-
-  // Array.from also rejects holes in a partially populated policy list.
-  const constraints = Array.isArray(rules) ? Array.from(rules) : [];
-  if (!constraints.length || !constraints.every(isPolicy)) {
-    return result("blocked", "invalid_policy", "传输策略缺失或无法识别，已停止选路。");
-  }
-  const allowed = routes.filter((_, index) => constraints.every(policy =>
-    bloodPath(policies.indexOf(policy), index) === 1));
-  if (!allowed.length) {
-    return result("blocked", "no_route_allowed", "文件传输已禁用或双方策略没有共同路径。");
-  }
-
   const limits = { ...defaults, ...budgets };
-  if (Object.values(limits).some(ms => !Number.isInteger(ms) || ms < 1 || ms > 2_147_483_647)) {
-    return result("blocked", "invalid_budget", "连接超时配置无效，请检查等待时间。");
-  }
-  for (const route of allowed) {
-    const start = performance.now();
-    const record = (stage: Attempt["stage"], code: string, detail: string) => {
-      attempts.push({ route, stage, code, detail, elapsedMs: Math.round(performance.now() - start) });
-    };
-    // A timeout during the permission check blocks the entire send, even if the
-    // next transport is configured and reachable.
-    const auth = await bounded(authorize, route, limits.auth, "auth_unavailable").catch(() => "auth_unavailable");
-    if (auth !== "allowed") {
-      const reason = stops.has(auth) ? auth : "auth_unavailable";
-      record("authorize", reason, stops.get(reason)!);
-      return result("blocked", reason, "授权检查未通过，已停止选路。");
-    }
+  const constraints = Array.isArray(rules) ? Array.from(rules,r=>typeof r==="string" && r.length<=16?r:null) : [];
+  const frame = JSON.stringify({rules:constraints,scope:routeIndex(only),limits:Object.values(limits).map(v=>typeof v==="number"?v:null)});
+  const mask = Buffer.byteLength(frame) <= 1024*1024 ? bloodNumber("file_plan",frame) : 16;
 
-    const observation = await bounded<Observation>(probe, route, limits[route], { code: "timeout" })
-      .catch(() => null);
-    const code = observation?.code ?? "unknown";
-    if (code === "ready") {
-      const observed = observation?.path;
-      const path = route === "tailscale" ? (observed && paths.has(observed) ? observed : "unknown") : null;
-      const label = labels[route] + (path ? "（" + paths.get(path) + "）" : "");
-      const fallback = attempts.some(a => a.code !== "not_local");
-      record("probe", code, "通道可用");
-      return result("ready", fallback ? "fallback" : "preferred",
-        (fallback ? "计划改用" : "计划使用") + (path || route === "r2" ? " " : "") + label
-        + (route === "r2" ? " 暂存。" : "传输。"), route, path);
+  // One authorization and at most one probe per candidate. Blood replays
+  // the bounded observations and returns either the next effect or a final
+  // response. Only sanitized codes cross the boundary, never adapter errors.
+  const events:Event[]=[];
+  let start=0;
+  let cursor=bloodNumber("file_cursor",mask,0,"");
+  while(cursor){
+    const route=routes[(cursor-1)>>>1];
+    const effect=cursor%2?"authorize":"probe";
+    if(events.length>=8 || !route)throw Error("invalid_route_plan");
+    if(effect==="authorize"){
+      start=performance.now();
+      const code=await bounded(authorize,route,limits.auth,"auth_unavailable").catch(()=>"auth_unavailable");
+      events.push({route,effect,code:token(code),elapsed:Math.round(performance.now()-start)});
+    }else{
+      const seen=await bounded<Observation>(probe,route,limits[route],{code:"timeout"}).catch(()=>null);
+      events.push({route,effect,code:token(seen?.code),path:token(seen?.path),elapsed:Math.round(performance.now()-start)});
     }
-    const retry = transient.get(code);
-    if (retry && bloodRetry(routes.indexOf(route), retry[0]) === 1) {
-      record("probe", code, retry[1]);
-      continue;
-    }
-    const reason = stops.has(code) ? code : "unknown";
-    record("probe", reason, stops.get(reason)!);
-    return result("blocked", reason, "已停止，不再换路。");
+    cursor=bloodNumber("file_cursor",mask,cursor,events.at(-1)!.code);
   }
-
-  const checks = [
-    allowed.includes("lan") && "接收端 Bridge",
-    allowed.includes("tailscale") && "Tailscale 访问规则",
-    allowed.includes("r2") && "R2 连接",
-  ].filter(Boolean).join("、");
-  const restriction = allowed.includes("r2") ? "" : "当前策略禁止使用 R2。";
-  return result("unreachable", "paths_exhausted", restriction + "没有可用通道。请检查" + checks + "。");
+  const result=JSON.parse(bloodText("file_walk",4096,mask,JSON.stringify({events}))) as Request|RoutePlan;
+  if("effect" in result)throw Error("invalid_route_plan");
+  return result;
 }

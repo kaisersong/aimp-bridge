@@ -1,0 +1,111 @@
+namespace aimp
+
+// A missing file and a file from a different service installation inherit
+// that service's defaults. A damaged current file never grants authority.
+@export("aimp_rule_source") pub fn aimp_rule_source(exists: u32, revision: u32, current: u32, same_user: u32, same_device: u32, same_relay: u32, array: u32, complete: u32) -> u32 {
+    if exists == 0 { return 1 }
+    if revision != 1 { return 0 }
+    if current == 0 {
+        if array != 1 || complete != 1 { return 0 }
+        return 1
+    }
+    if same_user != 1 || same_device != 1 || same_relay != 1 || array != 1 { return 3 }
+    2
+}
+
+@export("aimp_rule_members") pub fn aimp_rule_members(input: [u8], edited: u32, same: u32, revision: u32) -> u32 {
+    if edited == 1 && (same != 1 || revision != 1) { return 0 }
+    let doc = strict(input) ?? return 0
+    let senders = doc.root().get("senders") ?? return 0
+    if !senders.is_array() || senders.len() > 100 { return 0 }
+    let it = senders.elems()
+    let names = Set.new<str>()
+    loop {
+        let .Some(row) = it.next(senders) else { break }
+        let address = row.as_str() ?? return 0
+        if address.is_empty() || !names.insert(address) { return 0 }
+    }
+    1
+}
+
+// Only the presence of a URL, secret prompt, keyword, path or wait ticket
+// is needed. Keep their actual values in the adapter.
+@export("aimp_rule_args") pub fn aimp_rule_args(input: [u8], self_id: [u8], argc: u32) -> u32 {
+    if argc > 1 { return 0 }
+    let doc = strict(input) ?? return 0
+    let row = doc.root()
+    let verb = field(row,"action")
+    let opts = row.get("flags") ?? return 0
+    if verb == "list" {
+        if cli_options(opts,"data-dir,confirm-stdin") { return 1 }
+        return 0
+    }
+    let me = std.text.from_utf8_slice(self_id) ?? return 0
+    let from = field(row,"from")
+    let peer = parse_address(from) ?? return 0
+    if peer.address != from || me == from { return 0 }
+    if verb != "set" {
+        if !cli_options(opts,"data-dir,confirm-stdin,from") { return 0 }
+        if verb == "enable" { return 3 }
+        if verb == "disable" { return 4 }
+        if verb == "remove" { return 5 }
+        return 0
+    }
+    if !cli_options(opts,"data-dir,confirm-stdin,from,target,keyword,url,desktop,bind-wait,desktop-foreground") { return 0 }
+    let target = field(opts,"target")
+    if !cli_in(target,"xiaok,codex,webhook,hook") { return 0 }
+    if target == "webhook" {
+        if !bool_field(opts,"url") { return 0 }
+    } else if opts.get("url") is .Some(_) { return 0 }
+    let app = field(opts,"desktop")
+    if opts.get("desktop-foreground") is .Some(_) &&
+        (field(opts,"desktop-foreground") != "true" || !cli_in(app,"workbuddy,lingeebuild")) { return 0 }
+    if opts.get("desktop") is .Some(_) || opts.get("bind-wait") is .Some(_) {
+        if target != "hook" || !cli_in(app,"workbuddy,grokbot,lingeebuild") || !bool_field(opts,"bind-wait") { return 0 }
+    }
+    2
+}
+
+// Change plan: create, enable, disable, delete, or explain inability.
+// Prior state is absent, disabled or active.
+@export("aimp_rule_change") pub fn aimp_rule_change(command: u32, prior: u32, target: [u8], dist: u32) -> u32 {
+    if command == 2 {
+        let handler = std.text.from_utf8_slice(target) ?? return 0
+        if handler == "xiaok" && dist == 0 { return 6 }
+        return 2
+    }
+    if prior == 0 { return 0 }
+    if command == 3 && prior == 1 { return 3 }
+    if command == 4 && prior == 2 { return 4 }
+    if command == 5 { return 5 }
+    0
+}
+
+@export("aimp_rule_admit") pub fn aimp_rule_admit(enabled: u32, grant: u32, hook: u32, sqlite: u32, bound: u32, bind: u32) -> u32 {
+    if enabled == 0 { return 1 }
+    if grant == 0 { return 2 }
+    if hook == 1 {
+        if sqlite != 1 { return 3 }
+        if grant != 2 { return 4 }
+        if bind == 1 { return 6 }
+        if bound == 1 { return 5 }
+    }
+    1
+}
+
+@export("aimp_rule_proof") pub fn aimp_rule_proof(act: [u8], to_peer: u32, task: [u8], from_peer: u32, refers: u32, delivery: [u8]) -> u32 {
+    let original = std.text.from_utf8_slice(act) ?? return 0
+    let outcome = std.text.from_utf8_slice(task) ?? return 0
+    let status = std.text.from_utf8_slice(delivery) ?? return 0
+    if original == "propose" && to_peer == 1 && outcome == "completed" &&
+        from_peer == 1 && refers == 1 && status == "delivered" { return 1 }
+    0
+}
+
+// Re-sample after confirmation and after the last asynchronous directory
+// read. Disabling and removing rules must still work without network access.
+@export("aimp_rule_current") pub fn aimp_rule_current(address: u32, device: u32, relay: u32, revision: u32, active: u32, enabled: u32, permitted: u32, same_link: u32, now: f64, until: f64) -> u32 {
+    if address != 1 || device != 1 || relay != 1 || revision != 1 || active != 1 || !(now < until) { return 0 }
+    if enabled == 1 && (permitted != 1 || same_link != 1) { return 0 }
+    1
+}

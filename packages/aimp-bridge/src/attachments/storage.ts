@@ -1,21 +1,23 @@
+import {readPrivateText,privateRecord} from "../private-record.js";
+import {hasDuplicateJsonKeys} from "@aimp-relay/protocol";
+import {storageConfig,readObject} from "../file-cloud.js";
 import {AwsClient} from "aws4fetch";
 import {randomBytes} from "node:crypto";
-import {closeSync,constants,fstatSync,openSync,readFileSync} from "node:fs";
-import {canonical,check,hash,hex64,keys,type Config,type Lease} from "./contract.js";
+import {closeSync,constants,fstatSync,openSync} from "node:fs";
+import {canonical,check,hash,hex64,type Config,type Lease} from "./contract.js";
 
 export function storage(file:string):Config{
   const fd=openSync(file,constants.O_RDONLY|(constants.O_NOFOLLOW??0)|(constants.O_NONBLOCK??0));
   try{
     const s=fstatSync(fd);
     check(s.isFile()&&s.size<4096&&(process.platform==="win32"||(!(s.mode&0o077)&&s.uid===process.getuid?.())),"storage_permissions");
-    return decodeConfig(readFileSync(fd,"utf8"));
+    return decodeConfig(readPrivateText(fd,"storage_invalid"));
   }finally{closeSync(fd)}
 }
 export function decodeConfig(raw:string):Config{
-  const c=JSON.parse(raw) as Config;
-  check(keys(c,"accessKeyId,account,bucket,kind,secretAccessKey")&&c.kind==="s3"&&/^[a-f0-9]{32}$/.test(c.account)&&
-    /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(c.bucket)&&/^[A-Za-z0-9]{1,128}$/.test(c.accessKeyId)&&
-    typeof c.secretAccessKey==="string"&&c.secretAccessKey.length>=16&&c.secretAccessKey.length<=256,"storage_invalid");
+  check(raw.length<4096,"storage_invalid");
+  const c=privateRecord<Config>(raw,"storage_invalid");
+  check(storageConfig(c,0)===1,"storage_invalid");
   return c;
 }
 function aws(c:Config){
@@ -33,7 +35,8 @@ export function allocate():Pair{
 // Each pair is unique, bound to one ticket and provided in a sealed plan.
 export async function lease(c:Config,pair:Pair,until:number):Promise<Lease>{
   const seconds=Math.floor((until-Date.now())/1000);
-  check(seconds>0&&seconds<=3600&&pair.object!==pair.receipt,"expired");
+  const verdict=storageConfig(c,2,pair.object,seconds,pair.receipt);
+  check(verdict===1,verdict===3?"expired":"storage_invalid");
   const client=aws(c);
   const sign=async(id:string,method:"GET"|"PUT")=>(await client.sign(url(c,id)+"?X-Amz-Expires="+seconds,{
     method,aws:{signQuery:true},headers:method==="PUT"?{"If-None-Match":"*"}:undefined,
@@ -52,11 +55,17 @@ export async function inspectObjects(c:Config,pair:Pair,size:number,sha256:strin
   async function get(id:string,n:number){
     const req=await client.sign(url(c,id),{method:"GET"});
     const r=await fetch(req,{redirect:"error",signal:AbortSignal.timeout(20000)});
-    check(r.status===200&&Number(r.headers.get("Content-Length"))===n,"invalid_object");
-    const raw=Buffer.from(await r.arrayBuffer());check(raw.length===n);return raw;
+    try{
+      check(r.status===200&&Number(r.headers.get("Content-Length"))===n,"invalid_object");
+      const raw=await readObject(r,n).catch(()=>null);
+      check(raw&&raw.length===n,"invalid_object");
+      return raw;
+    }finally{void r.body?.cancel().catch(()=>{})}
   }
   const body=await get(pair.object,size+28);
   const ack=await get(pair.receipt,Buffer.byteLength(receipt));
-  check(hash(body)!==sha256&&canonical(JSON.parse(ack.toString("utf8")))===receipt,"invalid_object");
+  const raw=ack.toString("utf8");
+  check(hash(body)!==sha256&&Buffer.from(raw).equals(ack)&&!hasDuplicateJsonKeys(raw)&&
+    canonical(JSON.parse(raw))===receipt,"invalid_object");
   return {cipherBytes:body.length,cipherSha256:hash(body),receiptMatched:true};
 }

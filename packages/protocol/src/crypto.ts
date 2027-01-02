@@ -3,7 +3,8 @@
  * Works identically in Cloudflare Workers (workerd) and Node.js 22+.
  */
 
-import { utf8Bytes } from "./jcs.ts";
+import { bloodText } from "./network-core.ts";
+import { utf8Bytes, utf8ByteLength } from "./jcs.ts";
 
 export interface SerializedKeyPair {
   publicKeyB64: string;        // raw 32-byte Ed25519 public key, standard base64
@@ -139,16 +140,12 @@ export function randomHex(byteLength: number): string {
 }
 
 export function generateUserCode(): string {
-  // Unambiguous Crockford-like alphabet (no 0/O, 1/I/L)
-  const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-  const bytes = new Uint8Array(8);
-  crypto.getRandomValues(bytes);
-  let out = "";
-  for (let i = 0; i < 8; i++) {
-    out += alphabet[bytes[i]! % alphabet.length];
-    if (i === 3) out += "-";
+  const bytes = new Uint8Array(24);
+  for (let i=0;i<8;i++) {
+    const code = bloodText("device_secret",32,crypto.getRandomValues(bytes));
+    if (code !== "-") return code;
   }
-  return out;
+  throw Error("device_code_entropy_unavailable");
 }
 
 export function timingSafeEqualStrings(a: string, b: string): boolean {
@@ -160,4 +157,10 @@ export function timingSafeEqualStrings(a: string, b: string): boolean {
     diff |= ba[i]! ^ bb[i]!;
   }
   return diff === 0;
+}
+
+export function formatDeviceCode(value:string):string {
+  const code=value.trim().toUpperCase();
+  if (!code || code.length>256) return code;
+  return bloodText("device_format",utf8ByteLength(code)+1,code);
 }

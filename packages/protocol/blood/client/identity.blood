@@ -1,0 +1,69 @@
+namespace aimp
+
+// Choose a 1-based index into the exact public directory snapshot. Zero
+// means reject. Cryptographic checks stay in the host after selection.
+priv fn directory_active(row: std.json.DocNode, who: str) -> bool {
+    if row.get("status") is .Some(_) && field(row,"status") != "active" { return false }
+    if row.get("revoked_at") is .Some(at) && !at.is_null() { return false }
+    if row.get("address") is .Some(_) && field(row,"address") != who { return false }
+    true
+}
+
+@export("aimp_directory_device") pub fn aimp_directory_device(input: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let n = doc.root()
+    let record = n.get("record") ?? return 0
+    let action = field(n,"action")
+    if !cli_in(action,"inbox,reply,service,participant,file") { return 0 }
+    let who = field(n,"peer")
+    let address = parse_address(who) ?? return 0
+    if who != address.address || who != field(record,"address") { return 0 }
+    if action == "file" || action == "participant" || record.get("aimp_uri") is .Some(_) {
+        let name = address.name
+        let domain = address.domain
+        let handle = address.handle
+        if field(record,"aimp_uri") != "agent://$handle.$domain/$name" { return 0 }
+    }
+    let id = field(n,"deviceId")
+    let expected = field(n,"expected")
+    let key = field(n,"key")
+    if action == "file" && (id.is_empty() || key.is_empty() || expected.is_empty()) { return 0 }
+    if (action == "inbox" || action == "service") && expected.is_empty() { return 0 }
+    let wanted = expected.clone()
+    let pinned = key.clone()
+    if n.get("pin") is .Some(p) {
+        let fingerprint = field(p,"keyFingerprint")
+        if field(p,"address") != who || fingerprint.is_empty() ||
+            (!wanted.is_empty() && wanted != fingerprint) { return 0 }
+        wanted = fingerprint.clone()
+        pinned = field(p,"publicKeyB64").clone()
+        if pinned.is_empty() { return 0 }
+    } else if action == "service" || (action == "reply" && n.get("expected") is .Some(_)) { return 0 }
+    let devices = record.get("devices") ?? return 0
+    if !devices.is_array() { return 0 }
+    let it = devices.elems()
+    let i: u32 = 0
+    let found: u32 = 0
+    loop {
+        let .Some(row) = it.next(devices) else { break }
+        i += 1
+        let device = field(row,"device_id")
+        let public_key = field(row,"public_key_b64")
+        let fingerprint = field(row,"key_fingerprint")
+        // A file binds the pair, so another row duplicating either half
+        // also invalidates the selected identity.
+        if action == "file" {
+            if device != id && public_key != key { continue }
+            if device != id || public_key != key { return 0 }
+        } else if !wanted.is_empty() && fingerprint != wanted {
+            if !pinned.is_empty() && public_key == pinned { return 0 }
+            continue
+        }
+        if action == "participant" && wanted.is_empty() && !directory_active(row,who) { continue }
+        if found != 0 || !directory_active(row,who) || device.is_empty() || public_key.is_empty() ||
+            fingerprint.is_empty() || (!wanted.is_empty() && fingerprint != wanted) ||
+            (!pinned.is_empty() && public_key != pinned) { return 0 }
+        found = i
+    }
+    found
+}

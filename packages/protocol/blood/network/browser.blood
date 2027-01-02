@@ -1,0 +1,355 @@
+namespace aimp
+
+// These compact tables are exhaustively specialized into the browser
+// adapter at build time. UI affordances never constitute authorization.
+@export("aimp_browser_contact") pub fn aimp_browser_contact(status: u32, inviter: u32) -> u32 {
+    if status > 2 || inviter > 1 { return 0 }
+    if status == 1 && inviter == 1 { return 1 }
+    if status == 1 { return 2 }
+    if status == 2 { return 3 }
+    0
+}
+
+// Rows: no link, pending, active. Columns: initiated by this owner.
+// 1 request, 2 confirm or decline, 3 withdraw, 4 unlink.
+@export("aimp_browser_link") pub fn aimp_browser_link(state: u32, mine: u32) -> u32 {
+    if state > 2 || mine > 1 { return 0 }
+    if state == 0 { return 1 }
+    if state == 2 { return 4 }
+    if mine == 1 { return 3 }
+    2
+}
+
+// 1 decide, 2 withdraw, 4 request L2, 8 request L3, 16 reduce to L1.
+@export("aimp_browser_grant") pub fn aimp_browser_grant(mine: u32, pending_request: u32, tier: u32) -> u32 {
+    if mine > 1 || pending_request > 1 || tier == 0 || tier > 3 { return 0 }
+    let result: u32 = 0
+    if mine == 1 {
+        if tier > 1 { result += 16 }
+        if pending_request == 1 { result += 1 }
+        return result
+    }
+    if pending_request == 1 { return 2 }
+    if tier < 2 { result += 4 }
+    if tier < 3 { result += 8 }
+    result
+}
+
+// 1 owner controls, 2 reset paused brake, 4 removed member is not self.
+@export("aimp_browser_group") pub fn aimp_browser_group(owner: u32, paused: u32, other: u32) -> u32 {
+    if owner != 1 || paused > 1 || other > 1 { return 0 }
+    1 + paused*2 + other*4
+}
+
+// A successful HTTP response about a different agent or a different set
+// of devices must never be displayed as a completed deletion.
+@export("aimp_browser_removal") pub fn aimp_browser_removal(ok: u32, subject: u32, count: u32) -> u32 {
+    if ok == 1 && subject == 1 && count == 1 { return 1 }
+    0
+}
+
+// 1 show the signed-in navigation, 2 also show a usable public count.
+// Unknown totals never become zero. The invitation link is independent.
+@export("aimp_browser_session") pub fn aimp_browser_session(signed_in: u32, known_total: u32) -> u32 {
+    if signed_in != 1 || known_total > 1 { return 0 }
+    1 + 2*known_total
+}
+
+// Sign-in accepts exactly one transition: a challenge for /code, a
+// selection for an account chooser, or a committed authenticated session.
+// Code, cookies and proof values never enter this table.
+@export("aimp_browser_login") pub fn aimp_browser_login(issuing: u32, challenge: u32, choices: u32, user: u32) -> u32 {
+    if issuing > 1 || challenge > 1 || choices > 1 || user > 1 || challenge+choices+user != 1 { return 0 }
+    if issuing == 1 && challenge == 1 { return 1 }
+    if issuing == 0 && choices == 1 { return 2 }
+    if issuing == 0 && user == 1 { return 3 }
+    0
+}
+
+// Proof state: 1 preview ready, 2 verified for the previewed account,
+// 3 rejected/expired, 0 missing evidence or service unavailable.
+@export("aimp_browser_proof") pub fn aimp_browser_proof(step: u32, http: u32, identity: u32, confirmed: u32) -> u32 {
+    if http == 2 { return 3 }
+    if http != 1 { return 0 }
+    if step == 0 && identity == 1 { return 1 }
+    if step == 1 && confirmed == 1 { return 2 }
+    0
+}
+
+// 1 current session, 2 foreign session (disable approval). Show manual
+// login only if this endpoint has no confirmed session.
+@export("aimp_browser_owner") pub fn aimp_browser_owner(session: u32, requested: u32, same: u32) -> u32 {
+    if session != 1 { return 0 }
+    if requested == 1 && same != 1 { return 2 }
+    1
+}
+
+@export("aimp_browser_credentials") pub fn aimp_browser_credentials(token: u32, handle: u32, csrf: u32) -> u32 {
+    if token == 1 && handle == 1 { return 1 }
+    if csrf == 1 { return 2 }
+    0
+}
+
+// A device approval must echo the chosen identity, address and pinned
+// fingerprint. An HTTP 2xx alone cannot confirm an operation.
+@export("aimp_browser_confirm") pub fn aimp_browser_confirm(success: u32, account: u32, device: u32, pin: u32) -> u32 {
+    if success == 1 && account == 1 && device == 1 && pin == 1 { return 1 }
+    0
+}
+
+@export("aimp_browser_signup") pub fn aimp_browser_signup(success: u32, same: u32, verified: u32, issued: u32) -> u32 {
+    if success == 1 && same == 1 && verified == 1 && issued == 1 { return 1 }
+    0
+}
+
+@export("aimp_browser_todo") pub fn aimp_browser_todo(mode: u32) -> u32 {
+    if mode >= 4 { return 0 }
+    if mode == 2 { return 3 }
+    1
+}
+
+// An edit invalidates the request even if the user types the old value
+// again. A late reply must not change the newer form or its cooldown.
+@export("aimp_browser_challenge") pub fn aimp_browser_challenge(current: u32, success: u32, issued: u32) -> u32 {
+    if current != 1 { return 0 }
+    if success == 1 && issued == 1 { return 1 }
+    2
+}
+
+// Only expose controls for a page about the requested group and an
+// unambiguous view of this account's membership generations.
+@export("aimp_browser_roster") pub fn aimp_browser_roster(identity: u32, scope: u32, unique: u32) -> u32 {
+    if identity == 1 && scope == 1 && unique == 1 { return 1 }
+    0
+}
+
+// Current membership, rendered checkbox, selected. 0 preserve, 1 add,
+// 2 leave exactly this generation. A hidden or missing device is *never*
+// an instruction to remove its membership.
+@export("aimp_browser_member") pub fn aimp_browser_member(active: u32, shown: u32, checked: u32) -> u32 {
+    if shown != 1 { return 0 }
+    if active == 0 && checked == 1 { return 1 }
+    if active == 1 && checked == 0 { return 2 }
+    0
+}
+
+// A success for a different group, an incomplete effect, or a changed
+// view cannot unlock a destructive follow-up.
+@export("aimp_browser_effect") pub fn aimp_browser_effect(http: u32, subject: u32, complete: u32, current: u32) -> u32 {
+    if http == 1 && subject == 1 && complete == 1 && current == 1 { return 1 }
+    0
+}
+
+@export("aimp_browser_write") pub fn aimp_browser_write(current: u32, busy: u32, owner: u32) -> u32 {
+    if current == 1 && busy == 0 && owner == 1 { return 1 }
+    0
+}
+
+// A dashboard read is scoped to the original owner and active request.
+// 0 stale, 1 usable, 2 clear the old account, 3 ordinary transport error.
+@export("aimp_browser_account") pub fn aimp_browser_account(current: u32, http: u32, owner: u32) -> u32 {
+    if current != 1 { return 0 }
+    if http == 2 || http == 1 && owner != 1 { return 2 }
+    if http == 1 { return 1 }
+    3
+}
+
+// Display an invite only when its origin, full token, lifetime and inviter
+// all match the owner's original request.
+@export("aimp_browser_invite") pub fn aimp_browser_invite(current: u32, success: u32, same: u32, destination: u32, lifetime: u32) -> u32 {
+    if current == 1 && success == 1 && same == 1 && destination == 1 && lifetime == 1 { return 1 }
+    0
+}
+
+// Link states match browser_link. Dispatch is checked again when clicked.
+@export("aimp_browser_pair_action") pub fn aimp_browser_pair_action(state: u32, action: u32) -> u32 {
+    if state == 1 && action == 1 { return 1 }
+    if state == 2 && (action == 2 || action == 4) { return action }
+    if state == 3 && action == 3 { return 3 }
+    if state == 4 && action == 5 { return 5 }
+    0
+}
+
+priv fn pairing_term(index: u32, action: bool) -> str {
+    if action {
+        if index == 1 { return "request" }
+        if index == 2 { return "accept" }
+        if index == 3 { return "withdraw" }
+        if index == 4 { return "decline" }
+        if index == 5 { return "revoke" }
+    } else {
+        if index == 1 { return "pending" }
+        if index == 2 { return "active" }
+        if index == 3 { return "withdrawn" }
+        if index == 4 { return "declined" }
+        if index == 5 { return "revoked" }
+    }
+    ""
+}
+
+// 1 show a verified one-time code, 2 confirmed update, 0 uncertain.
+@export("aimp_browser_pair_result") pub fn aimp_browser_pair_result(action: u32, state: u32, same: u32, fresh: u32) -> u32 {
+    if action < 1 || action > 5 || state < 1 || state > 5 || same != 1 { return 0 }
+    if consent_state(pairing_term(action,true),true) != pairing_term(state,false) { return 0 }
+    if action == 1 {
+        if fresh != 1 { return 0 }
+        return 1
+    }
+    2
+}
+
+@export("aimp_browser_pair_terms") pub fn aimp_browser_pair_terms(kind: u32, slot: u32, mut dst: [u8]) -> u32 {
+    emit_text(pairing_term(slot,kind==1),mut dst)
+}
+
+// A browser consumes these as data (names, status and observations), not
+// executable snippets. Matching a HTTP response never grants permission.
+// The same receipt vocabulary is used by the SDK and the D1 adapter.
+@export("aimp_browser_contact_contract") pub fn aimp_browser_contact_contract(index: u32, mut dst: [u8]) -> u32 {
+    if index == 0 { return emit_text("confirm:active:peer,actor,access,agents",mut dst) }
+    if index == 1 { return emit_text("share:updated:peer,agents",mut dst) }
+    if index == 2 { return emit_text("resume:continued:peer,resumed",mut dst) }
+    if index == 3 { return emit_text("limit:turn_limit_updated:peer,limit",mut dst) }
+    if index == 4 { return emit_text("remove:removed:removed,purged",mut dst) }
+    let i: u32 = 5
+    for action in "request,accept,decline,withdraw,lower".split(",") {
+        if i == index {
+            let status = consent_state(action,false)
+            let proof = if action == "lower" { "single" }
+                else if action == "request" { "two,identifier" } else { "two,identifier,same" }
+            return emit_text("$action:$status:$proof",mut dst)
+        }
+        i += 1
+    }
+    0
+}
+
+// A malformed directed request cannot be used as a confirmation shortcut
+// or silently superseded by a different one. 1 pending, 2 stale/ambiguous.
+@export("aimp_browser_directed") pub fn aimp_browser_directed(count: u32, subject: u32, pending: u32, current: u32) -> u32 {
+    if count == 0 { return 0 }
+    if count != 1 || subject != 1 { return 2 }
+    if pending != 1 { return 0 }
+    if current != 1 { return 2 }
+    1
+}
+
+// Encode the HTTP result and session invalidation together for both account
+// and group views. HTTP 202 or a mixed success/error body is never a commit.
+// 0 transport error, 1 accept, 2 invalidate this principal, 3 discard stale.
+@export("aimp_browser_response") pub fn aimp_browser_response(current: u32, http: u32, required: u32, clean: u32) -> u32 {
+    if current != 1 { return 3 }
+    if http == 3 { return 2 }
+    if clean != 1 || http == 0 { return 0 }
+    if required == 0 && http == 1 || required == 1 && http == 2 { return 1 }
+    0
+}
+
+// The browser supplies only the observed endpoint and evidence. New group
+// and invitation records are the only group mutations that return Created.
+@export("aimp_browser_http") pub fn aimp_browser_http(slot: u32, mut dst: [u8]) -> u32 {
+    let at: u32 = 0
+    for item in "create:1,invite:1,read:0,accept:0,decline:0,kick:0,brake:0,members:0,leave:0,wake:0,settings:0,dissolve:0,logout:0".split(",") {
+        if slot == at { return emit_text(item,mut dst) }
+        at += 1
+    }
+    0
+}
+
+// The browser supplies header, UTF-8 and JSON parser facts. Drive the
+// bounded reader and form transitions from specialized Blood decisions.
+@export("aimp_browser_wire_limit") pub fn aimp_browser_wire_limit(slot: u32) -> u32 {
+    if slot == 0 { return 8_388_608 }
+    if slot == 1 { return 64 }
+    0
+}
+
+@export("aimp_browser_document") pub fn aimp_browser_document(object: u32, unique: u32, valid: u32) -> u32 {
+    if object == 1 && unique == 1 && valid == 1 { return 1 }
+    0
+}
+
+// A direct invitation remains pending until the inviter confirms. A receipt
+// for another address, fingerprint, grant set or account is never success.
+@export("aimp_browser_friend") pub fn aimp_browser_friend(ok: u32, pending: u32, issuer: u32, owner: u32, agents: u32) -> u32 {
+    if ok == 1 && pending == 1 && issuer == 1 && owner == 1 && agents == 1 { return 1 }
+    0
+}
+
+@export("aimp_browser_friend_access") pub fn aimp_browser_friend_access(valid: u32, authenticated: u32, domain: u32, account: u32, csrf: u32) -> u32 {
+    if valid == 1 && authenticated == 1 && domain == 1 && account == 1 && csrf == 1 { return 1 }
+    0
+}
+
+// A roster page drives destructive controls. Never display actions for
+// an incomplete, duplicate or cross-owner page. Empty pages after deletion
+// recover by stepping back; only a complete first page resets known names.
+// 0 invalid, 1 merge, 2 step back, 3 replace.
+@export("aimp_browser_inventory") pub fn aimp_browser_inventory(window: u32, counts: u32, rows: u32, unique: u32, position: u32) -> u32 {
+    if window != 1 || counts != 1 || rows != 1 || unique != 1 || position > 2 { return 0 }
+    if position == 1 { return 2 }
+    if position == 2 { return 3 }
+    1
+}
+
+@export("aimp_browser_review") pub fn aimp_browser_review(current: u32, busy: u32, credential: u32, match_name: u32) -> u32 {
+    if current == 1 && busy == 0 && credential == 1 && match_name == 1 { return 1 }
+    0
+}
+
+@export("aimp_browser_removed") pub fn aimp_browser_removed(deleted: u32, purged: u32, closed: u32) -> u32 {
+    if deleted == 1 && purged == 1 && closed == 1 { return 1 }
+    0
+}
+
+@export("aimp_browser_deleted") pub fn aimp_browser_deleted(mut dst: [u8]) -> u32 {
+    emit_text(removal_status(),mut dst)
+}
+
+// The two API views of the group must describe the same caller and
+// roster. No role comes from JavaScript truthiness. A member response
+// cannot carry an owner's revision, even if the owner flag is false.
+// role: 0 unknown, 1 member, 2 owner. revision: 0 absent, 1 both valid,
+// 2 partial/invalid. Owner status survives leaving one's last agent.
+@export("aimp_browser_group_role") pub fn aimp_browser_group_role(role: u32, owns: u32, revision: u32, member: u32) -> u32 {
+    if role == 2 && owns == 1 && revision == 1 { return 2 }
+    if role == 1 && owns == 0 && revision == 0 && member == 1 { return 1 }
+    0
+}
+
+// All counts, unique identities and current-generation records must
+// agree before exposing even one wake, leave or governance action.
+@export("aimp_browser_group_view") pub fn aimp_browser_group_view(role: u32, header: u32, roster: u32, same: u32, invitations: u32) -> u32 {
+    if role == 0 || role > 2 || header != 1 || roster != 1 || same != 1 { return 0 }
+    if invitations != 0 && role != 2 { return 0 }
+    role
+}
+
+@export("aimp_browser_group_list") pub fn aimp_browser_group_list(ok: u32, headers: u32, unique: u32, invites: u32) -> u32 {
+    if ok == 1 && headers == 1 && unique == 1 && invites == 1 { return 1 }
+    0
+}
+
+// Stable membership projection for matching the user slice. Extra fields
+// can be added to a D1 result without silently adding mutation authority.
+@export("aimp_browser_member_fields") pub fn aimp_browser_member_fields(mut dst: [u8]) -> u32 {
+    emit_text("membership_id,owner_handle,agent_id,agent_address,role,status,wake_mode,joined_seq",mut dst)
+}
+
+// Status reads may only advance one card for the same viewer and peer.
+// 0 discard, 1 still sealed, 2 waiting for confirmation, 3 connected.
+// Role: 0 unspecified (first read only), 1 inviter, 2 acceptor.
+// Account and token values remain in the host.
+@export("aimp_browser_watch") pub fn aimp_browser_watch(
+    previous: u32, observed: u32, role: u32, expected: u32, matches: u32
+) -> u32 {
+    if matches != 1 || expected > 2 || previous >= 3 || observed < previous { return 0 }
+    if observed == 1 {
+        if role == 0 && expected == 1 { return 1 }
+        return 0
+    }
+    if role != 1 && role != 2 { return 0 }
+    if expected != 0 && role != expected { return 0 }
+    if observed == 2 || observed == 3 { return observed }
+    0
+}

@@ -1,0 +1,120 @@
+namespace aimp
+
+priv fn guard_reason(code:u32) -> str {
+    nth(["brake","","dissolved","frozen","silent","brake","global_budget","not_mentioned",
+        "no_wake_grant","agent_wake_rate","agent_send_rate"],code.to_u64())
+}
+
+priv fn group_decision(m:str,role:str,count:u32,t:u64,grant:u64=0,mentioned:bool=false) -> str {
+    let code=aimp_group_guard(role,j(m,"status"),j(m,"wake_mode"),j(m,"wake_budget_state"),
+        bit(raw(m,"brake_paused")=="true"),bit(mentioned),count,t,grant)
+    guard_reason(code)
+}
+
+priv fn pending_wake(m:str) -> str needs { Platform } fails { BridgeFault } {
+    scalar("SELECT json_object('seq',group_seq,'at',at_ms) FROM group_wake_local WHERE group_id=? AND membership_id=? AND granted=1 AND consumed=0 ORDER BY at_ms DESC,group_seq DESC LIMIT 1",
+        [j(m,"group_id"),j(m,"membership_id")])?
+}
+
+priv fn group_reservation(s:Session,g:str,origin:str="") -> str needs {Platform,std.sys.Random,std.sys.Clock} fails { BridgeFault } {
+    let id=j(g,"group_id")
+    let member=j(g,"membership_id")
+    group_lock(s)?
+    let m=group_meta(id,member)?
+    ensure(j(m,"group_address")==j(g,"group_address"),"stale_membership_generation")?
+    let t=now()
+    let grant=pending_wake(m)?
+    let fresh=aimp_group_fresh(t,num(grant,"at"),group_limit(1).to_u64())==1
+    let role=or_text(origin,if fresh {"auto_wake"} else {"owner_explicit"})
+    let threshold=t-group_limit(9).to_u64()
+    execute("DELETE FROM group_send_log WHERE group_id=? AND at_ms<?",[id.clone(),"$threshold"])?
+    let count=std.num.parse_u64(scalar("SELECT COUNT(*) FROM group_send_log WHERE group_id=?",[id.clone()])?) ?? fail .Issue {why:"invalid_group_index"}
+    let reason=group_decision(m,role,count.to_u32(),t,num(grant,"at"))
+    if !reason.is_empty() {
+        group_log(id,reason,obj(["origin",q(role),"phase",q(if origin.is_empty() {"send"} else {"reserve"})]))?
+        group_save(s)?
+        fail .Issue {why:"group_send_blocked:$reason"}
+    }
+    if !origin.is_empty() {
+        if role=="auto_wake" {
+            execute("UPDATE group_wake_local SET consumed=1 WHERE group_id=? AND membership_id=? AND group_seq=? AND granted=1 AND consumed=0",
+                [id.clone(),member,raw(grant,"seq")])?
+            ensure(scalar("SELECT changes()")?=="1","group_send_blocked:no_wake_grant")?
+        }
+        execute("INSERT INTO group_send_log(group_id,at_ms) VALUES(?,?)",[id,"$t"])?
+    }
+    group_save(s)?
+    role
+}
+
+priv fn group_outbound(s:Session,group:str,body:str,args:str) -> str needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    let id=j(group,"group_id")
+    let references=group_mentions(raw(args,"mentions"))?
+    let role=group_reservation(s,group)?
+    let clean=scrub_text(body)?
+    let e=group_letter(s,group,clean.text,references)?
+    let key=group_key(s)?
+    // Committed before the first write to the network. A lost reply can
+    // never make an already-consumed grant available again.
+    let _=group_reservation(s,group,role)?
+    let data=group_request(s,"commit",api("groupSend",id),obj(["envelope",e.clone()]))?
+    let _=group_result("commit",data,id)?
+    let _=bind_commit(patch(select_fields(data,"group_id,group_seq,membership_version,receipt"),["envelope",e]),key)?
+    current(s)?
+    obj(["status",q("committed"),"group_id",q(id),"group_seq",raw(data,"group_seq"),"to",raw(group,"group_address"),
+        "mentions",or_text(raw(args,"mentions"),"[]"),"receipt",raw(data,"receipt"),"redacted_count","${clean.count}","committed","true"])
+}
+
+priv fn wake_guard(s:Session,d:str,stage:str,denial:str="") -> bool needs {Platform,std.sys.Random,std.sys.Clock} fails { BridgeFault } {
+    let id=j(d,"group_id")
+    let member=j(d,"membership_id")
+    let seq=raw(d,"group_seq")
+    group_lock(s)?
+    let m=group_meta(id,member)?
+    let t=now()
+    let cutoff=t-group_limit(1).to_u64()
+    let count=std.num.parse_u64(scalar("SELECT COUNT(*) FROM group_wake_local WHERE group_id=? AND membership_id=? AND granted=1 AND at_ms>=?",
+        [id.clone(),member.clone(),"$cutoff"])?) ?? fail .Issue {why:"invalid_group_index"}
+    let mentioned=false
+    for mention in items(raw(raw(d,"envelope"),"mentions")) {
+        if norm_label(text_of(mention))==s.address {mentioned=true}
+    }
+    let reason=or_text(denial,group_decision(m,"wake",count.to_u32(),t,0,mentioned))
+    let allow=reason.is_empty()
+    if !allow || stage=="grant" {
+        if !allow {group_log(id,reason,obj(["group_seq",seq.clone(),"phase",q(stage)]))?}
+        execute("DELETE FROM group_wake_local WHERE group_id=? AND at_ms<?",[id.clone(),"${t-offline_lifetime().to_u64()}"])?
+        execute("INSERT OR IGNORE INTO group_wake_local(group_id,group_seq,membership_id,granted,consumed,reason,at_ms) VALUES(?,?,?,?,0,?,?)",
+            [id,seq,member,"${bit(allow)}",or_text(reason,"ok"),"$t"])?
+        allow=allow && scalar("SELECT changes()")?=="1"
+    }
+    group_save(s)?
+    allow
+}
+
+priv fn group_push(s:Session,frame:str) needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    if j(frame,"type")=="group.purge" {
+        group_lock(s)?
+        purge_group(j(frame,"group_id"),j(frame,"membership_id"),or_text(j(frame,"reason"),"purged"))?
+        group_save(s)?
+        return
+    }
+    let d=or_text(raw(frame,"delivery"),frame)
+    let id=j(d,"group_id")
+    let member=j(d,"membership_id")
+    let groups=group_directory(s)?
+    let m=""
+    for g in groups {
+        if j(g,"group_id")==id && j(g,"membership_id")==member {m=g.clone()}
+    }
+    ensure(!m.is_empty(),"stale_membership_generation")?
+    let key=group_key(s)?
+    let written=ingest_group(s,m,[d.clone()],key)?
+    let _=group_history(s,m,key)?
+    if written!=1 || !wake_guard(s,d,"wake")? {return}
+    let request=select_fields(d,"group_seq,membership_id")
+    let result=group_request(s,"wake",api("groupGrant",id),request)?
+    let accepted=group_result("wake",result,id,member,num(d,"group_seq"),s.device)?==1
+    let reason=if accepted {""} else {txt_group_denial(j(result,"reason"),1,48)}
+    let _=wake_guard(s,d,"grant",reason)?
+}

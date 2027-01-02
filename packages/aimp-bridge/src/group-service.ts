@@ -1,9 +1,11 @@
+import {OperatorNotice} from "./diagnostics.ts";
 /**
  * Bridge-side Group G1 orchestration: routing, verify, store, pull, wake, purge.
  */
 
 import {
-  createSignedGroupEnvelope,
+  bloodNumber, bloodText, bloodReal, verifyGroupReceipt,
+  createSignedGroupEnvelope,checkGroupBinding,
   deriveShortGroupId,
   validateGroupMentions,
   type GroupRoster,
@@ -11,15 +13,14 @@ import {
 import type { AimpBridgeClient } from "./client.ts";
 import { redactOutboundSecrets } from "./security.ts";
 import {
-  GROUP_MEMBER_FULL_LIST_MAX,
-  GROUP_MEMBER_TOP_ACTIVE,
+  GroupRelayError,
   type GroupDelivery,
   type GroupPurgeFrame,
   type GroupSendOrigin,
   type GroupSummary,
 } from "./group-contract.ts";
 import { GroupRelayClient } from "./group-relay.ts";
-import { GroupStore, type StoredGroupMeta } from "./group-store.ts";
+import { GroupStore, type StoredGroupMeta, type StoredGroupMessage } from "./group-store.ts";
 import {
   GroupNameCache,
   formatRouteFailure,
@@ -27,14 +28,23 @@ import {
   type ContactName,
   type RouteResult,
 } from "./group-route.ts";
-import { contiguousMessages, formatGroupInboxEntry, type GroupInboxEntry } from "./group-format.ts";
-import { diagnose, evaluateAutoSend, evaluateWakeEligibility } from "./group-brake.ts";
+import { formatGroupInboxEntry, type GroupInboxEntry } from "./group-format.ts";
+import { diagnose, evaluateAutoSend, evaluateWakeEligibility, groupDecision } from "./group-brake.ts";
 import {
   loadPinnedRelayGroupKey,
   pinRelayGroupKey,
   verifyAndPinRoster,
   verifyInboundGroupDelivery,
 } from "./group-verify.ts";
+
+function ingress(sequence: number, membershipId: string, meta: StoredGroupMeta | null): number {
+  const action = bloodNumber("group_ingress", BigInt(sequence), BigInt(meta?.joined_seq ?? 0),
+    BigInt(meta?.last_seq ?? 0), Number(meta?.membership_id === membershipId));
+  if (action === 2) throw new Error("stale_membership_generation");
+  if (action === 3) throw new Error("history_before_joined_seq");
+  if (action !== 1 && action !== 4) throw new Error("invalid_group_seq");
+  return action;
+}
 
 export interface GroupInboxView {
   group_id: string;
@@ -57,8 +67,13 @@ export class GroupService {
     readonly client: AimpBridgeClient,
     relayUrlOverride?: string,
   ) {
-    this.store = new GroupStore(client.store.dataDir);
     this.relay = new GroupRelayClient(client, relayUrlOverride);
+    this.store = new GroupStore(client.store,relayUrlOverride,this.relay.current);
+  }
+
+  private visibility(row:GroupSummary|StoredGroupMeta) {
+    return bloodNumber("group_visibility",Number(this.store.isPurged(row.group_id,row.membership_id)),
+      row.status,Number(!!row.brake_paused),row.wake_budget_state);
   }
 
   private metaFromSummary(g: GroupSummary, rosterJson: string | null = null): StoredGroupMeta {
@@ -71,7 +86,7 @@ export class GroupService {
       joined_seq: g.joined_seq,
       membership_version: g.membership_version,
       wake_mode: g.my_wake_mode,
-      brake_paused: Boolean(g.brake_paused) || g.wake_budget_state === "braked",
+      brake_paused: this.visibility(g)===2,
       status: g.status,
       member_count: g.member_count,
       wake_budget_state: g.wake_budget_state,
@@ -82,28 +97,24 @@ export class GroupService {
 
   private truncateMembers(g: GroupSummary): GroupSummary {
     const members = g.members ?? [];
-    if (g.member_count <= GROUP_MEMBER_FULL_LIST_MAX || members.length <= GROUP_MEMBER_FULL_LIST_MAX) {
-      return { ...g, members };
-    }
-    const ranked = [...members].sort((a, b) => {
-      const ta = a.last_active_at ? Date.parse(a.last_active_at) : 0;
-      const tb = b.last_active_at ? Date.parse(b.last_active_at) : 0;
-      return tb - ta;
-    });
-    return { ...g, members: ranked.slice(0, GROUP_MEMBER_TOP_ACTIVE) };
+    const times = members.map(m => m.last_active_at ? Date.parse(m.last_active_at) : null);
+    const result = bloodText("group_rank",512,JSON.stringify({times}),g.member_count);
+    return { ...g, members: result === "all" ? members : result.split(",").map(i => members[Number(i)]!) };
   }
 
   async ensureRelayKey(inline?: { relay_public_key_b64?: string; relay_key_fingerprint?: string }): Promise<string> {
+    this.relay.current();
     const pinned = loadPinnedRelayGroupKey(this.client.store);
     if (inline?.relay_public_key_b64) {
-      return pinRelayGroupKey(this.client.store, inline.relay_public_key_b64, inline.relay_key_fingerprint);
+      return pinRelayGroupKey(this.client.store, inline.relay_public_key_b64, inline.relay_key_fingerprint,this.relay.current);
     }
     if (pinned) return pinned;
     const key = await this.relay.fetchRelayKey();
-    return pinRelayGroupKey(this.client.store, key.relay_public_key_b64, key.relay_key_fingerprint);
+    return pinRelayGroupKey(this.client.store, key.relay_public_key_b64, key.relay_key_fingerprint,this.relay.current);
   }
 
   async refreshDirectory(force = false): Promise<GroupSummary[]> {
+    this.relay.current();
     if (!force && !this.cache.stale()) return this.cache.snapshot();
     const listed = await this.relay.listGroups();
     if (listed.relay_public_key_b64) {
@@ -111,24 +122,33 @@ export class GroupService {
     } else if (listed.groups.length > 0) {
       await this.ensureRelayKey();
     }
-    for (const g of listed.groups) {
-      if (this.store.isPurged(g.group_id, g.membership_id)) continue;
-      this.store.clearPurgeForNewMembership(g.group_id, g.membership_id);
-      this.store.upsertMeta(this.metaFromSummary(g));
-    }
-    this.cache.put(listed.groups);
-    return listed.groups;
+    const active: GroupSummary[] = [];
+    await this.store.withDelivery(async () => {
+      this.relay.current();
+      for (const g of listed.groups) {
+        if (this.store.isPurged(g.group_id, g.membership_id)) continue;
+        this.store.upsertMeta(this.metaFromSummary(g));
+        active.push(g);
+      }
+    });
+    this.relay.current();
+    this.cache.put(active);
+    return active;
   }
 
   async listContactsGroups(): Promise<GroupSummary[]> {
     try {
       const groups = await this.refreshDirectory(true);
       return groups
-        .filter((g) => !this.store.isPurged(g.group_id, g.membership_id) && g.status !== "dissolved")
+        .filter((g) => this.visibility(g)!==0)
         .map((g) => this.truncateMembers(g));
-    } catch {
+    } catch (error) {
+      this.relay.current();
+      const http=error instanceof GroupRelayError?error.status:0;
+      const io=error instanceof TypeError || (error instanceof DOMException && error.name==="TimeoutError");
+      if(!bloodNumber("group_fallback",http,Number(io)))return [];
       return this.store.listMeta()
-        .filter((m) => m.status !== "dissolved")
+        .filter((m) => this.visibility(m)!==0)
         .map((m) => this.store.summaryFromMeta(m));
     }
   }
@@ -153,9 +173,11 @@ export class GroupService {
 
   async resolveTarget(query: string, contacts: ContactName[]): Promise<RouteResult> {
     let groups = await this.refreshDirectory(false);
+    this.relay.current();
     let result = resolveExactRoute({ query, groups, contacts });
     if (!result.ok) {
       groups = await this.refreshDirectory(true);
+      this.relay.current();
       result = resolveExactRoute({ query, groups, contacts });
     }
     return result;
@@ -166,141 +188,124 @@ export class GroupService {
     const fetched = await this.relay.getRoster(groupId);
     if (fetched.roster.group_id !== groupId) throw new Error("roster_group_mismatch");
     if (fetched.relay_public_key_b64) {
-      await pinRelayGroupKey(this.client.store, fetched.relay_public_key_b64, fetched.relay_key_fingerprint);
+      await pinRelayGroupKey(this.client.store, fetched.relay_public_key_b64, fetched.relay_key_fingerprint,this.relay.current);
     }
     return verifyAndPinRoster({
       store: this.client.store,
       groupStore: this.store,
       roster: fetched.roster,
+      current:this.relay.current,
       relayPublicKeyB64: loadPinnedRelayGroupKey(this.client.store) ?? relayKey,
     });
   }
 
+  /** Called by the authenticated inbox adapter after Blood accepted the original frame. */
+  async onGroupFrame(frame: { type: string; [key: string]: unknown }): Promise<void> {
+    this.relay.current();
+    if (frame.type === "group.purge") {
+      this.applyPurge({ group_id: frame.group_id as string, membership_id: frame.membership_id as string,
+        reason: typeof frame.reason === "string" ? frame.reason : "purged" });
+      return;
+    }
+    await this.ingestDelivery((frame.delivery ?? frame) as GroupDelivery);
+  }
+
   async ingestDelivery(delivery: GroupDelivery, opts?: { nowMs?: number }): Promise<{ stored: boolean; wake: boolean }> {
-    let meta = this.store.loadMeta(delivery.group_id);
-    if (!meta && !(delivery.membership_id && this.store.isPurged(delivery.group_id,delivery.membership_id))) {
+    return this.store.withDelivery(() => this.ingestVerified(delivery, opts));
+  }
+
+  private async ingestVerified(delivery: GroupDelivery, opts?: { nowMs?: number }): Promise<{ stored: boolean; wake: boolean }> {
+    const generation=(refreshed:number)=>{
+      this.relay.current();
+      const meta=this.store.loadMeta(delivery.group_id);
+      const membershipId=delivery.membership_id || meta?.membership_id;
+      const state=bloodNumber("group_membership",refreshed,Number(!!meta),Number(!!membershipId),
+        Number(membershipId===meta?.membership_id),Number(!!membershipId && this.store.isPurged(delivery.group_id,membershipId)));
+      return {state,meta,membershipId};
+    };
+    let scope=generation(0);
+    if(scope.state===1) {
       await this.refreshDirectory(true);
-      meta = this.store.loadMeta(delivery.group_id);
+      scope=generation(1);
     }
-    const membershipId = delivery.membership_id || meta?.membership_id;
-    if (!membershipId) throw new Error("unknown_group_membership");
-    if (this.store.isPurged(delivery.group_id, membershipId)) {
-      throw new Error("group_purged_generation");
-    }
-    if (!meta || meta.membership_id !== membershipId) {
-      throw new Error("stale_membership_generation");
-    }
+    const {state,meta,membershipId}=scope;
+    if(state===3)throw Error("unknown_group_membership");
+    if(state===4)throw Error("group_purged_generation");
+    if(state!==2 || !meta || !membershipId)throw Error("stale_membership_generation");
     const roster = await this.loadVerifiedRoster(delivery.group_id);
-    const self = this.client.store.requireConfig().address;
-    if (!roster.members.some(m => m.membership_id === membershipId && !m.revoked_at && m.agent_address === self)) {
-      throw new Error("stale_membership_generation");
-    }
-    const relayKey = loadPinnedRelayGroupKey(this.client.store);
-    if (!relayKey) throw new Error("relay_key_unpinned");
-    await verifyInboundGroupDelivery({
-      envelope: delivery.envelope,
-      receipt: delivery.receipt,
-      roster,
-      relayPublicKeyB64: relayKey,
-      expectedGroupId: delivery.group_id,
-      expectedSeq: delivery.group_seq,
-      nowMs: opts?.nowMs,
-    });
-    if (meta && delivery.group_seq <= meta.joined_seq) {
-      throw new Error("history_before_joined_seq");
-    }
-    if (delivery.group_seq <= meta.last_seq && this.store.fullyIndexed(
-      delivery.group_id, membershipId, delivery.group_seq, delivery.envelope, delivery.receipt,
-    )) return { stored:false, wake:false };
-    const latest = this.store.loadMeta(delivery.group_id);
-    if (!latest || latest.membership_id !== membershipId) throw new Error("stale_membership_generation");
-    if (delivery.group_seq > latest.last_seq) {
-      this.store.upsertMeta({ ...latest, last_seq: delivery.group_seq });
-    }
-    const stored = this.store.insertMessage({
-      group_id: delivery.group_id,
-      group_seq: delivery.group_seq,
-      membership_id: membershipId,
-      sender_membership_id: delivery.envelope.sender_membership_id,
-      sender_agent: delivery.envelope.sender_agent,
-      mentions: delivery.envelope.mentions,
-      body: delivery.envelope.body,
-      envelope: delivery.envelope,
-      receipt: delivery.receipt,
-      received_at: new Date().toISOString(),
-    });
-    const joined = meta?.joined_seq ?? 0;
-    this.store.advanceContiguousCursor(delivery.group_id, membershipId, joined);
+    const msg = await this.verifyRow(meta, roster, delivery, opts?.nowMs);
+    this.relay.current();
+    if (this.store.fullyIndexed(delivery.group_id, membershipId, delivery.group_seq,
+      delivery.envelope, delivery.receipt, delivery.envelope_json)) return { stored:false, wake:false };
+    const stored = this.store.insertPage([msg], roster.membership_version) === 1;
     await this.fillGaps(delivery.group_id);
     const wake = stored ? await this.maybeWake(delivery) : false;
     return { stored, wake };
   }
 
-  async fillGaps(groupId: string): Promise<{ history_expired: boolean; expired_before_seq?: number }> {
-    const meta = this.store.loadMeta(groupId);
-    if (!meta) return { history_expired: false };
-    if (this.store.isPurged(groupId, meta.membership_id)) {
-      throw new Error("group_purged_generation");
-    }
-    let gap = this.store.firstGap(groupId, meta.membership_id, meta.joined_seq);
-    const acked = this.store.loadAckedSeq(groupId, meta.membership_id, meta.joined_seq);
-    if (gap == null && meta.last_seq > acked) gap = acked + 1;
-    if (gap == null) return { history_expired: false };
-
-    const pulled = await this.relay.pull(groupId, gap, meta.last_seq || undefined);
-    if (pulled.history_expired) {
-      diagnose(this.store, groupId, "history_expired", { from_seq: gap, expired_before_seq: pulled.expired_before_seq });
-      return { history_expired: true, expired_before_seq: pulled.expired_before_seq };
-    }
-    for (const msg of pulled.messages) {
-      if (this.store.isPurged(groupId, meta.membership_id)) throw new Error("group_purged_generation");
-      if (msg.group_id !== groupId || (msg.membership_id && msg.membership_id !== meta.membership_id)) {
-        throw new Error("stale_membership_generation");
-      }
-      await this.ingestWithoutPull(msg);
-    }
-    this.store.advanceContiguousCursor(groupId, meta.membership_id, meta.joined_seq);
-    return { history_expired: false };
+  /** Push and historical reads share the same cryptographic and membership checks. */
+  private async verifyRow(meta: StoredGroupMeta, roster: GroupRoster, delivery: GroupDelivery,
+    nowMs?: number): Promise<StoredGroupMessage> {
+    const { group_id, membership_id } = meta;
+    const self = this.client.store.requireConfig().address;
+    const current = roster.members.some(m => m.membership_id === membership_id && !m.revoked_at && m.agent_address === self);
+    const same = delivery.group_id === group_id && delivery.membership_id === membership_id;
+    if (!Number.isSafeInteger(delivery.membership_version) || delivery.membership_version < 1 ||
+        !bloodNumber("group_snapshot", Number(same), Number(current), BigInt(roster.membership_version),
+          BigInt(meta.membership_version), BigInt(delivery.membership_version))) throw Error("stale_membership_generation");
+    ingress(delivery.group_seq, membership_id, meta);
+    const relayKey = loadPinnedRelayGroupKey(this.client.store);
+    if (!relayKey) throw Error("relay_key_unpinned");
+    const { group_seq, envelope, envelope_json, receipt, membership_version } = delivery;
+    await verifyInboundGroupDelivery({
+      envelope, receipt, roster, relayPublicKeyB64: relayKey, expectedGroupId: group_id, expectedSeq: group_seq,
+      membershipVersion: membership_version, original: envelope_json, nowMs,
+    });
+    return {
+      group_id, group_seq, membership_id, envelope, envelope_json, receipt,
+      sender_membership_id: envelope.sender_membership_id, sender_agent: envelope.sender_agent,
+      mentions: envelope.mentions, body: envelope.body, received_at: new Date().toISOString(),
+    };
   }
 
-  private async ingestWithoutPull(delivery: GroupDelivery): Promise<void> {
-    const meta = this.store.loadMeta(delivery.group_id);
-    const membershipId = delivery.membership_id || meta?.membership_id;
-    if (!membershipId || this.store.isPurged(delivery.group_id, membershipId)) {
-      throw new Error("group_purged_generation");
-    }
-    const roster = await this.loadVerifiedRoster(delivery.group_id);
-    const self = this.client.store.requireConfig().address;
-    if (!roster.members.some(m => m.membership_id === membershipId && !m.revoked_at && m.agent_address === self)) {
-      throw new Error("stale_membership_generation");
-    }
-    const relayKey = loadPinnedRelayGroupKey(this.client.store);
-    if (!relayKey) throw new Error("relay_key_unpinned");
-    await verifyInboundGroupDelivery({
-      envelope: delivery.envelope,
-      receipt: delivery.receipt,
-      roster,
-      relayPublicKeyB64: relayKey,
-      expectedGroupId: delivery.group_id,
-      expectedSeq: delivery.group_seq,
-    });
-    if (meta && membershipId !== meta.membership_id) throw new Error("stale_membership_generation");
-    if (meta && delivery.group_seq <= meta.joined_seq) throw new Error("history_before_joined_seq");
-    this.store.insertMessage({
-      group_id: delivery.group_id,
-      group_seq: delivery.group_seq,
-      membership_id: membershipId,
-      sender_membership_id: delivery.envelope.sender_membership_id,
-      sender_agent: delivery.envelope.sender_agent,
-      mentions: delivery.envelope.mentions,
-      body: delivery.envelope.body,
-      envelope: delivery.envelope,
-      receipt: delivery.receipt,
-      received_at: new Date().toISOString(),
+  async fillGaps(groupId: string): Promise<{ history_expired: boolean; expired_before_seq?: number }> {
+    return this.store.withDelivery(async () => {
+      this.relay.current();
+      const meta = this.store.loadMeta(groupId);
+      if (!meta) return { history_expired: false };
+      const { membership_id: member, joined_seq: joined, last_seq: target } = meta;
+      const advance = () => this.store.advanceContiguousCursor(groupId, member, joined);
+      let through = advance();
+      const step = (previous: number, rows: number, sameJoin: boolean, expired: boolean) =>
+        bloodNumber("group_sync", BigInt(through), BigInt(target), BigInt(previous),
+          Number(this.store.loadMeta(groupId)?.membership_id === member), Number(sameJoin), Number(expired), rows);
+      let action = step(0, 0, true, false);
+      while (action === 1) {
+        const from = through + 1;
+        const page = await this.relay.pull(groupId, from, target, member);
+        const rows = page.messages.length;
+        const sameJoin = page.joined_seq === undefined || page.joined_seq === joined;
+        action = step(0, rows, sameJoin, page.history_expired === true);
+        if (action === 3) {
+          diagnose(this.store, groupId, "history_expired", { from_seq: from, expired_before_seq: page.expired_before_seq });
+          return { history_expired: true, expired_before_seq: page.expired_before_seq };
+        }
+        if (action !== 1 || rows === 0) break;
+        const roster = await this.loadVerifiedRoster(groupId);
+        const batch: StoredGroupMessage[] = [];
+        for (const msg of page.messages) batch.push(await this.verifyRow(meta, roster, msg));
+        this.relay.current();
+        this.store.insertPage(batch, roster.membership_version);
+        through = advance();
+        action = step(from, rows, sameJoin, false);
+      }
+      if (!action) throw Error("stale_membership_generation");
+      return { history_expired: false };
     });
   }
 
   async maybeWake(delivery: GroupDelivery): Promise<boolean> {
+    this.relay.current();
     const meta = this.store.loadMeta(delivery.group_id);
     if (!meta) return false;
     const self = this.client.store.requireConfig().address;
@@ -320,9 +325,10 @@ export class GroupService {
     }
     // Re-check brake immediately before claiming a grant (GRL-20).
     const latest = this.store.loadMeta(delivery.group_id);
-    if (!latest || latest.membership_id !== meta.membership_id || latest.status !== "active") return false;
-    if (latest.brake_paused || latest.wake_budget_state !== "ok" || latest.wake_mode === "silent") {
-      const reason = latest.wake_mode === "silent" ? "silent" : latest.wake_budget_state === "exhausted" ? "global_budget" : "brake";
+    if (!latest || latest.membership_id !== meta.membership_id) return false;
+    const check = groupDecision(latest, "wake", 0, Date.now(), 0, true);
+    if (!check.allow) {
+      const reason = check.reason ?? "no_wake_grant";
       diagnose(this.store, delivery.group_id, reason, { group_seq: delivery.group_seq, phase: "pre_grant" });
       this.store.recordWake(delivery.group_id, delivery.group_seq, meta.membership_id, false, reason);
       return false;
@@ -331,20 +337,18 @@ export class GroupService {
       group_seq: delivery.group_seq,
       membership_id: meta.membership_id,
     });
+    this.relay.current();
     if (!grant.granted) {
-      const reason = (grant.reason === "already_granted" ? "no_wake_grant" : grant.reason) ?? "no_wake_grant";
+      const reason = bloodText("group_denial",48,grant.reason??"",1);
       diagnose(this.store, delivery.group_id, reason, { group_seq: delivery.group_seq, phase: "grant" });
       this.store.recordWake(delivery.group_id, delivery.group_seq, meta.membership_id, false, String(reason));
       return false;
     }
-    const after = this.store.loadMeta(delivery.group_id);
-    if (!after || after.membership_id !== meta.membership_id || after.status !== "active" ||
-        after.brake_paused || after.wake_budget_state !== "ok" || after.wake_mode !== "mention_only") return false;
-    const first = this.store.recordWake(delivery.group_id, delivery.group_seq, meta.membership_id, true, "ok");
-    return first;
+    return this.store.recordWake(delivery.group_id, delivery.group_seq, meta.membership_id, true, "ok");
   }
 
   applyPurge(frame: Pick<GroupPurgeFrame, "group_id" | "membership_id" | "reason">): void {
+    this.relay.current();
     this.store.purge(frame.group_id, frame.membership_id, frame.reason);
     this.cache.invalidate();
   }
@@ -355,15 +359,18 @@ export class GroupService {
     mentions?: unknown;
     origin: GroupSendOrigin;
   }): Promise<{ status: "committed"; group_id: string; group_seq: number; receipt: unknown; redacted_count: number }> {
+    this.relay.current();
     const mentionCheck = validateGroupMentions(opts.mentions);
     if (!mentionCheck.ok) {
       throw new Error(`${mentionCheck.code}: ${mentionCheck.reason}`);
     }
-    let meta = this.store.loadMeta(opts.group.group_id) ?? this.metaFromSummary(opts.group);
-    this.store.upsertMeta(meta);
-    meta = this.store.loadMeta(opts.group.group_id)!;
-    if (this.store.isPurged(meta.group_id, meta.membership_id)) {
-      throw new Error("group_purged_generation");
+    let meta = this.store.loadMeta(opts.group.group_id);
+    if (!meta) {
+      this.store.upsertMeta(this.metaFromSummary(opts.group));
+      meta = this.store.loadMeta(opts.group.group_id);
+    }
+    if (!meta || meta.membership_id !== opts.group.membership_id || meta.group_address !== opts.group.group_address) {
+      throw Error("stale_membership_generation");
     }
     const decision = evaluateAutoSend({ meta, origin: opts.origin, store: this.store });
     if (!decision.allow) {
@@ -383,15 +390,20 @@ export class GroupService {
       body: redacted.text,
       mentions: mentionCheck.normalized,
     });
-    const committed = await this.relay.sendMessage(meta.group_id, { envelope });
     const relayKey = await this.ensureRelayKey();
-    const { verifyGroupReceipt } = await import("@aimp-relay/protocol");
+    this.relay.current();
+    const reservation = this.store.reserveSend(meta, opts.origin);
+    if (!reservation.allow) {
+      diagnose(this.store, meta.group_id, reservation.reason ?? "no_wake_grant", { origin: opts.origin, phase: "reserve" });
+      throw new Error(`group_send_blocked:${reservation.reason}`);
+    }
+    const committed = await this.relay.sendMessage(meta.group_id, { envelope });
     const recOk = await verifyGroupReceipt(committed.receipt, relayKey);
     if (!recOk.ok) throw new Error(`receipt_verify_failed:${recOk.reason}`);
-    if (opts.origin === "auto_wake") {
-      this.store.consumeWake(meta.group_id, meta.membership_id);
-    }
-    this.store.recordSend(meta.group_id);
+    await checkGroupBinding({envelope,receipt:committed.receipt,group_id:committed.group_id,
+      group_seq:committed.group_seq,membership_version:committed.membership_version});
+    this.relay.current();
+    this.cache.invalidate();
     return {
       status: "committed",
       group_id: committed.group_id,
@@ -402,38 +414,59 @@ export class GroupService {
   }
 
   originForSend(groupId: string): GroupSendOrigin {
+    this.relay.current();
     const meta = this.store.loadMeta(groupId);
     if (meta && this.store.hasUnconsumedWake(groupId, meta.membership_id)) return "auto_wake";
     return "owner_explicit";
   }
 
   async readInbox(groupQuery: string, contacts: ContactName[], limit: number): Promise<GroupInboxView> {
-    const route = await this.resolveTarget(groupQuery, contacts);
-    if (!route.ok) throw new Error(formatRouteFailure(route));
+    // The name cache is for resolution only. A fresh directory snapshot is
+    // needed to know which messages exist and which generation is current.
+    const route=resolveExactRoute({query:groupQuery,contacts,groups:await this.refreshDirectory(true)});
+    if (!route.ok) throw new OperatorNotice(formatRouteFailure(route));
     if (route.kind !== "group") {
-      throw new Error(JSON.stringify({
+      throw new OperatorNotice(JSON.stringify({
         error: "not_a_group",
         hint: "aimp_inbox(group=...) requires a group id, short ID, or exact group name.",
       }));
     }
+    this.relay.current();
     const group = route.group;
     if (this.store.isPurged(group.group_id, group.membership_id)) {
       throw new Error("group_purged_generation");
     }
     this.store.upsertMeta(this.metaFromSummary(group));
     const fill = await this.fillGaps(group.group_id);
-    const meta = this.store.loadMeta(group.group_id)!;
+    this.relay.current();
+    const meta = this.store.loadMeta(group.group_id);
+    if (!meta || meta.membership_id!==group.membership_id) throw Error("stale_membership_generation");
     const acked = this.store.advanceContiguousCursor(group.group_id, meta.membership_id, meta.joined_seq);
+    const sliced=this.store.loadWindow(group.group_id,meta.membership_id,acked,limit);
+    const count=bloodNumber("inbox_limit",bloodReal(limit));
+    if(!bloodNumber("group_window",bloodReal(meta.joined_seq),bloodReal(acked),count,sliced.length))
+      throw Error("invalid_group_index");
+    const relayKey=loadPinnedRelayGroupKey(this.client.store);
+    for(const [i,row] of sliced.entries()){
+      const proof=relayKey && await verifyGroupReceipt(row.receipt,relayKey);
+      if(!bloodNumber("group_history",bloodReal(row.group_seq),bloodReal(acked),sliced.length-1-i,
+          bloodReal(row.receipt.membership_version),bloodReal(meta.membership_version),Number(!!proof && proof.ok)))
+        throw Error("invalid_group_proof");
+    }
+    this.relay.current();
+    if(this.store.loadMeta(group.group_id)?.membership_id!==meta.membership_id)throw Error("stale_membership_generation");
     try {
       await this.relay.ack(group.group_id, { membership_id: meta.membership_id, acked_seq: acked });
     } catch (error) {
-      if (error instanceof Error && /purged|403|409/.test(error.message)) {
+      if (error instanceof GroupRelayError && (error.status === 403 || error.status === 409)) {
         throw new Error("group_purged_generation");
       }
+      throw error;
     }
-    const all = this.store.loadMessages(group.group_id);
-    const { visible, gap_at } = contiguousMessages(all, meta.joined_seq, acked);
-    const sliced = visible.slice(-limit);
+    this.relay.current();
+    if(this.store.loadMeta(group.group_id)?.membership_id!==meta.membership_id)throw Error("stale_membership_generation");
+    const gap_at = this.store.firstGap(group.group_id, meta.membership_id, meta.joined_seq)
+      ?? (meta.last_seq > acked ? acked + 1 : null);
     return {
       group_id: group.group_id,
       short_id: meta.short_id,
@@ -450,6 +483,7 @@ export class GroupService {
   }
 
   statusSnapshot(): Record<string, unknown> {
+    this.relay.current();
     return {
       groups: this.store.listMeta().map((m) => ({
         group_id: m.group_id,

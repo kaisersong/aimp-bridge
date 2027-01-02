@@ -1,0 +1,202 @@
+namespace aimp
+
+priv fn xml_text(value:str) -> str {value.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")}
+
+priv fn launch_plist(label:str,dir:str,exe:str,home:str,user:str) -> str {
+    let xml="<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>${xml_text(label)}</string>\n"
+    if !user.is_empty() {xml.push("<key>UserName</key><string>${xml_text(user)}</string>\n")}
+    xml.push("<key>EnvironmentVariables</key><dict><key>HOME</key><string>${xml_text(home)}</string></dict>\n")
+    xml.push("<key>ProgramArguments</key><array>")
+    for arg in [exe.clone(),"service","run","--data-dir",dir.clone()] {xml.push("<string>${xml_text(arg)}</string>")}
+    xml.push("</array>\n<key>WorkingDirectory</key><string>${xml_text(dir)}</string>\n")
+    xml.push("<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n")
+    xml.push("<key>ThrottleInterval</key><integer>10</integer>\n</dict></plist>\n")
+    xml
+}
+
+priv fn launch_call(boot:bool,tool:str,args:Vec<str>,input:str="") -> ProcResult needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    if !boot {return invoke(tool,args,input)?}
+    let opts:Vec<str>=["-n",tool.clone()]
+    for a in args {opts.push(a.clone())}
+    invoke("/usr/bin/sudo",opts,input)?
+}
+
+priv fn require_launch(boot:bool,tool:str,args:Vec<str>,input:str="") needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    let res=launch_call(boot,tool,args,input)?
+    ensure(res.ok,"launchd_update_failed")?
+}
+
+priv fn launch_manage(dir:str,boot:bool,action:str,snapshot:str) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let label=service_label(dir)
+    let uid=Platform.uid()
+    ensure(uid!=0,"run_as_enrolled_user")?
+    let domain=if boot {"system"} else {"gui/$uid"}
+    let base=if boot {"/Library/LaunchDaemons"} else {join_path(home_dir(),"Library/LaunchAgents")}
+    let file=join_path(base,"$label.plist")
+    let service="$domain/$label"
+    if action=="snapshot" {return read_text(file)?}
+    let ctl="/bin/launchctl"
+    let status=invoke(ctl,["print",service.clone()])?
+    ensure(status.ok || status.err.contains("Could not find service") || status.err.contains("Could not find specified service"),"launchd_status_unknown")?
+    if action=="status" {
+        if !status.ok {return "absent"}
+        for line in status.out.split("\n") {
+            let part=js_trim(line)
+            if part.starts_with("state = ") {return part[8..part.len()].clone()}
+        }
+        return "loaded"
+    }
+    let user=if boot {take_text(Platform.username())?} else {""}
+    let content=or_text(snapshot,launch_plist(label,dir,take_text(Platform.path())?,home_dir(),user))
+    if action!="remove" && status.ok && read_text(file)?==content {
+        require_launch(boot,ctl,["kickstart","-k",service])?
+        return "started"
+    }
+    if status.ok {require_launch(boot,ctl,["bootout",service])?}
+    if action=="remove" {
+        if Platform.kind(file)==1 {
+            if boot {require_launch(true,"/bin/unlink",[file])?}
+            else {ensure(Platform.remove(file)==1,"service_remove_failed")?}
+        }
+        return "removed"
+    }
+    if boot {
+        ensure(Platform.kind(file)>=0,"invalid_launch_definition")?
+        require_launch(true,"/usr/bin/tee",[file.clone()],content)?
+        require_launch(true,"/bin/chmod",["644",file.clone()])?
+    } else {mkdirs(base)?;save_bytes(file,content)?}
+    for i in 0..5 {
+        let result=launch_call(boot,ctl,["bootstrap",domain.clone(),file.clone()])?
+        if result.ok {return "started"}
+        ensure(aimp_service_bootstrap(i.to_u32(),bit(result.err.contains("Bootstrap failed: 5")))==1,"launchd_bootstrap_failed")?
+        std.time.sleep(std.time.millis(1000))
+    }
+    fail .Issue {why:"launchd_bootstrap_failed"}
+}
+
+priv fn ps_literal(v:str) -> str {"'${v.replace("'","''")}'"}
+
+priv fn scheduled_manage(dir:str,policy:str,action:str,snapshot:str) -> str needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    let path=take_text(Platform.path())?
+    let data=std.path.normalize_in(os_paths(),dir)
+    ensure(!data.contains("\"") && !data.ends_with("\\") && !data.contains("\r") && !data.contains("\n"),"invalid_service_directory")?
+    let argv="service run --data-dir \"$data\""
+    let end=j(policy,"until")
+    let expiry=if end==FOREVER || end.len()<20 {""} else {"${end[0..19]}Z"}
+    let script="$$name=${ps_literal(service_label(dir))}\n$$action=${ps_literal(action)}\n$$exe=${ps_literal(path)}\n"
+    script.push("$$arguments=${ps_literal(argv)}\n$$data=${ps_literal(data)}\n$$startup=${ps_literal(j(policy,"startup"))}\n$$end=${ps_literal(expiry)}\n")
+    script.push(TASK_SCHEDULER)
+    let raw_bytes=utf16_units(script,false)
+    let executable=join_path(env("SystemRoot"),"System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+    checked_process(executable,["-NoProfile","-NonInteractive","-EncodedCommand",b64(raw_bytes.view_of())],snapshot)?
+}
+
+priv fn schedule(dir:str,p:str,action:str,snapshot:str="") -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let startup=or_text(j(p,"startup"),"login")
+    ensure(std.path.is_abs_in(os_paths(),dir) && !dir.contains("\n") && !dir.contains("\r"),"invalid_service_directory")?
+    if startup=="external" {return if action=="status" {"external"} else {""}}
+    if TARGET.starts_with("macos") {return launch_manage(dir,startup=="boot",action,snapshot)?}
+    if TARGET.starts_with("windows") {return scheduled_manage(dir,p,action,snapshot)?}
+    if action=="status" && p.is_empty() {return "absent"}
+    fail .Issue {why:"use_external_supervisor"}
+}
+
+priv fn service_report(dir:str,p:str,state:str,action:str="") needs {std.sys.Stdio} {
+    print_line(patch(or_text(p,"{}"),["label",q(service_label(dir)),"state",maybe_text(state),
+        "action",maybe_text(action),"log",q(join_path(dir,"service.jsonl"))]))
+}
+
+priv fn retire_book(dir:str,previous:str) needs { Platform } fails { BridgeFault } {
+    let revision=j(previous,"revision")
+    if revision.is_empty() {return}
+    let file=rules_file(dir)
+    if j(record(file)?,"revision")==revision {ensure(Platform.remove(file)==1,"rules_removal_failed")?}
+}
+
+priv fn policy_for(s:Session,opts:str) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let from=j(opts,"from")
+    let startup=or_text(j(opts,"startup"),"login")
+    let since=millis(or_text(j(opts,"since"),iso()))
+    let end=j(opts,"until")
+    let until=millis(if end=="revoked" {FOREVER} else {end.clone()})
+    let rules=j(opts,"rules-only")=="true"
+    let dist=j(opts,"xiaok-dist")
+    let configured=Platform.kind(model_path())==1
+    let installed:u32=if dist.is_empty() && rules {0} else if configured && (dist.is_empty() || std.path.is_abs_in(os_paths(),dist)) {1} else {2}
+    let plan=aimp_service_install(s.address,from,startup,bit(rules),installed,since.to_f64(),until.to_f64(),now().to_f64())
+    ensure(since>0 && plan==1,if plan==6 {"xiaok_config_required"} else {"invalid_service_options"})?
+    let proxy=j(opts,"https-proxy")
+    if !proxy.is_empty() {
+        ensure(proxy.starts_with("http://") && !authority_of(proxy).is_empty() &&
+            strip_slash(proxy)=="http://${authority_of(proxy)}","invalid_proxy")?
+    }
+    obj(["address",q(s.address),"from",q(from),"since",q(stamp(since)),"until",q(stamp(until)),"startup",q(startup),
+        "dist",q(dist),"proxy",maybe_text(proxy),"revision",q("receiver_${random_hex(16)?}"),"receiver",q(receiver_stamp(s))])
+}
+
+priv fn policy_swap(dir:str,prior:str,next:str) needs { Platform, std.sys.Random } fails { BridgeFault } {
+    lock_index(dir)?
+    let file=policy_file(dir)
+    ensure(record(file)?==prior,"service_policy_changed")?
+    if next.is_empty() {ensure(Platform.remove(file)==1,"service_remove_failed")?}
+    else {save_json(file,next,prior.is_empty())?}
+    commit()?
+}
+
+priv fn service_edit(o:Options,prev:str,action:str) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let dir=o.dir
+    ensure(cli_in(action,"install,remove,status"),"invalid_service_action")?
+    let boot=TARGET.starts_with("macos") && Platform.kind("/Library/LaunchDaemons/${service_label(dir)}.plist")==1
+    let initial=if prev.is_empty() && boot {"{\"startup\":\"boot\"}"} else {prev.clone()}
+    if action=="status" {
+        service_report(dir,prev,schedule(dir,initial,action)?)
+        return 0
+    }
+    if action=="remove" {
+        let disabled=patch(or_text(prev,"{}"),["disabled","true"])
+        if !prev.is_empty() {policy_swap(dir,prev,disabled)?}
+        let _=schedule(dir,initial,action)?
+        if !prev.is_empty() {retire_book(dir,prev)?;policy_swap(dir,disabled,"")?}
+        service_report(dir,prev,"removed")
+        return 0
+    }
+    let s=session(dir)?
+    let p=policy_for(s,o.opts)?
+    let startup=j(p,"startup")
+    let previous=bit(!prev.is_empty())
+    let same=bit(startup==j(prev,"startup"))
+    let external=bit(startup=="external")
+    let plan=aimp_service_prepare(previous,same,external,bit(boot),0)
+    let snapshot=""
+    if plan==1 {
+        snapshot=schedule(dir,p,"snapshot")?
+        plan=aimp_service_prepare(previous,same,external,bit(boot),1)
+    } else if plan==2 {
+        let absent=std.text.ascii_lower_str(schedule(dir,p,"status")?)=="absent"
+        plan=aimp_service_prepare(previous,same,external,bit(boot),if absent {1} else {2})
+    }
+    ensure(plan==3,if plan==4 {"remove_service_before_changing_startup"} else {"orphaned_service"})?
+    current(s)?
+    policy_swap(dir,prev,p)?
+    let installed=schedule(dir,p,"install") catch {
+        BridgeFault.Issue {why} => {"!failed"}
+    }
+    let valid=policy_matches(dir,p)
+    let decision=aimp_service_commit(bit(record(policy_file(dir))?==p),bit(valid),bit(installed!="!failed"),previous,bit(!snapshot.is_empty()))
+    ensure(decision!=0,"service_policy_changed")?
+    if decision!=1 {
+        let replacement=if decision==4 {patch(p,["disabled","true"])} else {prev.clone()}
+        policy_swap(dir,p,replacement)?
+        let _=schedule(dir,p,if decision==2 {"restore"} else {"remove"},snapshot)?
+        if decision==4 {policy_swap(dir,replacement,"")?}
+        fail .Issue {why:"service_install_failed"}
+    }
+    retire_book(dir,prev)?
+    service_report(dir,p,"",action)
+    0
+}
+
+priv fn policy_matches(dir:str,p:str) -> bool needs { Platform, std.sys.Env } {
+    let s=session(dir) ?? return false
+    authorized(s,p)
+}

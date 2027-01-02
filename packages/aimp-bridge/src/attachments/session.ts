@@ -1,14 +1,15 @@
-import {existsSync,mkdirSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {bloodNumber,bloodReal,fieldList} from "@aimp-relay/protocol";
+import {existsSync,mkdirSync,readFileSync,rmSync} from "node:fs";
 import {join} from "node:path";
-import {canonical,check,digest,edges,hash,hex32,hex64,idOf,keyOf,keys,formats,lifetime,maxBytes,Rejected,safeText,slots,
+import {canonical,check,digest,edges,hash,hex32,hex64,idOf,keyOf,keys,routeMask,formats,lifetime,Rejected,safeText,slots,
   tickets,validateCard,validateGrid,type Card,type Edge,type Grid,type Kind,type Lease,type Packet,type Peer,type Peers,type Review,
   type Route,type Slot,type Ticket,type Turn} from "./contract.js";
-import {decodeLetter,validateLetter,certificate,load,publicCert,random,save,thread,unwrap,wrap,controlIdentity,submitControl,type ControlIdentity,
+import {decodeLetter,opening,validateLetter,certificate,confirmKeys,load,publicCert,random,save,thread,unwrap,wrap,controlIdentity,submitControl,type ControlIdentity,
   type WireEnvelope,type Stage} from "./wire.js";
 import {analysisInstruction,authorInstruction,composeSample,extract,SampleError,sampleHint,sampleReadout,summaryInstruction,type SampleRetry} from "./materials.js";
 import {assignmentFor,sampleFindings} from "./assignment.js";
 import {agreePaths,selectPaths,uncoveredPaths} from "./routing.js";
-import {Files,initialFiles,type EngineHost,type FileState,type Material,artifactName} from "./runtime.js";
+import {Files,initialFiles,type EngineHost,type FileState,type Material,checkMaterials,checkPacketBatch} from "./runtime.js";
 import {independentAdvice,reviewExcerpt,roleLabels as labels,report,reviewed,rows,validateReports,validateReview,type Completion,type Evidence} from "./evidence.js";
 import {allocate,inspectObjects,lease,type Pair} from "./storage.js";
 
@@ -22,7 +23,8 @@ export type Host=EngineHost & {
   changed:()=>void;
 };
 export type Phase="negotiating"|"preparing"|"exchanging"|"analyzing"|"confirming"|"summarizing"|"completed"|"failed"|"cancelled";
-export const terminal=(phase:Phase)=>phase==="completed"||phase==="failed"||phase==="cancelled";
+const phaseCode=(phase:Phase)=>bloodNumber("exchange_phase",phase);
+export const terminal=(phase:Phase)=>phaseCode(phase)>=7;
 type Invitation={grid:Grid;goalHash:string;cert:string};
 type Plan={goal:string;certs:Record<Slot,string>;leases:Record<string,Lease>};
 type Prepared={cards:Record<string,Card>;material:Material};
@@ -52,18 +54,52 @@ export function view(s:Job){
     rows:rows(g,s.files,s.verified?s.evidence:{...s.evidence,reports:{}}),analyses:slots.flatMap(x=>s.evidence.reviews[x]??[]),
     acknowledged:Object.values(s.dispatched).filter(m=>!!m.id).length,cloudChecks:Object.keys(s.evidence.checks).length};
 }
-export function readView(root:string,id:string){check(hex32(id));return view(load<Job>(onDisk(root,id)))}
+function checkpoint(root:string,id:string){
+  check(hex32(id));
+  const data=load<Job>(onDisk(root,id),id),g=data.g;
+  // An expired record can still be displayed. run() separately checks
+  // the live deadline and the currently enrolled identities before effects.
+  validateGrid(g,g.peers,g.start);
+  if(data.phase!=="negotiating"&&!terminal(data.phase))confirmKeys(data.certs,data.me,data.certs,g.until);
+  for(const from of slots){
+    const material=data.files.materials[from];
+    if(material!==undefined)checkMaterials(from,formats(g,from),material);
+  }
+  if(data.goal!==undefined)check(safeText(data.goal,1600)&&hash(data.goal)===data.goalHash,"invalid_journal");
+  if(data.paths){
+    const bySender=Object.fromEntries(slots.map(slot=>[slot,data.paths!.filter(edge=>edge.from===slot)]));
+    const selected=agreePaths(g,bySender,data.me,g.routes,e=>!!data.files.cards[idOf(e)]);
+    check(digest(selected)===digest(data.paths),"invalid_journal");
+  }
+  if(data.verified){
+    const plan=schedule(data);
+    if(data.me==="k")check(data.verified===validateReports(plan,data.evidence),"invalid_report");
+    else{
+      const signed=report(plan,data.me,data.files,data.evidence);
+      check(digest(signed)===digest(data.evidence.reports[data.me]),"invalid_report");
+    }
+  }
+  return data;
+}
+export function readView(root:string,id:string){return view(checkpoint(root,id))}
 export type Snapshot=ReturnType<typeof view>;
 
-export function invitation(e:WireEnvelope,own:Peer,controller:string,peer:string,since:number,allowed:Route[]){
+export function boundPeer(g:Grid,me:Slot,own:Peer,controller:string,peer:string,since:number,allowed:Route[],deadline=Number.MAX_SAFE_INTEGER){
+  return bloodNumber("exchange_binding",me,Number(g.peers.k.address===controller),Number(digest(g.peers[me])===digest(own)),
+    Number(g.peers.a.address===peer),Number(g.peers.b.address===peer),bloodReal(since),bloodReal(g.start),bloodReal(g.until),
+    bloodReal(deadline),Number(!!g.mode),routeMask(g.routes),routeMask(allowed))===1;
+}
+function boundLeases(leases:Record<string,Lease>,expected:string[]){
+  if(!leases||typeof leases!=="object"||Array.isArray(leases))return false;
+  const shapes=Object.fromEntries(Object.entries(leases).map(([name,entry])=>[name,fieldList(entry)]));
+  return bloodNumber("exchange_grants",JSON.stringify({tickets:expected,leases:shapes}))===1;
+}
+export function invitation(e:WireEnvelope,own:Peer,controller:string,peer:string,since:number,allowed:Route[],deadline?:number){
   const f=decodeLetter(e);
-  check(f.from==="k"&&f.stage==="open"&&f.to!=="k"&&e.from===controller&&e.to===own.address);
-  const invite=JSON.parse(f.data).value as Invitation;
+  const invite=opening(f) as Invitation;
   const {grid:g}=invite;
-  check(keys(invite,"cert,goalHash,grid")&&hex64(invite.goalHash)&&
-    g.start>=since&&g.peers.k.address===controller&&digest(g.peers[f.to])===digest(own)&&
-    g.peers[f.to==="a"?"b":"a"].address===peer&&(g.mode?g.routes.some(r=>allowed.includes(r)):g.routes.every(r=>allowed.includes(r))));
   validateGrid(g,g.peers);
+  check(hex64(invite.goalHash)&&boundPeer(g,f.to,own,controller,peer,since,allowed,deadline));
   validateLetter(e,f,g,f.to);
   publicCert(invite.cert,g.until);
   return {g,me:f.to,invite};
@@ -72,6 +108,8 @@ export function newGrid(peers:Peers,routes:Route[],lan:Grid["lan"],inputs:Kind[]
   const start=Date.now(),g={id:random(),peers,start,routes,lan,inputs,until:start+lifetime,...(mode?{mode}:{})};
   validateGrid(g,peers);return g;
 }
+const actions=["invalid","idle","expire","authorize","negotiate","plan","commit","listen","prepare",
+  "exchange","analyze","confirm","summarize"] as const;
 export class Exchange{
   private files:Files;
   readonly dir:string;
@@ -101,10 +139,22 @@ export class Exchange{
     job.persist();return job;
   }
   static resume(host:Host,id:string){
-    check(hex32(id));
-    const data=load<Job>(onDisk(host.root,id));
-    check(data.g.id===id&&slots.includes(data.me));
-    return new Exchange(host,data);
+    return new Exchange(host,checkpoint(host.root,id));
+  }
+  static next(host:Host,ids:string[]){
+    let invalid=0;
+    for(const id of ids){
+      if(!hex32(id)||!existsSync(onDisk(host.root,id)))continue;
+      try{
+        const data=checkpoint(host.root,id);
+        if(!terminal(data.phase))return {current:new Exchange(host,data),invalid};
+      }catch{
+        // Leave a damaged job in place so its invitation is never replayed.
+        // A healthy job in the same inbox must still get a turn.
+        invalid++;
+      }
+    }
+    return {current:undefined,invalid};
   }
   snapshot(){return view(this.s)}
   get id(){return this.s.g.id}
@@ -125,7 +175,10 @@ export class Exchange{
     this.host.changed();
   }
   private step(phase:Phase){
-    if(!this.finished&&this.s.phase!==phase){this.s.phase=phase;this.persist()}
+    if(this.finished || this.s.phase===phase)return;
+    check(bloodNumber("exchange_step",this.s.phase,phase,slots.indexOf(this.s.me))===1,"invalid_exchange_transition");
+    this.s.phase=phase;
+    this.persist();
   }
   private stop(phase:"failed"|"completed"|"cancelled",cause?:string){
     if(this.finished||this.closed)return;
@@ -146,10 +199,16 @@ export class Exchange{
     }));
   }
   close(){this.closed=true;this.files.close()}
+  private maySend(to:Slot,stage:Stage){
+    const {g,me,dispatched}=this.s;
+    const record=dispatched[thread({from:me,to,job:g.id,stage})];
+    const action=bloodNumber("exchange_control",0,Number(!!record),0,Number(!!record?.id),0);
+    check(action,"uncertain_control");
+    return action===2;
+  }
   private async send(to:Slot,stage:Stage,value:unknown){
     const {g,me,dispatched,certs}=this.s,k=thread({from:me,to,job:g.id,stage});
-    if(dispatched[k]?.id)return;
-    check(!dispatched[k],"uncertain_control");
+    if(!this.maySend(to,stage))return;
     const {body,threadId}=await wrap(g,me,to,stage,value,certs[to]);
     await this.allowed();
     const identity=controlIdentity();
@@ -172,10 +231,12 @@ export class Exchange{
     if(!list.length)return;
     const e=list[0]!,f=decodeLetter(e);
     validateLetter(e,f,g,me);
-    check(list.every(m=>m.sig===e.sig)&&(!inbound[tid]||inbound[tid]===hash(e.sig)),"conflicting_control");
+    const signature=hash(e.sig);
+    check(bloodNumber("exchange_control",1,list.length,Number(list.some(m=>m.sig!==e.sig)),
+      Number(!!inbound[tid]),Number(inbound[tid]===signature))===2,"conflicting_control");
     const data=await unwrap(g,f,readFileSync(join(this.dir,"private.pem"),"utf8"));
     check(data!==undefined&&data!==null);
-    if(!inbound[tid]){inbound[tid]=hash(e.sig);this.persist()}
+    if(!inbound[tid]){inbound[tid]=signature;this.persist()}
     return data as T;
   }
   private async start(){
@@ -190,8 +251,9 @@ export class Exchange{
         if(!hello)return false;
         publicCert(hello.cert,g.until);s.certs[from]=hello.cert;
       }
-      check(new Set(Object.values(s.certs)).size===3,"conflicting_certificate");
+      confirmKeys(s.certs,me,s.certs,g.until);
       for(const to of others(me)){
+        if(!this.maySend(to,"plan"))continue;
         const leases:Record<string,Lease>={};
         for(const t of tickets(g).filter(t=>!g.mode&&t.from===to&&t.route==="r2")){
           const k=keyOf(t);
@@ -207,11 +269,10 @@ export class Exchange{
       await this.send("k","hello",{cert:s.certs[me]});
       const p=await this.take<Plan>("k","plan");
       if(!p)return false;
-      check(keys(p,"certs,goal,leases")&&keys(p.certs,"a,b,k")&&p.certs.k===s.certs.k&&p.certs[me]===s.certs[me]&&
-        safeText(p.goal,1600)&&hash(p.goal)===s.goalHash&&new Set(Object.values(p.certs)).size===3);
-      for(const id of slots)publicCert(p.certs[id],g.until);
+      check(safeText(p.goal,1600)&&hash(p.goal)===s.goalHash);
+      confirmKeys(p.certs,me,s.certs,g.until);
       const allowed=tickets(g).filter(t=>!g.mode&&t.from===me&&t.route==="r2").map(keyOf);
-      check(keys(p.leases,allowed.sort().join(","))&&Object.values(p.leases).every(x=>keys(x,"ackGet,ackPut,get,put")));
+      check(boundLeases(p.leases,allowed),"no_upload_grant");
       s.goal=p.goal;s.certs=p.certs;s.files.leases=p.leases;
     }
     this.step("preparing");return true;
@@ -258,11 +319,7 @@ export class Exchange{
     for(const from of others(me)){
       const a=await this.take<Prepared>(from,"cards");
       if(!a)return false;
-      check(keys(a,"cards,material")&&keys(a.material,[...formats(g,from)].sort().join(",")));
-      for(const kind of formats(g,from)){
-        const m=a.material[kind]!;
-        check(keys(m,"name,sha256,size")&&m.name===artifactName(from,kind)&&hex64(m.sha256)&&Number.isSafeInteger(m.size)&&m.size>0&&m.size<=maxBytes);
-      }
+      checkMaterials(from,formats(g,from),a.material);
       const links=edges(g).filter(e=>e.from===me&&e.to===from);
       check(keys(a.cards,links.filter(e=>!g.mode||Object.hasOwn(a.cards,idOf(e))).map(idOf).sort().join(",")));
       for(const e of links){
@@ -290,7 +347,6 @@ export class Exchange{
       for(const from of others(me)){
         const proposal=await this.take<{paths:Edge[]}>(from,"routes");
         if(!proposal)return false;
-        check(keys(proposal,"paths"),"invalid_route_plan");
         proposals[from]=proposal.paths;
       }
       s.paths=agreePaths(g,proposals,me,this.host.permitted??g.routes,e=>!!s.files.cards[idOf(e)]);
@@ -300,7 +356,7 @@ export class Exchange{
     const agreed=digest({materials:s.files.materials,paths:s.paths});
     const work=tickets(schedule(s));
     for(const to of others(me)){
-      if(s.dispatched[thread({from:me,to,stage:"commit",job:g.id})]?.id)continue;
+      if(!this.maySend(to,"commit"))continue;
       const leases:Record<string,Lease>={};
       if(me==="k"){
         for(const t of work.filter(t=>t.from===to&&t.route==="r2")){
@@ -315,9 +371,9 @@ export class Exchange{
     for(const from of others(me)){
       const commit=await this.take<{agreed:string;leases:Record<string,Lease>}>(from,"commit");
       if(!commit)return false;
-      check(keys(commit,"agreed,leases")&&commit.agreed===agreed,"route_disagreement");
+      check(commit.agreed===agreed,"route_disagreement");
       const permits=from==="k"?work.filter(t=>t.from===me&&t.route==="r2").map(keyOf):[];
-      check(keys(commit.leases,permits.sort().join(","))&&Object.values(commit.leases).every(x=>keys(x,"ackGet,ackPut,get,put")),"no_upload_grant");
+      check(boundLeases(commit.leases,permits),"no_upload_grant");
       if(from==="k")s.files.leases=commit.leases;
     }
     return true;
@@ -343,10 +399,9 @@ export class Exchange{
       const data=await this.take<{packets:Packet[]}>(from,"sent");
       if(!data)return false;
       const expected=work.filter(t=>t.to===me&&t.from===from);
-      check(keys(data,"packets")&&Array.isArray(data.packets)&&expected.length===data.packets.length);
+      checkPacketBatch(expected,data.packets,s.files,g.start);
       for(const [i,t] of expected.entries()){
         const packet=data.packets[i]!;
-        check(keys(packet,t.route==="r2"?"intent,messageId,path":"intent,path"));
         if(s.files.stored[keyOf(t)])continue;
         await this.allowed();await this.files.receive(t,packet);
         if(!s.files.stored[keyOf(t)])return false;
@@ -407,12 +462,12 @@ export class Exchange{
       const finish=await this.take<{verified:string}>("k","finish");
       if(!finish)return false;
       check(hex64(finish.verified));
+      await this.files.settle(tickets(g));
       s.verified=finish.verified;this.stop("completed");return false;
     }
     for(const from of others(me)){
       const ready=await this.take<Completion>(from,"proof");
       if(!ready)return false;
-      check(keys(ready,"results,sent,stored"));
       s.evidence.reports[from]=ready;
     }
     s.verified=validateReports(g,s.evidence);
@@ -431,6 +486,7 @@ export class Exchange{
       s.evidence.checks[k]=await inspectObjects(this.host.cloud(),pair,p.intent.size,p.intent.sha256,canonical(p.receipt));
       this.persist();
     }
+    await this.files.settle(tickets(g));
     if(!s.summary){
       // Use the same verified bytes as the recipients. A model may interpret
       // evidence but cannot supply the receipt totals, reviewer list or peaks.
@@ -471,58 +527,82 @@ export class Exchange{
     for(const to of others(me))await this.send(to,"finish",{verified:s.verified});
     this.stop("completed");
   }
-  private async run(){
-    const s=this.s,{g,me}=s;
-    if(this.closed||this.finished)return;
-    if(Date.now()>=g.until){this.stop("failed","expired");return}
-    if(s.retryAfter&&Date.now()<s.retryAfter)return;
-    try{
-      await this.allowed();
-      if(s.certs[me]){
-        for(const from of others(me)){
-          const error=await this.take<{code:string}>(from,from==="k"?"stop":"failure");
-          if(error){
-            check(typeof error.code==="string"&&/^[a-z_]{1,52}$/.test(error.code));
-            // A coordinator stop already carries the originating peer. Do not
-            // turn it into another failure or send it back to the coordinator.
-            if(from==="k"){
-              this.stop(error.code==="cancelled"?"cancelled":"failed",error.code);
-              return;
-            }
-            throw new Rejected("peer_"+from+"_"+error.code);
+  private async authorizeTurn(){
+    const s=this.s,{me}=s;
+    await this.allowed();
+    if(s.certs[me]){
+      for(const from of others(me)){
+        const error=await this.take<{code:string}>(from,from==="k"?"stop":"failure");
+        if(error){
+          check(typeof error.code==="string"&&/^[a-z_]{1,52}$/.test(error.code));
+          // A coordinator stop already carries the originating peer. Do not
+          // turn it into another failure or send it back to the coordinator.
+          if(from==="k"){
+            this.stop(error.code==="cancelled"?"cancelled":"failed",error.code);
+            return;
           }
+          throw new Rejected("peer_"+from+"_"+error.code);
         }
       }
-      if(s.phase==="negotiating"&&!await this.start())return;
-      // A restarted sender can only re-open the original, encrypted grant.
-      if(g.mode&&s.paths&&me!=="k"&&!Object.keys(s.files.leases).length&&
-         ["analyzing","confirming"].includes(s.phase)&&s.paths.some(t=>t.from===me&&t.route==="r2")){
-        const commit=await this.take<{agreed:string;leases:Record<string,Lease>}>("k","commit");
-        const permits=tickets(schedule(s)).filter(t=>t.from===me&&t.route==="r2").map(keyOf);
-        check(commit&&commit.agreed===digest({materials:s.files.materials,paths:s.paths})&&
-          keys(commit.leases,permits.sort().join(",")),"no_upload_grant");
-        s.files.leases=commit.leases;
+    }
+  }
+  private async recover(restore:1|2){
+    const s=this.s,{g,me}=s;
+    if(restore===2){
+      const commit=await this.take<{agreed:string;leases:Record<string,Lease>}>("k","commit");
+      const permits=tickets(schedule(s)).filter(t=>t.from===me&&t.route==="r2").map(keyOf);
+      check(commit&&commit.agreed===digest({materials:s.files.materials,paths:s.paths})&&
+        boundLeases(commit.leases,permits),"no_upload_grant");
+      s.files.leases=commit.leases;
+    }
+    if(restore===1){
+      const plan=await this.take<Plan>("k","plan");
+      check(plan&&digest(plan.certs)===digest(s.certs)&&hash(plan.goal)===s.goalHash&&
+        boundLeases(plan.leases,tickets(g).filter(t=>t.from===me&&t.route==="r2").map(keyOf)),"no_upload_grant");
+      confirmKeys(plan.certs,me,s.certs,g.until);
+      s.files.leases=plan.leases;
+    }
+  }
+  private async run(){
+    const s=this.s,{g,me}=s;
+    let authorized=false,listening=false,restored=false;
+    try{
+      for(;;){
+        // Re-evaluate after every awaited phase. No local default can
+        // continue an expired exchange or imply a successful transition.
+        const restore=restored?0:bloodNumber("exchange_restore",s.phase,slots.indexOf(me),Number(!!g.mode),
+          Object.keys(s.files.leases).length,Number(g.routes.includes("r2")),Number(!!formats(g,me).length),
+          Number(!!s.paths?.some(t=>t.from===me&&t.route==="r2")));
+        const action=actions[bloodNumber("exchange_effect",s.phase,slots.indexOf(me),bloodReal(Date.now()),
+          bloodReal(g.until),bloodReal(s.retryAfter??0),Number(this.closed),Number(authorized),
+          restore,Number(listening),Number(!!s.evidence.reports[me]))];
+        switch(action){
+          case "idle":return;
+          case "expire":this.stop("failed","expired");return;
+          case "authorize":await this.authorizeTurn();authorized=true;break;
+          case "negotiate":if(!await this.start())return;break;
+          case "plan":await this.recover(1);restored=true;break;
+          case "commit":await this.recover(2);restored=true;break;
+          case "listen":{
+            const inbound=edges(schedule(s)).filter(e=>e.to===me&&this.permitted(e));
+            for(const edge of inbound)await this.files.listen(edge,s.certs[me]!);
+            listening=true;break;
+          }
+          case "prepare":if(!await this.prepare())return;break;
+          case "exchange":if(!await this.exchange())return;break;
+          case "analyze":await this.analyze();break;
+          case "confirm":if(!await this.confirm())return;break;
+          case "summarize":await this.summarize();return;
+          default:throw new Rejected("invalid_exchange_transition");
+        }
       }
-      if(!g.mode&&me!=="k"&&formats(g,me).length>0&&g.routes.includes("r2")&&!Object.keys(s.files.leases).length){
-        const plan=await this.take<Plan>("k","plan");
-        check(plan&&digest(plan.certs)===digest(s.certs)&&hash(plan.goal)===s.goalHash&&
-          keys(plan.leases,tickets(g).filter(t=>t.from===me&&t.route==="r2").map(keyOf).sort().join(",")),"no_upload_grant");
-        s.files.leases=plan.leases;
-      }
-      if(!["confirming","summarizing"].includes(s.phase)||!s.evidence.reports[me]){
-        for(const edge of edges(schedule(s)).filter(e=>e.to===me&&this.permitted(e)))await this.files.listen(edge,s.certs[me]!);
-      }
-      if(s.phase==="preparing"&&!await this.prepare())return;
-      if(s.phase==="exchanging"&&!await this.exchange())return;
-      if(s.phase==="analyzing")await this.analyze();
-      if(s.phase==="confirming"&&!await this.confirm())return;
-      if(s.phase==="summarizing")await this.summarize();
     }catch(error){
       if(this.closed||this.finished)return;
       const cause=error instanceof Error?error.message:"";
-      const transient=!(error instanceof Rejected)&&!["integrity_failed","denied","identity_mismatch","expired","unconfigured"].includes(cause);
-      if(transient&&this.current()&&(s.retries??0)<4){
-        s.retries=(s.retries??0)+1;s.retryAfter=Date.now()+Math.min(30000,2000*2**s.retries);
+      const delay=bloodNumber("exchange_retry",/^[a-z_]{1,64}$/.test(cause)?cause:"",
+        Number(error instanceof Rejected),Number(this.current()),s.retries??0);
+      if(delay){
+        s.retries=(s.retries??0)+1;s.retryAfter=Date.now()+delay;
         this.persist();return;
       }
       const code=/^[a-z_]{1,64}$/.test(cause)?cause:"attachment_failed";

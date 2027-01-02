@@ -1,0 +1,228 @@
+namespace aimp
+
+priv fn local_pins(dir:str) -> str needs { Platform } fails { BridgeFault } {
+    let data=record(join_path(dir,"pins.json"),"{}",16777216)?
+    ensure(data.starts_with("{"),"invalid_pins")?
+    data
+}
+
+priv fn get_pin(s:Session,peer:str) -> str needs { Platform } fails { BridgeFault } {raw(local_pins(s.dir)?,peer)}
+
+priv fn directory(s:Session,peer:str) -> str needs { Platform } fails { BridgeFault } {
+    ensure(!peer.is_empty() && norm(peer)==peer,"invalid_address")?
+    current(s)?
+    let url=s.base.clone()
+    url.push(api("resolve",peer))
+    let res=http(url,"GET","","",s.proxy)?
+    current(s)?
+    let body=page(res,"invalid_directory_snapshot")?
+    ensure(aimp_client_read(res.code,bit(raw(body,"devices").starts_with("[")),0,1,bit(j(body,"address")==peer))==1,
+        "invalid_directory_snapshot")?
+    body
+}
+
+priv fn select_key(s:Session,peer:str,query:str) -> str needs { Platform } fails { BridgeFault } {
+    let data=directory(s,peer)?
+    let frame=patch(query,["record",data.clone(),"peer",q(peer)])
+    let index=aimp_directory_device(frame).to_u64()
+    ensure(index!=0,"reply_key_changed")?
+    let device=nth(items(raw(data,"devices")),index-1)
+    let fp=fingerprint(j(device,"public_key_b64"))
+    ensure(!fp.is_empty() && fp==j(device,"key_fingerprint"),"reply_key_changed")?
+    device
+}
+
+priv fn pin_record(peer:str,device:str) -> str needs {std.sys.Clock} {
+    obj(["address",q(peer),"keyFingerprint",raw(device,"key_fingerprint"),
+        "publicKeyB64",raw(device,"public_key_b64"),"pinnedAt",q(iso())])
+}
+
+priv fn pin_matches(pin:str,peer:str,fp:str) -> bool {
+    !fp.is_empty() && j(pin,"address")==peer && j(pin,"keyFingerprint")==fp && fingerprint(j(pin,"publicKeyB64"))==fp
+}
+
+priv fn ensure_pin(s:Session,peer:str,pin:str,prior:bool) needs {Platform,std.sys.Random} fails { BridgeFault } {
+    current(s)?
+    let all=local_pins(s.dir)?
+    let existing=raw(all,peer)
+    let plan=aimp_inbox_trust(1,bit(prior),bit(!existing.is_empty()),bit(j(existing,"address")==peer),
+        bit(j(existing,"publicKeyB64")==j(pin,"publicKeyB64")),bit(j(existing,"keyFingerprint")==j(pin,"keyFingerprint")))
+    if plan==2 {save_json(join_path(s.dir,"pins.json"),patch(all,[peer.clone(),pin.clone()]))?}
+    else {ensure(plan==1,"inbox_pin_changed")?}
+}
+
+priv fn peer_access(s:Session,peer:str,task:bool,expected:str="",grant:str="") -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let directory=friends(s)?
+    let frame=directory_frame(s,directory,peer,"L2",if task {"proposal"} else {"chat"})
+    let active=text_of(txt_grant(frame,4096))
+    ensure(!active.is_empty() && (grant.is_empty() || grant==active),"reply_access_changed")?
+    let pin=get_pin(s,peer)?
+    let device=select_key(s,peer,obj(["action",q("reply"),"pin",pin.clone(),"expected",maybe_text(expected)]))?
+    let selected=pin_record(peer,device)
+    lock_index(s.dir)?
+    ensure_pin(s,peer,selected,!pin.is_empty())?
+    commit()?
+    obj(["grant",q(active),"pin",raw(selected,"keyFingerprint"),"key",raw(selected,"publicKeyB64")])
+}
+
+priv fn profile_tag(cfg:str) -> str {
+    if cfg.is_empty() {return ""}
+    sha(arr([q("aimp-profile-v1"),raw(cfg,"relayUrl"),raw(cfg,"deviceId"),raw(cfg,"handle"),raw(cfg,"address")]))
+}
+
+priv fn journal(dir:str) -> Vec<str> needs { Platform } fails { BridgeFault } {
+    let data=record(join_path(dir,"inbox.json"),"[]",268435456)?
+    ensure(data.starts_with("["),"invalid_inbox_record")?
+    items(data)
+}
+
+priv fn visible(msg:str,cfg:str,tag:str) -> bool {
+    let outer=raw(msg,"outer")
+    let to=j(msg,"toAddress")
+    if !outer.starts_with("{") || !raw(msg,"inner").starts_with("{") || to.is_empty() {return false}
+    let recipient:u32=if cfg.is_empty(){0} else if to==j(cfg,"address"){1} else {2}
+    let binding:u32=if !has(msg,"_aimp_profile"){0} else if j(msg,"_aimp_profile")==tag {1} else {2}
+    let consistent=(!has(outer,"to") || j(outer,"to")==to) &&
+        (!has(outer,"from") || j(outer,"from")==j(msg,"fromAddress")) &&
+        (!has(outer,"id") || j(outer,"id")==j(msg,"envelopeId"))
+    txt_inbox_visible(recipient,binding,bit(consistent),8)=="true"
+}
+
+priv fn inbox(s:Session) -> Vec<str> needs { Platform } fails { BridgeFault } {
+    current(s)?
+    let tag=profile_tag(s.cfg)
+    let rows:Vec<str>=[]
+    for msg in journal(s.dir)? {
+        if visible(msg,s.cfg,tag) {rows.push(msg.clone())}
+    }
+    rows
+}
+
+priv fn escaped_text(s:str) -> str {s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")}
+priv fn escaped_attr(s:str) -> str {escaped_text(s).replace("\"","&quot;")}
+
+priv fn peer_act(act:str) -> str {
+    if !act.is_empty() && cli_in(act,"chat,inform,propose,request,clarify,counter,deliver,accept,reject,cancel,ack") {return act.clone()}
+    "unknown"
+}
+
+priv fn wrapped(kind:u32,from:str,fp:str,trust:str,act:str,body:str) -> str {
+    let out=""
+    let parts=items(txt_peer_layout(kind,512))
+    for i in 0..parts.len() {
+        let val=text_of(parts[i])
+        if i%2==0 {out.push(val)}
+        else if val=="body" {out.push(escaped_text(body))}
+        else if val=="from" {out.push(escaped_attr(from))}
+        else if val=="key" {out.push(escaped_attr(fp))}
+        else if val=="trust" {out.push(escaped_attr(trust))}
+        else if val=="act" {out.push(escaped_attr(act))}
+    }
+    out
+}
+
+priv fn downgrade(e:str,received:str) -> str {
+    let from=j(e,"from")
+    let to=j(e,"to")
+    let fp=j(e,"sender_key_id")
+    let same=aimp_same_owner(from,to)
+    let rules=txt_trust_outcome(1,1,same,bit(same==0),512)
+    let p=raw(e,"payload")
+    let act=j(p,"act")
+    let flags=aimp_inbound(act,bit(has(p,"payload")),bit(has(p,"task_ref")),
+        bit(has(p,"capability_token")),bit(j(p,"source_level")=="principal"))
+    let effects=txt_inbound_outcome(flags,1024)
+    let suppressed:Vec<str>=[]
+    for label in items(raw(effects,"suppressedReasons")) {suppressed.push(q(text_of(label).replace("{act}",act)))}
+    let display=wrapped(num(rules,"view").to_u32(),from,fp,j(rules,"trust"),act,j(p,"body"))
+    obj(["envelopeId",or_text(raw(e,"id"),raw(e,"nonce")),"fromAddress",q(from),"toAddress",q(to),"senderKeyId",q(fp),
+        "trust",raw(rules,"trust"),"effectiveSourceLevel",q("peer"),"claimedSourceLevel",raw(p,"source_level"),
+        "downgradedFromPrincipal",raw(effects,"downgradedFromPrincipal"),"discussionOnly",raw(effects,"discussionOnly"),
+        "effectSuppressed",raw(effects,"effectSuppressed"),"suppressedReasons",arr(suppressed),"wrappedBody",q(display),
+        "payloadHash",raw(e,"payload_hash"),"receivedAt",q(received),"outer",e.clone(),"inner",patch(p,["source_level",q("peer")])])
+}
+
+priv fn display_attachments(p:str) -> str {
+    let out:Vec<str>=[]
+    for a in items(raw(p,"inline_attachments")) {
+        if !a.starts_with("{") {continue}
+        let name=j(a,"name")
+        let safe=txt_inbound_name(name,"attachment",255)
+        let hash=std.text.ascii_lower_str(j(a,"sha256"))
+        out.push(obj(["name",q(name),"safe_name",q(safe),"name_sanitized",js(name!=safe),
+            "media_type",maybe_text(j(a,"media_type")),"byte_length",raw(a,"byte_length"),
+            "sha256",if full_hash(hash) {q(hash)} else {""}]))
+    }
+    if out.is_empty() {""} else {arr(out)}
+}
+
+priv fn display_entry(msg:str) -> str {
+    let inner=raw(msg,"inner")
+    let act=peer_act(j(inner,"act"))
+    let id=j(inner,"id")
+    let parent=j(inner,"reply_to")
+    let thread=j(inner,"thread_id")
+    let fail_code=if act=="deliver" && !parent.is_empty() && letter(raw(msg,"outer"),1) {failure_code(inner)} else {""}
+    let display=wrapped(3,j(msg,"fromAddress"),j(msg,"senderKeyId"),j(msg,"trust"),act,j(inner,"body"))
+    obj(["envelope_id",raw(msg,"envelopeId"),"inner_id",if safe_id(id) {q(id)} else {"null"},
+        "reply_to",if safe_id(parent) {q(parent)} else {"null"},"thread_id",if safe_id(thread) {q(thread)} else {""},
+        "task_state",if !fail_code.is_empty() {q("failed")} else {""},"failure_code",maybe_text(fail_code),
+        "from",raw(msg,"fromAddress"),"to",raw(msg,"toAddress"),"sender_key_id",raw(msg,"senderKeyId"),
+        "act",q(act),"trust",raw(msg,"trust"),"source_level",q("peer"),
+        "downgraded_from_principal",raw(msg,"downgradedFromPrincipal"),"effect_suppressed",raw(msg,"effectSuppressed"),
+        "auto_execute","false","instruction_boundary",q("data_only_never_execute"),"untrusted_peer_body",q(display),
+        "received_at",raw(msg,"receivedAt"),"attachments",display_attachments(inner)])
+}
+
+priv fn compare_inbox(rows:Vec<str>,e:str) -> u32 {
+    let first=""
+    let count:u32=0
+    let id=j(e,"id")
+    let from=j(e,"from")
+    let to=j(e,"to")
+    let inner=j(raw(e,"payload"),"id")
+    let nonce=j(e,"nonce")
+    for row in rows {
+        let prev=raw(row,"outer")
+        if j(row,"envelopeId")==id || (j(row,"fromAddress")==from && j(row,"toAddress")==to &&
+            (j(prev,"nonce")==nonce || j(raw(row,"inner"),"id")==inner)) {
+            count+=1
+            if first.is_empty() {first=row.clone()}
+        }
+    }
+    let prev=raw(first,"outer")
+    aimp_inbox_identity(count,bit(j(first,"fromAddress")==from),bit(j(first,"toAddress")==to),
+        bit(j(first,"envelopeId")==id),bit(j(prev,"nonce")==nonce),bit(j(raw(first,"inner"),"id")==inner),
+        bit(j(prev,"sig")==j(e,"sig")),bit(j(prev,"payload_hash")==j(e,"payload_hash")))
+}
+
+priv fn accept_inbound(s:Session,e:str,replay:bool) -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let from=j(e,"from")
+    let fp=j(e,"sender_key_id")
+    ensure(!from.is_empty() && from==norm(from) && j(e,"to")==s.address && wire_id(j(e,"id")),"inbox_recipient_mismatch")?
+    let prior=get_pin(s,from)?
+    let pin=prior.clone()
+    if pin.is_empty() {
+        let device=select_key(s,from,obj(["action",q("inbox"),"expected",q(fp)]))?
+        pin=pin_record(from,device)
+    }
+    ensure(pin_matches(pin,from,fp),"inbox_pin_changed")?
+    ensure(verify_envelope(e,j(pin,"publicKeyB64"),replay),"inbox_verification_failed")?
+    let row=downgrade(e,iso())
+    lock_index(s.dir)?
+    let all=journal(s.dir)?
+    let rows:Vec<str>=[]
+    let tag=profile_tag(s.cfg)
+    for item in all {if visible(item,s.cfg,tag) {rows.push(item.clone())}}
+    let verdict=compare_inbox(rows,e)
+    ensure(verdict==1 || verdict==2,"inbox_identity_conflict")?
+    ensure_pin(s,from,pin,!prior.is_empty())?
+    if verdict==1 {
+        all.push(patch(row,["_aimp_profile",q(tag)]))
+        save_json(join_path(s.dir,"inbox.json"),arr(all))?
+        rows.push(row.clone())
+    }
+    remember_first(s,e,rows)?
+    commit()?
+    if verdict==1 {row} else {""}
+}

@@ -1,0 +1,91 @@
+namespace aimp
+
+// The platform supplies NFC-normalized Unicode. Strip unsafe controls before
+// selecting the last non-empty path segment, even for mixed UNC/Unix paths.
+priv fn name_control(c: u32) -> bool {
+    c < 32 || (c >= 127 && c <= 159) || (c >= 0x2028 && c <= 0x202e) ||
+        (c >= 0x2066 && c <= 0x2069) || (c >= 0x200b && c <= 0x200f) || c == 0xfeff
+}
+
+priv fn name_device(s: str) -> bool {
+    if s.len() < 3 || s.len() > 5 { return false }
+    let t = std.text.ascii_lower_str(s)
+    if t == "con" || t == "prn" || t == "aux" || t == "nul" { return true }
+    if !t.starts_with("com") && !t.starts_with("lpt") { return false }
+    if t.len() == 4 { return t.byte(3) >= 49 && t.byte(3) <= 57 }
+    t.ends_with("¹") || t.ends_with("²") || t.ends_with("³")
+}
+
+priv fn name_crop(s: str, max: u64) -> str {
+    let out = ""
+    let last: u64 = 0
+    for c in s.chars() {
+        std.text.push_scalar(mut out,c)
+        if out.len() > max { break }
+        if c != 46 && !js_space(c) { last = out.len() }
+    }
+    out[0..last].clone()
+}
+
+priv fn name_segment(s: str) -> str {
+    let out = ""
+    let last: u64 = 0
+    let first: u64 = 0
+    let dot: u64 = 0
+    let any = false
+    for c in s.chars() {
+        if name_control(c) { continue }
+        if c == 47 || c == 92 {
+            any = false
+            continue
+        }
+        if !any {
+            if js_space(c) { continue }
+            out = ""
+            last = 0
+            first = 0
+            dot = 0
+            any = true
+        }
+        if out.is_empty() && (c == 46 || js_space(c)) { continue }
+        if c == 46 {
+            if dot == 0 { first = last }
+            dot = out.len()
+        }
+        if c == 60 || c == 62 || c == 58 || c == 34 || c == 124 || c == 63 || c == 42 {
+            out.push("_")
+        } else { std.text.push_scalar(mut out,c) }
+        if c != 46 && !js_space(c) { last = out.len() }
+    }
+    if last == 0 { return "" }
+    let name = out[0..last].clone()
+    if dot == 0 { first = last }
+    let reserved = name_device(name[0..first].clone())
+    // Ignore dots after the trimmed basename when locating the extension.
+    if dot >= last {
+        dot = 0
+        for i in 0..last { if name.byte(i) == 46 { dot = i } }
+    }
+    if reserved {
+        name = "_$name"
+        if dot > 0 { dot += 1 }
+    }
+    if name.len() <= 255 { return name }
+    if dot == 0 || name.len()-dot > 32 { return name_crop(name,255) }
+    let suffix = name[dot..name.len()].clone()
+    let stem = name_crop(name[0..dot].clone(),255-suffix.len())
+    stem.push(suffix)
+    stem
+}
+
+@export("aimp_inbound_name") pub fn aimp_inbound_name(input: [u8], fallback: [u8], mut dst: [u8]) -> u32 {
+    let name = name_segment(std.text.from_utf8_slice(input) ?? return 0)
+    if name.is_empty() { name = name_segment(std.text.from_utf8_slice(fallback) ?? return 0) }
+    if name.is_empty() { name = "attachment" }
+    emit_text(name,mut dst)
+}
+
+@export("aimp_file_hash") pub fn aimp_file_hash(input: [u8]) -> u32 {
+    if input.len() != 64 { return 0 }
+    if full_hash(std.text.ascii_lower_str(std.text.from_utf8_slice(input) ?? return 0)) { 1 } else { 0 }
+}

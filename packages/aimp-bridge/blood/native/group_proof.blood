@@ -1,0 +1,140 @@
+namespace aimp
+
+priv fn group_mentions(source:str) -> str fails { BridgeFault } {
+    let input=or_text(source,"[]")
+    ensure(input.starts_with("["),"invalid_group_mentions")?
+    let all:Vec<str>=[]
+    for item in items(input) {
+        ensure(item.starts_with("\""),"invalid_group_mentions")?
+        all.push(q(std.text.ascii_lower_str(text_of(item))))
+    }
+    let normalized=txt_group_mentions(obj(["items",arr(all)]),16384)
+    ensure(normalized.starts_with("["),"invalid_group_mentions")?
+    normalized
+}
+
+priv fn group_signing(kind:u32,data:str) -> str fails { BridgeFault } {
+    projection(kind,if has(data,"sig_alg") {data.clone()} else {patch(data,["sig_alg",q(signer_algorithm())])})?
+}
+
+priv fn group_letter(s:Session,g:str,text:str,mentions:str) -> str needs {std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    let id=j(g,"group_id")
+    let member=j(g,"membership_id")
+    let size=text.len().to_u32()
+    ensure(aimp_group_draft(id,utf16_size(member),size,0)==1,"invalid_group_document")?
+    let t=now()
+    let e=obj(["scope",q("group"),"aimp_relay",q(relay_version()),"group_id",q(id),"group_address",q(norm_label(j(g,"group_address"))),
+        "sender_membership_id",q(member),"sender_agent",q(s.address),"sender_key_id",q(s.fp),"idempotency_key",q("gidk_${random_hex(16)?}"),
+        "sent_at",q(stamp(t)),"expires_at",q(stamp(t+offline_lifetime().to_u64())),"mentions",mentions.clone(),
+        "body_sha256",q(sha(text)),"sig_alg",q(signer_algorithm())])
+    ensure(aimp_group_wire(0,e,size,0,0.0)==1,"invalid_group_document")?
+    let sig=sign_data(s.key,group_signing(1,e)?)?
+    let signed_letter=patch(e,["body",q(text),"sig",q(sig)])
+    ensure(aimp_group_draft(id,utf16_size(member),size,signed_letter.len().to_u32())==1,"group_payload_too_large")?
+    signed_letter
+}
+
+priv fn group_proof(receipt:str,pk:str) -> bool {
+    let t=millis(j(receipt,"committed_at"))
+    if t==0 || aimp_group_wire(1,receipt,0,0,t.to_f64())!=1 {return false}
+    let message=group_signing(2,receipt) ?? return false
+    verify_data(pk,j(receipt,"sig"),message)
+}
+
+// Bind the signed receipt to the precise original serialization including
+// whitespace or escape differences. Never normalize before hashing.
+priv fn group_original(row:str) -> str fails { BridgeFault } {
+    let e=raw(row,"envelope")
+    let original=if has(row,"envelope_json") {j(row,"envelope_json")} else {e.clone()}
+    let plan=aimp_group_representation(1,original.len().to_u32(),bit(original==e))
+    ensure(plan==1 || (plan==2 && checked_json(original,"invalid_group_document")?==e),"invalid_group_representation")?
+    original
+}
+
+priv fn bind_commit(row:str,key:str) -> str fails { BridgeFault } {
+    let receipt=raw(row,"receipt")
+    let e=raw(row,"envelope")
+    ensure(group_proof(receipt,key),"invalid_group_proof")?
+    let original=group_original(row)?
+    let id=j(row,"group_id")
+    ensure(aimp_group_binding(bit(j(e,"group_id")==id && j(receipt,"group_id")==id),
+        bit(raw(receipt,"group_seq")==raw(row,"group_seq")),bit(raw(receipt,"membership_version")==raw(row,"membership_version")),
+        1,bit(sha(original)==j(receipt,"msg_sha256")),1)==1,"invalid_group_binding")?
+    original
+}
+
+priv fn roster_member(roster:str,id:str) -> str {
+    for m in items(raw(roster,"members")) {
+        if j(m,"membership_id")==id {return m.clone()}
+    }
+    ""
+}
+
+priv fn verify_roster(id:str,roster:str,key:str) fails { BridgeFault } {
+    let issued=millis(j(roster,"issued_at"))
+    ensure(issued>0 && j(roster,"group_id")==id && raw(roster,"members").starts_with("["),"invalid_group_roster")?
+    let rows:Vec<str>=[]
+    for m in items(raw(roster,"members")) {
+        let row=select_fields(m,"key_alg,membership_id,agent_address,owner_handle")
+        rows.push(patch(row,["key",js(!js_trim(j(m,"public_key_b64")).is_empty()),"fingerprint",js(!js_trim(j(m,"key_fingerprint")).is_empty()),
+            "revoked",if raw(m,"revoked_at")=="null" {"null"} else {js(millis(j(m,"revoked_at"))>0)}]))
+    }
+    let meta=patch(select_fields(roster,"sig_alg,group_id,membership_version"),["members",arr(rows)])
+    ensure(aimp_group_wire(2,meta,0,0,issued.to_f64())==1,"invalid_group_roster")?
+    ensure(verify_data(key,j(roster,"sig"),group_signing(3,roster)?),"invalid_roster_proof")?
+}
+
+priv fn pin_roster(m:str,roster:str) needs { Platform } fails { BridgeFault } {
+    let id=j(m,"group_id")
+    let epoch=num(roster,"membership_version")
+    for member in items(raw(roster,"members")) {
+        let mid=j(member,"membership_id")
+        let prior=scalar("SELECT json_object('address',agent_address,'fp',key_fingerprint,'version',membership_version) FROM group_roster_pins WHERE group_id=? AND membership_id=?",[id.clone(),mid.clone()])?
+        let action=aimp_roster_pin(num(prior,"version"),epoch,bit(j(member,"key_fingerprint")==j(prior,"fp")),
+            bit(j(member,"agent_address")==j(prior,"address")))
+        ensure(action!=0,"roster_tamper_detected")?
+        if action==2 {
+            execute("INSERT OR REPLACE INTO group_roster_pins (group_id,membership_id,agent_address,key_fingerprint,membership_version) VALUES(?,?,?,?,?)",
+                [id.clone(),mid,j(member,"agent_address"),j(member,"key_fingerprint"),"$epoch"])?
+        }
+    }
+    let saved=scalar("SELECT membership_version FROM group_roster_pins WHERE group_id=? AND membership_id=?",[id,j(m,"membership_id")])?
+    let version=std.num.parse_u64(saved) ?? 0
+    ensure(aimp_group_epoch(1,num(m,"membership_version").to_f64(),version.to_f64(),epoch.to_f64())==1,"stale_membership_generation")?
+}
+
+priv fn group_roster(s:Session,m:str,key:str) -> str needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    let id=j(m,"group_id")
+    let d=group_request(s,"roster",api("groupRoster",id))?
+    ensure(group_key(s,d)?==key,"relay_key_fingerprint_mismatch")?
+    let roster=or_text(raw(d,"roster"),d)
+    verify_roster(id,roster,key)?
+    let own=roster_member(roster,j(m,"membership_id"))
+    ensure(j(own,"agent_address")==s.address && j(own,"key_fingerprint")==s.fp && raw(own,"revoked_at")=="null","stale_membership_generation")?
+    roster
+}
+
+priv fn verify_delivery(m:str,row:str,roster:str,key:str) -> str needs {std.sys.Clock} fails { BridgeFault } {
+    let e=raw(row,"envelope")
+    let seq=num(row,"group_seq")
+    let same=j(row,"group_id")==j(m,"group_id") && j(row,"membership_id")==j(m,"membership_id")
+    let version=num(row,"membership_version")
+    ensure(version>0 && aimp_group_snapshot(bit(same),1,num(roster,"membership_version"),num(m,"membership_version"),version)==1,
+        "stale_membership_generation")?
+    let phase=aimp_group_ingress(seq,num(m,"joined_seq"),num(m,"last_seq"),bit(same))
+    ensure(phase==1 || phase==4,"invalid_group_seq")?
+    let original=bind_commit(row,key)?
+    let sender=roster_member(roster,j(e,"sender_membership_id"))
+    ensure(aimp_group_sender(1,1,1,bit(j(roster,"group_id")==j(m,"group_id")),bit(!sender.is_empty()),bit(raw(sender,"revoked_at")!="null"),
+        bit(j(sender,"agent_address")==j(e,"sender_agent")),bit(j(sender,"key_fingerprint")==j(e,"sender_key_id")))==1,"group_sender_invalid")?
+    let body=j(e,"body")
+    let info=patch(select_fields(e,"scope,aimp_relay,sig_alg,group_id,group_address,sender_membership_id,idempotency_key"),
+        ["expected",raw(m,"group_address")])
+    ensure(aimp_group_wire(0,info,body.len().to_u32(),e.len().to_u32(),0.0)==1,"invalid_group_document")?
+    let _=group_mentions(raw(e,"mentions"))?
+    let t=millis(j(e,"sent_at"))
+    let exp=millis(j(e,"expires_at"))
+    ensure(t>0 && aimp_clock(2,t.to_f64(),exp.to_f64(),now().to_f64(),300000.0,offline_lifetime().to_f64())==1,"invalid_group_timestamp")?
+    ensure(sha(body)==j(e,"body_sha256") && verify_data(j(sender,"public_key_b64"),j(e,"sig"),group_signing(1,e)?),"invalid_group_signature")?
+    original
+}

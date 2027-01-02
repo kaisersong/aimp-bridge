@@ -1,0 +1,51 @@
+namespace aimp
+
+// Presence is independent of the claimed speech act. An attachment never
+// lowers an execution request to a proposal or bypasses approval isolation.
+@export("aimp_material_context") pub fn aimp_material_context(inline_count: u32, artifacts: u32, ticket: u32) -> u32 {
+    if inline_count == 0 && artifacts == 0 && ticket == 0 { return 0 }
+    1
+}
+
+@export("aimp_material_outcome") pub fn aimp_material_outcome(tier: u32, intent: u32, own: u32, forged: u32, mut dst: [u8]) -> u32 {
+    if intent != 0 { return decide_permission_outcome(tier,intent,own,forged,mut dst) }
+    if decide_permission(tier,1,own,forged) == 4 {
+        let out = "{\"allowed\":false,\"category\":\"proposal\",\"effectiveTier\":\"L1\",\"requiredTier\":\"L2\""
+        out.push(",\"code\":\"permission_denied_tier_l1\",\"reason\":\"Attachments require L2 or higher\"}")
+        return emit_text(out,mut dst)
+    }
+    decide_permission_outcome(tier,1,own,forged,mut dst)
+}
+
+// Only type names, field names and the MIME label cross this boundary.
+// Never expose the filename, file body or declared digest to the classifier.
+// 0 malformed, 1 binary, 2 text, 3 invalid length, 16+ unexpected field.
+@export("aimp_inline_form") pub fn aimp_inline_form(input: [u8], mime: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let row = doc.root()
+    let fields = row.fields()
+    let ix: u32 = 16
+    loop {
+        let .Some(entry) = fields.next(row) else { break }
+        if !cli_in(entry.key_str(),"name,media_type,content_b64,sha256,byte_length") { return ix }
+        ix += 1
+    }
+    for key in "name,media_type,content_b64,sha256".split(",") {
+        if field(row,key) != "string" { return 0 }
+    }
+    if row.get("byte_length") is .Some(_) && !cli_in(field(row,"byte_length"),"number,undefined") { return 3 }
+    let raw = std.text.from_utf8_slice(mime) ?? return 0
+    let stop = std.bytes.find_byte(raw,0,raw.len(),59)
+    let media = std.text.ascii_lower_str(js_trim(raw[0..stop]))
+    if media.is_empty() { return 0 }
+    if media.starts_with("text/") || media.ends_with("+json") || media.ends_with("+xml") ||
+        cli_in(media,"application/json,application/xml,application/javascript,application/x-yaml,application/yaml,application/x-www-form-urlencoded") {
+        return 2
+    }
+    1
+}
+
+@export("aimp_inline_length") pub fn aimp_inline_length(declared: f64, actual: u32) -> u32 {
+    if declared == actual.to_f64() { return 1 }
+    0
+}

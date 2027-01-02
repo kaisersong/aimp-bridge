@@ -1,11 +1,19 @@
 {
   "compilerVersion": "blood 0.0.30 (#76630ce8, store vintage #0a10e4f8)",
   "sources": {
-    "decisions.blood": "ff05c2eefc5f840dda2d774f00df467575b863ee23f3c9eb4a9416fca795bb49",
-    "control.blood": "5e6b00b86011311432a4ffeb3754d9a6290824c28529ba142e531ee409185e72",
-    "directory.blood": "ff64161d58af2e68862ae6061a1d2f8f43c922459c27b52dbed67a52ebe46b97",
-    "package.blood": "581b098face44336de65da5563d59c441e3d9dbeb3527a99571ab09ac4d03dfb",
-    "plan.blood": "762d5e824f7afa7dad02b7cede0ba75d244dfc2c2b84f92c13f983cc80a97f1a"
+    "decisions.blood": "5bbc47834338f054607c324e3eb4a809bed7f6fa91d047ed895aae261d3dfa64",
+    "address.blood": "51702f2140aef6b5f0362eb168b34542e5d918704a5ab3b9cbbd65e681c3c754",
+    "documents.blood": "9a56db11260155f9b8f7bc76d9594dabd5d636394d2c87c2bc51173cab2dbd26",
+    "text.blood": "271d9b85c1217cd2d13f522034f838369154f9ec2327bc8cf93bbd1e1966818b",
+    "directory.blood": "84944b793d62e025f91f612cf8e197cec449ced15052248ac1af8046a839d527",
+    "plan.blood": "1b6918ea21398923778a865381b80947c81581ab7e0d9d6ee75cddf5171efb8b",
+    "access.blood": "49778710386214fe7a0e0dda1ab27a87c337e0396bdbb65dccbcbdcdd9b418e0",
+    "control.blood": "47ac639a1f0d831dcc5ebef9c88c2fa536dcefcf92750f5af4eab3bfc4c15afb",
+    "primitives.blood": "3648046b5afe215660246639b2dd9400246fae68eb48b8a415b015042c1bead7",
+    "receipts.blood": "9a73af27e69ce86aabe36914f922efa45713a97b8ae003c2ca253b22397da488",
+    "preflight.blood": "411a9efe32d68aeb3ff57f519585e34eeb891746d746730c153ec9ef104b50f9",
+    "native.blood": "d065e24c5da6b8c7a77ae52d08d391991b621e9175a84e9e13dcd0ba86518260",
+    "package.blood": "77f8b3559d1b7878ea0653d2e0fb37164b693c0c9f9accfc1850da723d9c100e"
   },
-  "sha256": "c18af5e9e441472d9faee01e01863bb3f76779c701fb24d83b17cb4108f644a1"
+  "sha256": "1211fee3b22242c45954778830de17e0afc04205c2ff3ab295d75e41004947d4"
 }

@@ -1,0 +1,175 @@
+namespace aimp
+
+priv fn x_batch(x:Exchange,work:Vec<str>,batch:str) needs { Platform } fails { BridgeFault } {
+    let expected:Vec<str>=[]
+    let packets=items(batch)
+    ensure(packets.len()==work.len(),"invalid_manifest")?
+    for i in 0..work.len() {
+        let t=work[i]
+        let prior=raw(x_files(x.state,"stored"),x_key(t))
+        let consistent=prior.is_empty() || file_hash_value(select_fields(prior,"intent,path,messageId"))?==file_hash_value(packets[i])?
+        let card=x_card(x.state,t)
+        let material=raw(x_material(x.state,j(t,"from")),j(t,"kind"))
+        expected.push(patch(t,["card",q(file_hash_value(card)?),"material",material,"consistent",js(consistent)]))
+    }
+    let frame=obj(["expected",arr(expected),"packets",batch.clone(),"admitted",x_claims(x.dir,x.state)?])
+    let action=aimp_exchange_batch(frame,num(x.g,"start"))
+    ensure(action==1,nth(["invalid_attachment","","invalid_manifest","content_mismatch","conflicting_transfer"],action.to_u64()))?
+}
+priv fn x_status(x:Exchange,op:u32,t:str,i:str,value:str,batch:str="") -> u32 needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let result=select_fields(value,"id,route,sha256,bytes,status,noticeAck,awaitSender")
+    let frame=patch(select_fields(i,"id,size,sha256"),["route",raw(t,"route"),"live",js(x_current(x)),"result",result,
+        "count","${items(raw(batch,"results")).len()}","uploads",raw(batch,"cloudUploads")])
+    let step=aimp_attach_status(frame,op)
+    ensure(step!=4,"blocked")?
+    step
+}
+priv fn x_sending(x:Exchange,t:str) -> Files needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    ensure(j(t,"from")==x.me,"blocked")?
+    let lease=raw(x.leases,x_key(t))
+    if j(t,"route")=="r2" {ensure(!lease.is_empty(),"no_upload_grant")?}
+    x_context(x,t,lease)?
+}
+priv fn x_outgoing(x:Exchange,ctx:Files,t:str) -> str needs { Platform } fails { BridgeFault } {
+    let id=j(x_files(x.state,"claims"),x_key(t))
+    let row=file_record_at(out_file(ctx,id)?) ?? fail .Issue {why:"uncertain_send"}
+    let i=raw(row,"intent")
+    ensure(j(i,"id")==id && file_hash_value(raw(row,"card"))?==file_hash_value(x_card(x.state,t))? &&
+        x_match(i,raw(x_material(x.state,x.me),j(t,"kind"))),"invalid_journal")?
+    row
+}
+priv fn x_send_file(mut x:Exchange,t:str) needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let key=x_key(t)
+    if has(x_files(x.state,"sent"),key) {return}
+    let ctx=x_sending(x,t)?
+    let card=x_card(x.state,t)
+    let path="unknown"
+    if !has(x_files(x.state,"claims"),key) {
+        let meta=raw(x_material(x.state,x.me),j(t,"kind"))
+        let f=read_payload(x_source(x,j(t,"kind"))?)?
+        ensure(f.name==j(meta,"name") && f.hash==j(meta,"sha256") && f.bytes.len()==num(meta,"size"),"source_changed")?
+        let mode=aimp_file_batch(1,ctx.policy,file_lane(ctx.only),bit(!ctx.lease.is_empty()),0)
+        ensure(mode!=0,"unconfigured")?
+        if mode==2 {validate_lease(ctx.lease)?}
+        validate_recipients(ctx,[card.clone()])?
+        file_live(ctx)?
+        let id=random_hex(16)?
+        x_set_file(mut x,"claims",key,q(id))?
+        file_live(ctx)?
+        let upload=Upload {key:[],object_key:"",attempted:false,complete:false,error:""}
+        let result=send_one(ctx,card,id,f,false,mut upload)?
+        let batch=obj(["results",arr([result.clone()]),"cloudUploads","${bit(upload.attempted)}"])
+        let decision=x_status(x,1,t,obj(["id",q(id)]),result,batch)?
+        ensure(decision!=5,"send_failed")?
+        ensure(decision==2,or_text(j(result,"reason"),"wrong_route"))?
+        path=or_text(j(result,"path"),"unknown")
+    }
+    let saved=x_outgoing(x,ctx,t)?
+    let packet=obj(["intent",raw(saved,"intent"),"path",if j(t,"route")=="tailscale" {q(path)} else {"null"},"messageId",raw(saved,"messageId")])
+    x_packet(x.g,t,packet,card,false)?
+    x_set_file(mut x,"sent",key,packet)?
+}
+priv fn x_receipt(mut x:Exchange,t:str) -> bool needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let key=x_key(t)
+    if has(x_files(x.state,"receipts"),key) {return true}
+    let ctx=x_sending(x,t)?
+    let p=raw(x_files(x.state,"sent"),key)
+    let i=raw(p,"intent")
+    let status=transfer_status(ctx,j(i,"id"))?
+    let decision=x_status(x,2,t,i,status)?
+    if decision==1 {return false}
+    ensure(decision==2,"invalid_status")?
+    let journal=x_outgoing(x,ctx,t)?
+    let proof=patch(p,["receipt",must(raw(journal,"receipt"),"missing_receipt")?])
+    x_packet(x.g,t,proof,x_card(x.state,t),true)?
+    x_set_file(mut x,"receipts",key,proof)?
+    true
+}
+
+priv fn x_read(x:Exchange,t:str,proof:str) -> std.bytes.Bytes needs { Platform } fails { BridgeFault } {
+    x_packet(x.g,t,proof,x_card(x.state,t),true)?
+    let i=raw(proof,"intent")
+    let id=j(i,"id")
+    ensure(decision_id(id) && num(i,"size")<=1048576,"file_changed")?
+    let folder=join_path(join_path(join_path(x.dir,"files"),"received"),id)
+    let data=take_bytes(Platform.read(join_path(folder,"content"),1048576),"file_changed")?
+    ensure(data.len()==num(i,"size") && sha(data.view_of())==j(i,"sha256"),"file_changed")?
+    data
+}
+priv fn x_receive_file(mut x:Exchange,t:str,p:str) -> bool needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let key=x_key(t)
+    let card=x_card(x.state,t)
+    ensure(j(t,"to")==x.me && !card.is_empty() && x_current(x),"blocked")?
+    x_packet(x.g,t,p,card,false)?
+    let i=raw(p,"intent")
+    ensure(x_match(i,raw(x_material(x.state,j(t,"from")),j(t,"kind"))),"content_mismatch")?
+    if has(x_files(x.state,"stored"),key) {return true}
+    let ctx=x_context(x,t)?
+    let folder=received_dir(ctx,j(i,"id"))?
+    if j(t,"route")=="r2" {
+        ensure(admit_transfer(ctx,i,"put"),"conflicting_transfer")?
+        let got=fetch_transfer(ctx,card,read_text(join_path(x.dir,"private.pem"),"",16384)?,j(i,"id"))?
+        let decision=x_status(x,3,t,i,got)?
+        if decision==1 {return false}
+        ensure(decision==2 || decision==3,"receipt_pending")?
+        if decision==3 {x_set_file(mut x,"awaiting",key,"true")?}
+    }
+    let admitted=x_claims(x.dir,x.state)?
+    ensure(j(admitted,key)==j(i,"id"),"conflicting_transfer")?
+    ensure(file_hash_value(file_record_at(join_path(folder,"file.json"))?)?==file_hash_value(i)?,"content_mismatch")?
+    let proof=patch(p,["receipt",file_record_at(join_path(folder,"receipt.json"))?])
+    let _=x_read(x,t,proof)?
+    let files=patch(raw(x.state,"files"),["stored",patch(x_files(x.state,"stored"),[key,proof]),"admitted",admitted])
+    x_persist(mut x,["files",files])?
+    true
+}
+
+priv fn x_settle(mut x:Exchange,t:str) needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let key=x_key(t)
+    if !has(x_files(x.state,"awaiting"),key) {return}
+    let proof=raw(x_files(x.state,"stored"),key)
+    let card=x_card(x.state,t)
+    let i=raw(proof,"intent")
+    let ctx=x_context(x,t)?
+    let peer=raw(raw(card,"value"),"sender")
+    let _=x_read(x,t,proof)?
+    file_recheck(ctx,card,"receiver","r2")?
+    intent_check(i,card,"r2")?
+    ensure(j(t,"route")=="r2" && has(proof,"messageId") && admit_transfer(ctx,i,"status"),"receipt_pending")?
+    ensure(file_hash_value(stored_copy(ctx,card,i)?)?==file_hash_value(raw(proof,"receipt"))?,"invalid_receipt")?
+    let notice=find_file_notice(ctx,peer,j(i,"id"))?
+    if !notice.is_empty() {
+        ensure(j(notice,"packet_id")==j(proof,"messageId") && j(notice,"sha256")==j(i,"sha256") && j(notice,"media")==j(i,"media"),"invalid_manifest")?
+        file_live(ctx,num(i,"expires"))?
+        ensure(ack_file_notice(ctx,peer,notice)?,"receipt_pending")?
+    }
+    x_set_file(mut x,"awaiting",key,"")?
+}
+
+priv fn x_exchange(mut x:Exchange) -> bool needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    if !x_agreement(mut x)? {return false}
+    let me=x.me
+    let work=x_schedule(x.state)
+    for t in x_filter(work,me) {
+        if !has(x_files(x.state,"sent"),x_key(t)) {x_allowed(x)?;x_send_file(mut x,t)?}
+    }
+    for to in x_other(me) {
+        let packets:Vec<str>=[]
+        for t in x_filter(work,me,to) {packets.push(raw(x_files(x.state,"sent"),x_key(t)))}
+        x_send(mut x,to,"sent",obj(["packets",arr(packets)]))?
+    }
+    for from in x_other(me) {
+        let input=x_take(mut x,from,"sent")?
+        if input.is_empty() {return false}
+        let expected=x_filter(work,from,me)
+        let rows=items(raw(input,"packets"))
+        x_batch(x,expected,raw(input,"packets"))?
+        for i in 0..expected.len() {
+            if has(x_files(x.state,"stored"),x_key(expected[i])) {continue}
+            x_allowed(x)?
+            if !x_receive_file(mut x,expected[i],rows[i])? {return false}
+        }
+    }
+    x_persist(mut x,["phase",q("analyzing")])?
+    true
+}

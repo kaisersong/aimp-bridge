@@ -1,0 +1,134 @@
+namespace aimp
+
+// Optional Linux guest adapter. It cannot install a persistent unit,
+// override a unit or restart a service an operator has stopped.
+priv const GUEST_UNIT:str="aimp-native-inbox.service"
+priv const GUEST_ERROR:str="external_receiver_guard_failed"
+priv const GUEST_FIELDS:str="Id,LoadState,ActiveState,SubState,FragmentPath,DropInPaths,MainPID,NeedDaemonReload,UnitFileState"
+
+priv fn guest_file(path:str,folder:bool=false) needs { Platform } fails { BridgeFault } {
+    ensure(path.starts_with("/") && Platform.owned(path,bit(folder))==1 && take_text(Platform.absolute(path))?==path,GUEST_ERROR)?
+}
+
+priv fn guest_authorize(spec:str) needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    let root=j(spec,"directory")
+    let profile=j(spec,"profile")
+    let target=j(spec,"receiver")
+    let source=j(spec,"from")
+    let pins=raw(spec,"pins")
+    guest_file(root,true)?
+    guest_file(profile,true)?
+    let policy=policy_file(profile)
+    let rules=rules_file(profile)
+    guest_file(policy)?
+    guest_file(rules)?
+    let p=record(policy)?
+    let book=record(rules)?
+    let now_ms=now()
+    let start=millis(j(p,"since"))
+    let rev=j(p,"revision")
+    ensure(!rev.is_empty() && sha(rev)==j(pins,"policy") && j(p,"address")==target && j(p,"startup")=="external" &&
+        (!has(p,"disabled") || raw(p,"disabled")=="false") && raw(p,"from")==q("") && raw(p,"dist")==q("") &&
+        start>0 && start<=now_ms && now_ms<millis(j(p,"until")),GUEST_ERROR)?
+    let grants=items(raw(book,"rules"))
+    ensure(j(book,"revision")==rev && j(book,"address")==target && grants.len()==1,GUEST_ERROR)?
+    let rule=grants[0]
+    let link=j(rule,"ownerLink")
+    ensure(raw(rule,"enabled")=="true" && j(rule,"target")=="hook" && j(rule,"from")==source &&
+        !source.is_empty() && source!=target && (link=="same-account" || decision_id(link)),GUEST_ERROR)?
+}
+
+priv fn guest_digests(spec:str) needs { Platform } fails { BridgeFault } {
+    let root=j(spec,"directory")
+    let pins=raw(spec,"pins")
+    ensure(take_text(Platform.path())?==join_path(root,"aimp-bridge"),GUEST_ERROR)?
+    for name in [GUEST_UNIT,"bridge-receive","aimp-bridge"] {
+        let file=join_path(root,name)
+        guest_file(file)?
+        let key=if name==GUEST_UNIT {"unit"} else if name=="bridge-receive" {"launcher"} else {"cli"}
+        let bytes=take_bytes(Platform.read(file,33554432),GUEST_ERROR)?
+        ensure(sha(bytes.view_of())==j(pins,key),GUEST_ERROR)?
+    }
+}
+
+priv fn guest_control(args:Vec<str>) -> str needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    ensure(TARGET.starts_with("linux") && Platform.executable("/usr/bin/systemctl")==1,GUEST_ERROR)?
+    let cmd=std.sys.command("/usr/bin/systemctl")
+    let root=Platform.uid()==0
+    let flags:Vec<str>=[if root {"--system"} else {"--user"},"--no-pager","--no-ask-password"]
+    for s in args {flags.push(s.clone())}
+    cmd.args=flags
+    let vars:Vec<str>=["PATH=/usr/bin:/bin","LC_ALL=C"]
+    let runtime=env("XDG_RUNTIME_DIR")
+    if !root && !runtime.is_empty() {vars.push("XDG_RUNTIME_DIR=$runtime")}
+    cmd.env=.Some(vars)
+    cmd.timeout_ns=3500000000
+    let output=std.sys.run_bytes(cmd,8192) ?? fail .Issue {why:GUEST_ERROR}
+    ensure(output.status==.Code {code:0} && !output.timed_out && !output.truncated,GUEST_ERROR)?
+    std.text.from_utf8_slice(output.stdout) ?? fail .Issue {why:GUEST_ERROR}
+}
+
+priv fn guest_inspect(text:str) -> str fails { BridgeFault } {
+    let fields:Vec<str>=[]
+    let used=Set.new<str>()
+    for row in text.split("\n") {
+        if row.is_empty() {continue}
+        let n=std.bytes.find_byte(row,0,row.len(),61)
+        ensure(n>0 && n<row.len(),GUEST_ERROR)?
+        let key=row[0..n].clone()
+        ensure(cli_in(key,GUEST_FIELDS) && used.insert(key.clone()),GUEST_ERROR)?
+        fields.push(key)
+        fields.push(q(row[n+1..row.len()]))
+    }
+    let state=obj(fields)
+    ensure(keys(state).len()==9 && j(state,"Id")==GUEST_UNIT && j(state,"DropInPaths")=="" && j(state,"NeedDaemonReload")=="no",GUEST_ERROR)?
+    state
+}
+
+priv fn guest_state(row:str,path:str,linked:bool) -> str needs { Platform } fails { BridgeFault } {
+    let vacant=j(row,"ActiveState")=="inactive" && j(row,"SubState")=="dead" && j(row,"MainPID")=="0"
+    let file=j(row,"FragmentPath")
+    if j(row,"LoadState")=="not-found" {
+        ensure(!linked && vacant && file.is_empty() && j(row,"UnitFileState").is_empty(),GUEST_ERROR)?
+        return "absent"
+    }
+    ensure(j(row,"LoadState")=="loaded" && take_text(Platform.absolute(file))?==path,GUEST_ERROR)?
+    if linked {
+        ensure(vacant && j(row,"UnitFileState")=="linked-runtime",GUEST_ERROR)?
+        return "linked"
+    }
+    if j(row,"ActiveState")=="active" && j(row,"SubState")=="running" && (std.num.parse_u32(j(row,"MainPID")) ?? 0)>1 {"running"} else {"managed"}
+}
+
+priv fn guest_recover(spec:str) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Process } fails { BridgeFault } {
+    if raw(spec,"dryRun")!="false" {return "skipped"}
+    let path=join_path(j(spec,"directory"),GUEST_UNIT)
+    let query:Vec<str>=["show",GUEST_UNIT,"--property=$GUEST_FIELDS"]
+    guest_authorize(spec)?
+    let state=guest_state(guest_inspect(guest_control(query)?)?,path,false)?
+    if state!="absent" {return state}
+    guest_digests(spec)?
+    let _=guest_control(["--runtime","link",path.clone()])?
+    let _=guest_state(guest_inspect(guest_control(query)?)?,path,true)?
+    guest_authorize(spec)?
+    guest_digests(spec)?
+    let _=guest_control(["--no-block","start",GUEST_UNIT])?
+    "requested"
+}
+
+priv fn guest_command() -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } fails { BridgeFault } {
+    ensure((std.sys.Env.arg(1) ?? "")=="--config" && std.sys.Env.arg(3) is .None,"recover-external --config PATH")?
+    let path=std.sys.Env.arg(2) ?? fail .Issue {why:GUEST_ERROR}
+    guest_file(path)?
+    let state=guest_recover(record(path)?)?
+    print_line(obj(["state",q(state)]))
+    0
+}
+
+test "Systemd recovery refuses policy overrides and incomplete state" {
+    let text="Id=aimp-native-inbox.service\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nFragmentPath=\nDropInPaths=\nMainPID=0\nNeedDaemonReload=no\nUnitFileState=\n"
+    assert j(guest_inspect(text)?,"LoadState")=="not-found"
+    assert (guest_inspect(text.replace("DropInPaths=","DropInPaths=override")) ?? "").is_empty()
+    assert (guest_inspect(text.replace("MainPID=0\n","")) ?? "").is_empty()
+    assert (guest_inspect("$text\nMainPID=0") ?? "").is_empty()
+}

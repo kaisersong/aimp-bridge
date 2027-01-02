@@ -1,0 +1,129 @@
+namespace aimp
+
+priv fn wait_limit(k:str) -> u64 {num(txt_wait_limits(512),k)}
+
+priv fn wait_row(s:Session,key:str,by_request:bool=false) -> str needs { Platform } fails { BridgeFault } {
+    let where=if by_request {"request"} else {"wait"}
+    let rows=query("SELECT scope,wait,request,expires,data FROM waits WHERE scope=? AND $where=?",[s.scope.clone(),key.clone()],5)?
+    if rows.is_empty() {return ""}
+    let cols=rows[0]
+    let r=checked_json(cols[4],"wait_index_mismatch")?
+    let valid=aimp_wire_id(2,j(r,"wait"))==1 && request_id(j(r,"request")) && wire_id(j(r,"thread")) &&
+        (!has(r,"id") || wire_id(j(r,"id"))) && (!has(r,"delivery") || aimp_receipt_code(j(r,"delivery"))!=0) &&
+        has(r,"created") && num(r,"created")>0 && num(r,"expires")<=9007199254740991
+    ensure(aimp_wait_index(bit(cols[0]==j(r,"scope")),bit(cols[1]==j(r,"wait")),bit(cols[2]==j(r,"request")),
+        bit(cols[3]==raw(r,"expires")),bit(valid),num(r,"created").to_f64(),num(r,"expires").to_f64(),num(r,"pid").to_f64(),
+        j(r,"act"),j(r,"submission"),j(r,"state"),or_text(j(r,"delivery"),j(r,"status")),bit(has(r,"match")),bit(has(r,"id")))==1 &&
+        s.address==j(r,"self") && norm(j(r,"peer"))==j(r,"peer") && !j(r,"peer").is_empty(),"wait_index_mismatch")?
+    r
+}
+
+priv fn save_wait(r:str) needs { Platform } fails { BridgeFault } {
+    execute("UPDATE waits SET expires=?,data=? WHERE scope=? AND wait=? AND request=?",
+        [raw(r,"expires"),r.clone(),j(r,"scope"),j(r,"wait"),j(r,"request")])?
+    ensure(Platform.changes()==1,"wait_index_mismatch")?
+}
+
+priv fn wait_binding(r:str) -> str {
+    let values:Vec<str>=[]
+    for k in "scope,wait,request,self,peer,act,input,thread,grant,pin,created,expires,desktopScope".split(",") {
+        values.push(or_text(raw(r,k),"null"))
+    }
+    arr(values)
+}
+
+priv fn guard_wait(prior:str,row:str) fails { BridgeFault } {
+    if prior.is_empty() {return}
+    ensure(aimp_wait_binding(bit(wait_binding(prior)==wait_binding(row)),bit(has(prior,"id")),
+        bit(j(prior,"id")==j(row,"id")),bit(has(prior,"match")),bit(raw(prior,"match")==raw(row,"match")))==1,
+        "wait_index_mismatch")?
+}
+
+priv fn read_wait(s:Session,id:str,prior:str="",changes:Vec<str>=[],optional:bool=false) -> str needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    ensure(aimp_wire_id(2,id)==1,"invalid_wait_id")?
+    lock_index(s.dir)?
+    current(s)?
+    let r=wait_row(s,id)?
+    let ms=now()
+    if r.is_empty() || num(r,"expires")+wait_limit("retain")<=ms {
+        commit()?
+        if optional {return ""}
+        fail .Issue {why:"wait_not_found"}
+    }
+    guard_wait(prior,r)?
+    let pid=num(r,"pid").to_u32()
+    let submission=j(r,"submission")
+    let state=j(r,"state")
+    let effect=aimp_wait_refresh(submission,state,bit(pid==Platform.pid()),bit(submission=="submitting" && Platform.alive(pid)==0),
+        num(r,"expires").to_f64(),ms.to_f64())
+    let next=r.clone()
+    if effect&2!=0 {next=patch(next,["submission",q("uncertain")])}
+    if effect&4!=0 {next=patch(next,["state",q("closed"),"reason",q("expired")])}
+    if !changes.is_empty() {
+        next=patch(next,changes)
+        guard_wait(r,next)?
+    }
+    if next!=r {save_wait(next)?}
+    commit()?
+    next
+}
+
+priv fn claim_wait(s:Session,r:str) -> str needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    lock_index(s.dir)?
+    current(s)?
+    let ms=now()
+    let prior=""
+    if has(r,"desktopScope") {
+        let cutoff=ms-wait_limit("reuse")
+        prior=scalar("SELECT wait FROM waits WHERE scope=? AND expires>? AND json_extract(data,'$$.desktopScope')=? AND json_extract(data,'$$.input')=? AND (json_extract(data,'$$.state')='pending' OR json_extract(data,'$$.created')>CAST(? AS INTEGER)) ORDER BY expires DESC LIMIT 1",
+            [s.scope.clone(),"$ms",j(r,"desktopScope"),j(r,"input"),"$cutoff"])?
+    }
+    let id=or_text(prior,j(r,"wait"))
+    let old=wait_row(s,id)?
+    let n=scalar("SELECT count(*) FROM waits WHERE scope=? AND expires>? AND json_extract(data,'$$.state')='pending'",
+        [s.scope.clone(),"$ms"])?
+    let count=std.num.parse_u64(n) ?? fail .Issue {why:"wait_limit"}
+    let plan=aimp_wait_claim(bit(!prior.is_empty()),bit(!old.is_empty()),bit(j(old,"input")==j(r,"input")),count.to_u32())
+    if plan==2 || plan==5 {commit()?;return id}
+    ensure(plan!=3,"wait_conflict")?
+    ensure(plan==1,"wait_limit")?
+    let before=ms-wait_limit("retain")
+    execute("DELETE FROM waits WHERE expires < ?",["$before"])?
+    execute("INSERT INTO waits(scope,wait,request,expires,data) VALUES(?,?,?,?,?)",
+        [s.scope.clone(),id.clone(),j(r,"request"),raw(r,"expires"),r.clone()])?
+    commit()?
+    ""
+}
+
+priv fn can_match(r:str,stage:u32,observed:u64,sig:str="") -> bool {
+    aimp_wait_match(stage,j(r,"state"),bit(has(r,"match")),bit(has(r,"match") && j(raw(r,"match"),"sig")==sig),
+        num(r,"created").to_f64(),num(r,"expires").to_f64(),observed.to_f64())==1
+}
+
+priv fn matches_reply(e:str,r:str) -> bool {
+    if r.is_empty() {return false}
+    let p=raw(e,"payload")
+    let sent=millis(j(e,"sent_at"))
+    if sent==0 || j(p,"reply_to")!=j(r,"request") {return false}
+    aimp_match_reply(bit(j(e,"from")==j(r,"peer")),bit(j(e,"to")==j(r,"self")),bit(j(e,"sender_key_id")==j(r,"pin")),
+        1,bit(j(p,"thread_id")==j(r,"thread")),act_code(j(r,"act")),act_code(j(p,"act")),bit(!j(e,"id").is_empty()),
+        sent.to_f64(),num(r,"created").to_f64(),num(r,"expires").to_f64())==1 && letter(e,1)
+}
+
+priv fn match_pointer(e:str) -> str {
+    obj(["sig",raw(e,"sig"),"hash",raw(e,"payload_hash"),"envelope",raw(e,"id")])
+}
+
+priv fn remember_first(s:Session,e:str,rows:Vec<str>) needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    let parent=j(raw(e,"payload"),"reply_to")
+    if parent.is_empty() || !letter(e,1) {return}
+    let r=wait_row(s,parent,true)?
+    if !matches_reply(e,r) || !can_match(r,0,now()) {return}
+    for row in rows {
+        let item=raw(row,"outer")
+        if matches_reply(item,r) {
+            save_wait(patch(r,["match",match_pointer(item)]))?
+            return
+        }
+    }
+}

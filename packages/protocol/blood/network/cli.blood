@@ -1,0 +1,125 @@
+namespace aimp
+
+// The host sends flag names and two positional markers only. Return exactly
+// one instruction per input word. Never round-trip arbitrary user values,
+// enrollment codes, paths, device secrets or message bodies through JSON.
+@export("aimp_cli_plan") pub fn aimp_cli_plan(input: [u8], mut dst: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let req = doc.root()
+    let command = field(req,"command")
+    let words = req.get("words") ?? return 0
+    if !words.is_array() { return 0 }
+    let guarded = cli_in(command,"init,login,enroll,owner,owner-register,owner-approve,owner-verify-email,friend-accept,friend-confirm,approve,draft-approval,native-path,listen") ||
+        cli_in(command,"collab,joint,mcp,attachments,send,wait,permissions,hook,wake,rules,service,device-email")
+    let identity = cli_in(command,"init,login,enroll,owner,owner-register,owner-approve,owner-verify-email,friend-accept,friend-confirm,approve,draft-approval,device-email,friend-invite,listen")
+    let expects = false
+    let keys = Set.new<str>()
+    let out = ":"
+    let pending = false
+    let it = words.elems()
+    loop {
+        let .Some(word) = it.next(words) else { break }
+        let text = word.as_str() ?? return 0
+        if pending {
+            pending = false
+            if text == "v" {
+                out.push("kv")
+                continue
+            }
+            if expects { return emit_text("missing",mut dst) }
+            out.push("b")
+        }
+        if text.starts_with("--") {
+            let key = text[2..text.len()]
+            let share = key == "share" && (command == "friend-accept" || command == "friend-confirm")
+            if guarded && !share && (key.is_empty() || !keys.insert(key.clone()) ||
+                cli_in(key,"__proto__,toString,valueOf,constructor,hasOwnProperty,propertyIsEnumerable,isPrototypeOf,toLocaleString,__defineGetter__,__defineSetter__,__lookupGetter__,__lookupSetter__")) {
+                return emit_text("duplicate",mut dst)
+            }
+            expects = identity && !cli_in(key,"force,confirm-stdin")
+            pending = true
+        } else if text == "v" || text == "" {
+            out.push("p")
+        } else { return 0 }
+    }
+    if pending && expects { return emit_text("missing",mut dst) }
+    if pending { out.push("b") }
+    emit_text(out,mut dst)
+}
+
+priv fn cli_options(opts: std.json.DocNode, allowed: str) -> bool {
+    let it = opts.fields()
+    loop {
+        let .Some(f) = it.next(opts) else { break }
+        if !cli_in(f.key_str(),allowed) { return false }
+    }
+    true
+}
+
+priv fn cli_timeout(opts: std.json.DocNode) -> bool {
+    if opts.get("timeout") is .None { return true }
+    let text = field(opts,"timeout")
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        if text.byte(i) < 48 || text.byte(i) > 57 { return false }
+    }
+    true
+}
+
+// Return direct, tracked, linked, read-only, wait, or invalid. Ownership of
+// random IDs, secret redaction, terminal output and the network stays local.
+@export("aimp_cli_message") pub fn aimp_cli_message(input: [u8], count: u32, waiting: u32) -> u32 {
+    let doc = strict(input) ?? return 0
+    let opts = doc.root()
+    if waiting == 1 {
+        if count == 1 && cli_timeout(opts) && cli_options(opts,"relay,timeout,data-dir") { return 5 }
+        return 0
+    }
+    if waiting != 0 { return 0 }
+    if opts.get("read-only") is .Some(_) { return 4 }
+    let needed: u32 = 0
+    if opts.get("to") is .None { needed += 1 }
+    if opts.get("body") is .None { needed += 1 }
+    if needed != count || !cli_options(opts,"to,body,act,thread,reply-to,track-reply,wait,timeout,relay,data-dir") { return 0 }
+    if opts.get("act") is .Some(_) && !cli_in(field(opts,"act"),"chat,inform,propose,deliver") { return 0 }
+    if opts.get("timeout") is .Some(_) && (!cli_timeout(opts) || opts.get("wait") is .None) { return 0 }
+    if opts.get("wait") is .Some(_) && field(opts,"wait") != "true" { return 0 }
+    if opts.get("track-reply") is .Some(_) && field(opts,"track-reply") != "true" { return 0 }
+    if opts.get("wait") is .Some(_) || opts.get("track-reply") is .Some(_) { return 2 }
+    if opts.get("reply-to") is .Some(_) { return 3 }
+    1
+}
+
+// Desktop, file and joint modes never acquire HTTP or a relay override.
+// Codes 6..10 are stable, separately actionable CLI diagnostics.
+@export("aimp_cli_transport") pub fn aimp_cli_transport(input: [u8], count: u32) -> u32 {
+    let doc = strict(input) ?? return 0
+    let opts = doc.root()
+    let files = false
+    let joint = false
+    let it = opts.fields()
+    loop {
+        let .Some(f) = it.next(opts) else { break }
+        let k = f.key_str()
+        if k.starts_with("read-only=") { return 6 }
+        if k.starts_with("file") { files = true }
+        if k.starts_with("joint") { joint = true }
+    }
+    if opts.get("read-only") is .Some(_) && field(opts,"read-only") != "true" { return 6 }
+    if opts.get("desktop") is .Some(_) {
+        if count > 0 || !cli_in(field(opts,"desktop"),"workbuddy,grokbot,lingeebuild") ||
+            !cli_options(opts,"desktop,data-dir,no-ws,read-only") { return 7 }
+        return 3
+    }
+    if files {
+        if field(opts,"files") != "true" || count > 0 || !cli_options(opts,"files,data-dir,no-ws,read-only") { return 8 }
+        return 4
+    }
+    if opts.get("joint") is .Some(_) {
+        if count > 0 || !cli_options(opts,"joint,data-dir,no-ws,read-only") { return 9 }
+        return 5
+    }
+    if joint { return 10 }
+    if field(opts,"transport") == "http" { return 2 }
+    1
+}

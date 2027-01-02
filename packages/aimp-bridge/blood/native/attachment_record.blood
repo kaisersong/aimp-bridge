@@ -1,0 +1,156 @@
+namespace aimp
+
+// General_Category Cf. Ill-formed UTF-8 and unpaired surrogates are already
+// rejected at the byte boundary. The analyzer never sees active markup.
+priv fn x_prohibited(text:str) -> u32 needs { Platform } {
+    for c in text.chars() {if c>=0xad && Platform.category(c)==27 {return 1}}
+    0
+}
+priv fn x_safe(text:str,max:u32) -> bool needs { Platform } {
+    utf16_size(text)<=max && num(txt_inspect(text,max,0,x_prohibited(text),256),"status",1)==0
+}
+priv fn x_evaluate(data:str,op:u32) -> str needs { Platform } fails { BridgeFault } {
+    let outcome=txt_evidence(data,op,x_prohibited(data),8192)
+    ensure(!outcome.is_empty() && !has(outcome,"error"),or_text(j(outcome,"error"),"invalid_report"))?
+    outcome
+}
+priv fn x_report(state:str) -> str needs { Platform } fails { BridgeFault } {
+    let stored=x_files(state,"stored")
+    let sent=x_files(state,"receipts")
+    let received:Vec<str>=[]
+    let reviews=raw(raw(state,"evidence"),"reviews")
+    let digests:Vec<str>=[]
+    for key in keys(stored) {received.push(key.clone());received.push(q(file_hash_value(raw(stored,key))?))}
+    for slot in ["k","a","b"] {
+        for row in items(raw(reviews,slot)) {
+            digests.push("$slot-${j(row,"from")}")
+            digests.push(q(file_hash_value(row)?))
+        }
+    }
+    let frame=obj(["work",arr(x_schedule(state)),"me",raw(state,"me"),"received",obj(received),"sent",sent.clone(),"reviews",reviews,"reviewHashes",obj(digests)])
+    let result=x_evaluate(frame,2)?
+    ensure(has(result,"stored") && has(result,"results"),"invalid_report")?
+    obj(["stored",raw(result,"stored"),"results",raw(result,"results"),"sent",sent])
+}
+
+priv fn x_load(dir:str,id:str) -> str needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    let s=read_text(x_path(dir))?
+    ensure(decision_id(id) && txt_local_record(s,id,8)=="accept","invalid_journal")?
+    let g=raw(s,"g")
+    let me=j(s,"me")
+    x_grid(g,num(g,"start"))?
+    ensure(party(me)==1 || party(me)==2,"invalid_participant")?
+    if aimp_exchange_phase(j(s,"phase"))<7 && j(s,"phase")!="negotiating" {
+        x_cert_set(raw(s,"certs"),me,raw(s,"certs"),num(g,"until"))?
+    }
+    for who in ["k","a","b"] {
+        let m=x_material(s,who)
+        if !m.is_empty() {x_material_check(g,who,m)?}
+    }
+    if has(s,"goal") {ensure(x_safe(j(s,"goal"),1600) && sha(j(s,"goal"))==j(s,"goalHash"),"invalid_journal")?}
+    if has(s,"paths") {
+        let groups:Vec<str>=[]
+        for who in ["k","a","b"] {
+            groups.push(who.clone())
+            groups.push(arr(x_filter(items(raw(s,"paths")),who)))
+        }
+        let selected=x_agree(g,me,s,obj(groups),raw(g,"routes"))?
+        ensure(file_hash_value(selected)?==file_hash_value(raw(s,"paths"))?,"invalid_journal")?
+    }
+    if has(s,"verified") {
+        let report=x_report(s)?
+        ensure(file_hash_value(report)?==file_hash_value(raw(raw(raw(s,"evidence"),"reports"),me))?,"invalid_report")?
+    }
+    s
+}
+
+priv fn x_cert_set(certs:str,me:str,pinned:str,until:u64) needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    let fingerprints:Vec<str>=[]
+    for slot in ["k","a","b"] {
+        fingerprints.push(slot.clone())
+        fingerprints.push(q(attachment_cert(j(certs,slot),until)?.spki))
+    }
+    ensure(aimp_exchange_keys(obj(fingerprints),me,keyset(certs),bit(j(certs,me)==j(pinned,me)),bit(j(certs,"k")==j(pinned,"k")))==1,"conflicting_certificate")?
+}
+
+priv fn x_view(s:str) -> str fails { BridgeFault } {
+    let g=raw(s,"g")
+    let v=raw(s,"evidence")
+    let routes:Vec<str>=[]
+    let counts:Vec<str>=[]
+    let peers:Vec<str>=[]
+    let reviews:Vec<str>=[]
+    let missing:Vec<str>=[]
+    let rows:Vec<str>=[]
+    let announced:u32=0
+    let planned=if has(g,"mode") && !has(s,"paths") {[]} else {x_schedule(s)}
+    let directions=Set.new<str>()
+    let expected:u32=0
+    for e in x_edges(g) {
+        if directions.insert("${j(e,"from")}-${j(e,"to")}") {expected+=1}
+    }
+    if has(s,"paths") {
+        let mask:u32=0
+        for e in items(raw(s,"paths")) {mask=mask | x_bit(e)}
+        let gaps=aimp_attach_gaps(x_eligible(g),mask,bit(j(g,"mode")=="verify"))
+        for e in x_edges(g) {if x_bit(e)&gaps!=0 {missing.push(e.clone())}}
+    }
+    for who in ["k","a","b"] {
+        peers.push(raw(x_peers(g,who),"address"))
+        for row in items(raw(raw(v,"reviews"),who)) {reviews.push(row.clone())}
+    }
+    for rt in items(raw(g,"routes")) {
+        let n:u32=0
+        for t in planned {if raw(t,"route")==rt {n+=1}}
+        if n>0 {routes.push(rt.clone());counts.push(text_of(rt));counts.push("$n")}
+    }
+    for key in keys(raw(s,"dispatched")) {if has(raw(raw(s,"dispatched"),key),"id") {announced+=1}}
+    for t in x_schedule(s) {
+        let key=x_key(t)
+        let report=if has(s,"verified") {raw(raw(raw(v,"reports"),j(t,"from")),"sent")} else {""}
+        let packets=[raw(x_files(s,"receipts"),key),raw(report,key),raw(x_files(s,"stored"),key),raw(x_files(s,"sent"),key)]
+        let index=aimp_attach_row(bit(!packets[0].is_empty()),bit(!packets[1].is_empty()),bit(!packets[2].is_empty()),bit(!packets[3].is_empty()))
+        if index==0 {continue}
+        let p=packets[index.to_u64()-1]
+        x_packet(g,t,p,x_card(s,t),index<=3)?
+        let status=nth(["","received","received","stored","sent"],index.to_u64())
+        rows.push(patch(merge_json(t,select_fields(raw(p,"intent"),"id,name,sha256,size")),["path",raw(p,"path"),
+            "messageId",raw(p,"messageId"),"saved",raw(raw(raw(p,"receipt"),"value"),"saved"),"status",q(status)]))
+    }
+    obj(["id",raw(g,"id"),"created",raw(g,"start"),"until",raw(g,"until"),"updated",raw(s,"updated"),
+        "phase",raw(s,"phase"),"source",raw(s,"source"),"goal",q(j(s,"goal")),"peers",arr(peers),"routes",arr(routes),"lan",raw(g,"lan"),
+        "uncovered",if missing.is_empty() {""} else {arr(missing)},"summary",raw(s,"summary"),"error",raw(s,"failure"),
+        "verified",raw(s,"verified"),"message",if j(s,"failure")=="turn_limit_reached" {q("好友通道轮次已达上限，请由主人核对后继续。已保存原传输和回执，不会自动重发。")} else {""},"expected","${planned.len()}","counts",obj(counts),"expectedAnalyses","$expected","rows",arr(rows),
+        "analyses",arr(reviews),"acknowledged","$announced","cloudChecks","${keys(raw(v,"checks")).len()}"])
+}
+
+priv fn x_persist(mut x:Exchange,changes:Vec<str>=[],initial:bool=false) needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let last=j(x.state,"phase")
+    let next=patch(patch(x.state,changes),["updated","${now()}"])
+    let phase=j(next,"phase")
+    let id=j(x.g,"id")
+    ensure(last==phase || aimp_exchange_step(last,phase,party(x.me))==1,"invalid_exchange_transition")?
+    ensure(next.len()<=1048576 && txt_local_record(next,id,8)=="accept","invalid_journal")?
+    save_bytes(x_path(x.dir),next,initial)?
+    x.state=next
+    if initial || last!=phase {
+        limited_log(x.r.log,"attachment",obj(["job",q(id),"phase",q(phase),"files","${keys(x_files(x.state,"stored")).len()}",
+            "analyses","${keys(raw(x.state,"answers")).len()}","reason",raw(x.state,"failure")]))
+    }
+}
+
+priv fn x_set(mut x:Exchange,field:str,name:str,value:str) needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let data=patch(raw(x.state,field),[name.clone(),value.clone()])
+    x_persist(mut x,[field.clone(),data])?
+}
+
+priv fn x_set_file(mut x:Exchange,topic:str,key:str,value:str) needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let next=patch(x_files(x.state,topic),[key.clone(),value.clone()])
+    x_set(mut x,"files",topic,next)?
+}
+
+priv fn x_stop(mut x:Exchange,phase:str,reason:str="",verified:str="") needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    x.leases="{}"
+    x_persist(mut x,["phase",q(phase),"failure",maybe_text(reason),"verified",maybe_text(verified)])?
+    let _=Platform.remove(join_path(x.dir,"private.pem"))
+}

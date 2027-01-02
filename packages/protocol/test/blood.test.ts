@@ -44,7 +44,11 @@ describe("portable Blood kernel ABI 1", () => {
     check(subject.bloodBrake, [3,3,2,2,2,2], (op,status,silent,paused,empty,proof) =>
       status ? 4-status : op === 2 ? 1 : silent ? 4 : paused ? 5 : empty ? 6 : proof ? 1 : 7+op);
     check(subject.bloodLanguage, [8,8,8], (query,cookie,header) => query || cookie || header || 1);
-    expect(count).toBe(1117);
+    check(subject.bloodPin, [3,3,2], (a,b,o) =>
+      a===2||b===2 ? 0 : !a||!b ? 1 : o ? 2 : 0);
+    check(subject.bloodPresence, [3,3], (a,b) => Math.min(a,b));
+    check(subject.bloodPosted,[4,2,2],(r,p,d)=>r===3?0:p||r===1?3:!d&&r===2?2:1);
+    expect(count).toBe(1160);
   });
 
   it("does not make a missing or malformed tier an implicit L3", () => {

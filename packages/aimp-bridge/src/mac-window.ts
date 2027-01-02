@@ -1,6 +1,6 @@
 import {execFile} from "node:child_process";
 import {promisify} from "node:util";
-import {randomHex} from "@aimp-relay/protocol";
+import {randomHex,bloodNumber,bloodReal} from "@aimp-relay/protocol";
 const run=promisify(execFile);
 const driver="/Applications/CuaDriver.app/Contents/MacOS/cua-driver";
 export type Target={pid:number;window_id:number};
@@ -18,7 +18,17 @@ async function command(executable:string,args:string[],timeout=10000){
     const {stdout}=await run(executable,args,{timeout,maxBuffer:8*1024*1024,encoding:"utf8",
       env:{HOME:process.env.HOME,USER:process.env.USER,TMPDIR:process.env.TMPDIR,LC_ALL:"en_US.UTF-8",PATH:"/usr/bin:/bin",TAILSCALE_BE_CLI:"1"}});
     return stdout;
-  }catch{throw Error("host_tool_unavailable");}
+  }catch(error){
+    // Only project a recognized refusal code. Never pass through the driver
+    // hint, the target title, a token, stdout or any part of the UI tree.
+    if(executable===driver && error && typeof error==="object" && "stdout" in error &&
+        typeof error.stdout==="string" && error.stdout.length<=4096){
+      let locked=false;
+      try{locked=JSON.parse(error.stdout)?.code==="screen_locked";}catch{/* opaque failure */}
+      if(locked)throw Error("host_screen_locked");
+    }
+    throw Error("host_tool_unavailable");
+  }
 }
 
 export type SignedBundle=readonly [path:string,id:string,team:string];
@@ -35,13 +45,13 @@ export async function meshStatus(){
 
 // IOHIDSystem reports elapsed nanoseconds, not the keys pressed. Require a
 // single measurement. Do not infer idleness from a quiet target application.
-function idleFor(status:string,minimum:number){
-  const samples=[...status.matchAll(/^\s*"HIDIdleTime"\s*=\s*(\d+)\s*$/gm)];
-  const ns=Number(samples[0]?.[1]);
-  return samples.length===1 && Number.isSafeInteger(ns) && ns>=minimum;
+function idleFor(status:string,since?:number){
+  const samples=status.split("\n").filter(line=>/^\s*"HIDIdleTime"/.test(line));
+  const ns=Number(/^\s*"HIDIdleTime"\s*=\s*(\d+)\s*$/.exec(samples[0]??"")?.[1]);
+  return bloodNumber("host_console",samples.length,bloodReal(ns),Number(since===undefined),bloodReal(since??0))===1;
 }
 export function quietConsole(status:string){
-  return idleFor(status,60_000_000_000);
+  return idleFor(status);
 }
 export async function canFocusDesktop(){
   try{
@@ -58,13 +68,28 @@ export class MacWindow {
   async undisturbed(since:bigint){
     try{
       const elapsed=Number(process.hrtime.bigint()-since);
-      if(!Number.isSafeInteger(elapsed) || elapsed<300_000_000)return false;
       return idleFor(await command("/usr/sbin/ioreg",["-r","-c","IOHIDSystem","-d","1"],2000),elapsed);
     }catch{return false;}
   }
+  private started=false;
+  async close(){
+    if(!this.started)return;
+    this.started=false;
+    // Release only this invocation's random session. No global driver stop,
+    // no replay if the cleanup itself cannot be confirmed.
+    await command(driver,["call","end_session",JSON.stringify({session:this.session})],2000).catch(()=>{});
+  }
   private async call(action:string,args:object){
+    this.started=true;
     const result=JSON.parse(await command(driver,["call",action,JSON.stringify({...args,session:this.session})],15000));
     return result.structuredContent??result.structured_content??result;
+  }
+  async inBackground(target:Target):Promise<boolean>{
+    const {apps}=await this.call("list_apps",{});
+    if(!Array.isArray(apps))return false;
+    const active=apps.filter(app=>app?.active===true);
+    return active.length===1 && Number.isSafeInteger(active[0].pid) && active[0].pid!==target.pid &&
+      apps.filter(app=>app?.pid===target.pid && app.name===this.name && !app.active).length===1;
   }
   async window(){
     const list=await this.call("list_windows",{app:this.appId});

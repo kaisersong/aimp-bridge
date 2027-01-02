@@ -1,0 +1,116 @@
+namespace aimp
+
+// Inspect structure after authenticating the original body. Text leaves have
+// been removed, so neither message bodies nor invite tokens enter the guest.
+priv fn group_sequence(value: std.json.DocNode, zero: bool) -> bool {
+    let n = value.as_f64() ?? return false
+    if !(n >= 0.0 && n <= 9007199254740991.0) || !zero && n == 0.0 { return false }
+    n.to_u64().to_f64() == n
+}
+
+priv fn member_names(row: std.json.DocNode, key: str, max: u64) -> bool {
+    let list = row.get(key) ?? return true
+    if !list.is_array() || list.len() == 0 || list.len() > max { return false }
+    let items = list.elems()
+    loop {
+        let .Some(item) = items.next(list) else { break }
+        if item.as_str() is .None { return false }
+    }
+    true
+}
+
+priv fn group_shape(kind: str, row: std.json.DocNode) -> u32 {
+    if kind == "group.leave" {
+        // Only an empty object can unambiguously mean "leave all". A typo
+        // or an empty explicit selection must not silently widen the scope.
+        if object_size(row) == 0 { return 1 }
+        if object_size(row) != 1 || row.get("membership_ids") is .None ||
+            !member_names(row,"membership_ids",member_limit().to_u64()) { return 4 }
+        return 1
+    }
+    if kind == "group.send" {
+        if row.get("envelope") is .Some(wrapper) && (!wrapper.is_object() || object_size(row) != 1) { return 3 }
+        return 1
+    }
+    if kind == "group.ack_pending" || kind == "group.cursor" || kind == "group.grant" {
+        if row.get("membership_id") is .Some(id) && id.as_str() is .None { return 3 }
+        if kind == "group.ack_pending" {
+            let list = row.get("seqs") ?? return 5
+            if !list.is_array() || list.len() > 1000 { return 5 }
+            let it = list.elems()
+            loop {
+                let .Some(item) = it.next(list) else { break }
+                if !group_sequence(item,false) { return 5 }
+            }
+        } else if kind == "group.cursor" {
+            if !group_sequence(row.get("acked_seq") ?? return 6,true) { return 6 }
+        } else if !group_sequence(row.get("group_seq") ?? return 7,false) { return 7 }
+        return 1
+    }
+    if kind == "group.brake" {
+        if object_size(row) == 0 { return 1 }
+        if object_size(row) == 1 && group_sequence(row.get("brake_epoch") ?? return 3,true) { return 1 }
+        return 3
+    }
+    if kind == "group.settings" && row.get("policy_version") is .Some(value) && !group_sequence(value,false) { return 3 }
+    if kind == "group.settings" || kind == "group.create" {
+        if !input_texts(row,"name,description") { return 3 }
+        for key in "wake_budget_max,send_rate_limit_per_min".split(",") {
+            if row.get(key) is .Some(v) && !v.is_null() && !v.is_number() { return 3 }
+        }
+        if kind == "group.create" && !member_names(row,"agent_ids",member_limit().to_u64()) { return 8 }
+        return 1
+    }
+    if kind == "group.accept" || kind == "group.members" {
+        if !input_texts(row,"invite_token,invite_id,wake_mode") { return 3 }
+        if !member_names(row,"agent_ids",1000) { return 9 }
+        return 1
+    }
+    if kind == "group.decline" && input_texts(row,"invite_token,invite_id") { return 1 }
+    if kind == "group.invite" && input_texts(row,"target_handle") { return 1 }
+    if (kind == "group.kick" || kind == "group.wake_mode") && input_texts(row,"membership_id,wake_mode") { return 1 }
+    3
+}
+
+// Bind the request to the actual generation. A cursor can include already
+// consumed rows but can never acknowledge a sequence that does not exist.
+@export("aimp_group_cursor") pub fn aimp_group_cursor(same: u32, state: [u8], seq: u64, joined: u64, last: u64) -> u32 {
+    let status = std.text.from_utf8_slice(state) ?? return 0
+    if (status != "active" && status != "frozen") || joined > last || last > 9007199254740991 { return 0 }
+    if same != 1 { return 2 }
+    if seq < joined || seq > last { return 3 }
+    1
+}
+
+@export("aimp_group_page") pub fn aimp_group_page(requested: f64) -> u32 {
+    if !(requested >= 1.0) { return 100 }
+    if requested >= 200.0 { return 200 }
+    requested.to_u32()
+}
+
+// One high-water mark per group and mailbox. A late RPC from a retired
+// generation cannot queue or push data after its purge. Never acknowledge
+// a matching sequence with a different membership identifier.
+@export("aimp_group_queue") pub fn aimp_group_queue(seq: u64, retired: u64, existing: u32, same: u32, expires: f64, now: f64) -> u32 {
+    if seq > 9007199254740991 || seq <= retired || !(expires > now && now > 0.0) { return 0 }
+    if existing == 0 { return 1 }
+    // An RPC for the same member and sequence is a retry only if
+    // trace, mention bit, expiry, envelope and receipt all still match.
+    if existing == 1 {
+        if same == 1 { return 2 }
+        return 3
+    }
+    0
+}
+
+// Bind browser changes to the exact displayed revision. Legacy clients
+// still require a live owner and a database compare-and-set on this read.
+@export("aimp_group_govern") pub fn aimp_group_govern(route: [u8], state: [u8], owner: u32, supplied: u32, seen: f64, active: f64) -> u32 {
+    if decide_group_access(route,state,owner) != 1 { return 0 }
+    let name = std.text.from_utf8_slice(route) ?? return 0
+    if !(active >= 0.0 && active < 9007199254740991.0 && active.to_u64().to_f64() == active) { return 0 }
+    if supplied == 1 && seen != active { return 3 }
+    if name == "group.settings" && active >= 1.0 { return 1 }
+    if name == "group.brake" { return 2 }
+    0
+}

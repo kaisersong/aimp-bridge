@@ -1,0 +1,373 @@
+namespace aimp
+
+priv fn webhook_result(r:Receiver,rule:str,e:str) -> str needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let url=j(rule,"url")
+    let secret=j(rule,"secret")
+    let kind=webhook_class(url,secret)
+    ensure(kind!=0,"invalid_webhook")?
+    let host=authority_of(url)
+    let pin=""
+    if kind!=1 {
+        let name=nth(host.split(":"),0)
+        let port=or_text(nth(host.split(":"),1),"443")
+        let ip=take_text(Platform.lookup(name),"webhook_unreachable")?
+        ensure(aimp_webhook_address(ip)==1,"blocked_webhook_address")?
+        pin="$name:$port:$ip"
+    }
+    let p=raw(e,"payload")
+    let id=service_key(e)
+    let payload=obj(["version","1","event",q("task.proposed"),"event_id",q(id),"id",raw(p,"id"),
+        "thread",raw(p,"thread_id"),"from",raw(e,"from"),"to",raw(e,"to"),"body",raw(p,"body")])
+    let limits=txt_turn_limits(1024)
+    let end=now()+num(limits,"webhook")
+    for attempt in 0..2 {
+        let ms=now()
+        ensure(ms<end && live_rule(r,e,rule),"timeout")?
+        let sent=ms/1000
+        let mac=std.enc.hex_str(std.crypto.hmac_sha256(secret,"$sent.$payload"))
+        let headers="Content-Type: application/json\nIdempotency-Key: $id\nX-Aimp-Timestamp: $sent\nX-Aimp-Signature: v1=$mac"
+        let resp=http(url,"POST",headers,payload,"",(end-ms).to_u32(),num(limits,"webhookBytes").to_u32(),pin)?
+        let mime=nth(header(resp.headers,"content-type").split(";"),0)
+        let mode=aimp_webhook_response(resp.code,mime,attempt.to_u32())
+        if mode==2 {std.time.sleep(std.time.millis(num(limits,"retry").to_i64()));continue}
+        ensure(mode==1,"webhook_failed")?
+        let data=checked_json(resp.body,"invalid_webhook_reply")?
+        let answer=j(data,"answer")
+        ensure(aimp_webhook_answer(answer,bit(!has(data,"event_id") || j(data,"event_id")==id),
+            bit(answer.contains(secret) || answer.contains(mac)))==1,"invalid_webhook_reply")?
+        return js_trim(answer)
+    }
+    fail .Issue {why:"webhook_rate_limited"}
+}
+
+priv fn delivery_check(id:str,job:str) -> str {
+    let identity=raw(job,"identity")
+    sha(arr([q(id),nullable(raw(job,"ruleId")),nullable(raw(job,"enrollment")),nullable(raw(identity,"nonce")),
+        nullable(raw(identity,"timestamp")),nullable(raw(job,"deadline")),nullable(raw(job,"replyTo")),
+        nullable(raw(job,"failure")),nullable(raw(job,"answer"))]))
+}
+
+priv fn record_delivery(r:Receiver,e:str,rule:str,state:str,extra:str="{}",job:str="") needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let id=service_key(e)
+    let target=j(rule,"target")
+    let file=join_path(r.jobs,"$id.json")
+    let meta=patch(extra,["state",q(state),"id",q(id),"thread",raw(raw(e,"payload"),"thread_id"),"target",q(target)])
+    let mode=aimp_service_record(state,target,bit(num(job,"attempt")>0),bit(!job.is_empty()))
+    ensure(mode!=0,"invalid_delivery_record")?
+    let data=patch(meta,["signature",raw(e,"sig"),"hash",raw(e,"payload_hash"),"delivery",job.clone(),
+        "deliveryCheck",if job.is_empty() {""} else {q(delivery_check(id,job))}])
+    save_json(file,data,mode==1)?
+    limited_log(r.log,state,meta)
+}
+
+priv fn resume_delivery(r:Receiver,e:str,rule:str,prior:str) -> u32 needs { Platform, std.sys.Clock } {
+    let p=raw(e,"payload")
+    let id=service_key(e)
+    let same=j(prior,"id")==id && j(prior,"thread")==j(p,"thread_id") &&
+        j(prior,"signature")==j(e,"sig") && j(prior,"hash")==j(e,"payload_hash")
+    let job=raw(prior,"delivery")
+    let evidence=""
+    let identity=raw(job,"identity")
+    if !job.is_empty() {
+        let checksum:u32=if !has(prior,"deliveryCheck") {0} else if j(prior,"deliveryCheck")==delivery_check(id,job) {1} else {2}
+        let ref:u32=if !has(job,"replyTo") {0} else if j(job,"replyTo")==j(p,"id") && can_reference(p) && letter(e,0) {1} else {2}
+        let answer=j(job,"answer")
+        let code=j(job,"failure")
+        let failure:u32=if !has(job,"failure") {0} else if !code.is_empty() && j(txt_task_catalog(1024),code)==answer {1} else {2}
+        let valid=aimp_service_evidence(checksum,bit(or_text(j(job,"ruleId"),"default")==j(rule,"id")),
+            bit(j(job,"enrollment")==r.scope),bit(still_enabled(r)),ref,failure,bit(ordinary(j(p,"thread_id"),answer)))==1
+        let units=if js_trim(answer).is_empty() {0} else {utf16_size(answer)}
+        evidence=obj(["current",js(valid),"attempt",raw(job,"attempt"),"retryAt",raw(job,"retryAt"),
+            "deadline",raw(job,"deadline"),"nonce",raw(identity,"nonce"),"units","$units"])
+    }
+    let facts=obj(["state",raw(prior,"state"),"same",js(same),"delivery",evidence])
+    aimp_service_resume(facts,now().to_f64(),millis(j(identity,"timestamp")).to_f64(),r.until.to_f64(),millis(j(e,"expires_at")).to_f64())
+}
+
+priv fn delivery_defer(r:Receiver,e:str,rule:str,job:str,stage:str) -> bool needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let attempt=num(job,"attempt")
+    let delay=aimp_service_retry(attempt.to_u32())
+    let at=now()+delay.to_u64()
+    let meta=obj(["attempt","$attempt"])
+    if aimp_service_send(1,1,at.to_f64(),num(job,"deadline").to_f64())!=1 {
+        record_delivery(r,e,rule,"blocked",meta)?
+        return false
+    }
+    record_delivery(r,e,rule,"pending",meta,patch(job,["retryAt","$at"]))?
+    limited_log(r.log,"retry_scheduled",obj(["id",q(service_key(e)),"stage",q(stage),"attempt","$attempt","retryInMs","$delay"]))
+    false
+}
+
+priv fn delivery_send(r:Receiver,e:str,rule:str,prior:str) -> bool needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let attempt=num(prior,"attempt")+1
+    let job=patch(prior,["attempt","$attempt"])
+    let meta=obj(["attempt","$attempt"])
+    let deadline=num(job,"deadline")
+    let allowed=if now()>=deadline {false} else {
+        service_allowed(r,e,rule) catch {
+            BridgeFault.Issue {why} => {return delivery_defer(r,e,rule,job,"permissions")?}
+        }
+    }
+    if aimp_service_send(bit(allowed),bit(allowed && live_rule(r,e,rule)),now().to_f64(),deadline.to_f64())!=1 {
+        record_delivery(r,e,rule,"blocked",meta)?
+        return false
+    }
+    let identity=raw(job,"identity")
+    let ts=millis(j(identity,"timestamp"))
+    let id=service_key(e)
+    let opts=obj(["thread_id",raw(raw(e,"payload"),"thread_id"),"reply_to",raw(job,"replyTo"),"failure",raw(job,"failure"),
+        "idempotency_key",q("auto_${id[0..32]}"),"nonce",raw(identity,"nonce"),"timestamp",raw(identity,"timestamp"),
+        "expires_at",q(stamp(ts+offline_lifetime().to_u64()))])
+    let outbound=envelope(r.s,j(e,"from"),"deliver",scrub_text(j(job,"answer"))?.text,opts)?
+    record_delivery(r,e,rule,"sending",meta,job)?
+    if !live_rule(r,e,rule) || now()>=deadline {
+        record_delivery(r,e,rule,"blocked",meta)?
+        return false
+    }
+    let res=signed(r.s,"POST",api("messageSend"),outbound) catch {
+        BridgeFault.Issue {why} => {
+            if why=="enrollment_changed" {record_delivery(r,e,rule,"blocked",meta)?;return false}
+            return delivery_defer(r,e,rule,job,"submission")?
+        }
+    }
+    let decision=aimp_service_submission(res.code)
+    if decision!=1 {
+        record_delivery(r,e,rule,if decision==2 {"unconfirmed"} else {"blocked"},patch(meta,["status","${res.code}"]))?
+        return false
+    }
+    let receipt=submission(r.s,outbound,res) catch {
+        BridgeFault.Issue {why} => {return delivery_defer(r,e,rule,job,"submission")?}
+    }
+    record_delivery(r,e,rule,"sent",patch(meta,["reply",raw(receipt,"id"),"status",raw(receipt,"status")]))?
+    true
+}
+
+priv fn delivery_turn(r:Receiver,e:str,rule:str,hook:str) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let target=j(rule,"target")
+    let body=j(raw(e,"payload"),"body")
+    let answer=if target=="xiaok" {xiaok_text(body)?}
+        else if target=="codex" {codex_text(body)?}
+        else if target=="webhook" {webhook_result(r,rule,e)?}
+        else if target=="hook" {j(hook,"answer")}
+        else {fail .Issue {why:"invalid_service_dispatch"}}
+    let clean=js_trim(scrub_text(answer)?.text)
+    ensure(aimp_turn_target(target,1,clean)>0 && ordinary(j(raw(e,"payload"),"thread_id"),clean),"invalid_result")?
+    clean
+}
+
+priv fn delivery_stage(r:Receiver,e:str,rule:str,hook:str) -> str needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let payload=raw(e,"payload")
+    let code=j(hook,"failure")
+    let answer=delivery_turn(r,e,rule,hook) catch {
+        BridgeFault.Issue {why} => {
+            limited_log(r.log,"agent_failed",obj(["id",q(service_key(e)),"target",raw(rule,"target")]))
+            code=txt_service_fault("",why,64)
+            must(j(txt_task_catalog(1024),code),"invalid_task_failure")?
+        }
+    }
+    let time=now()
+    let deadline=time+aimp_service_term(time.to_f64(),r.until.to_f64(),millis(j(e,"expires_at")).to_f64()).to_u64()
+    let identity=obj(["nonce",q(random_hex(16)?),"timestamp",q(stamp(time))])
+    let ref=can_reference(payload) && letter(e,0)
+    let job=obj(["replyTo",if ref {raw(payload,"id")} else {""},"failure",if ref {maybe_text(code)} else {""},
+        "answer",q(answer),"ruleId",raw(rule,"id"),"enrollment",q(r.scope),"attempt","0","retryAt","0","identity",identity,"deadline","$deadline"])
+    record_delivery(r,e,rule,"pending","{}",job)?
+    job
+}
+
+priv fn process_task(r:Receiver,e:str) -> bool needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let p=raw(e,"payload")
+    if j(e,"to")!=r.s.address || !letter(e,3) || !ordinary(j(p,"thread_id"),j(p,"body")) {return false}
+    let rule=service_rule_for(r,j(e,"from"))?
+    if rule.is_empty() || !service_in_window(r,e,rule) || !still_enabled(r) {return false}
+    let id=service_key(e)
+    let file=join_path(r.jobs,"$id.json")
+    let prior=record(file)?
+    if !prior.is_empty() {
+        let decision=resume_delivery(r,e,rule,prior)
+        if decision==1 {return true}
+        if decision==3 {record_delivery(r,e,rule,"blocked")?}
+        if decision!=2 {return false}
+        let _=accept_inbound(r.s,e,true)?
+        return delivery_send(r,e,rule,raw(prior,"delivery"))?
+    }
+    let target=j(rule,"target")
+    let hook=if target=="hook" {hook_state(r.s,e,rule)?} else {""}
+    let action=aimp_service_start(target,j(hook,"state"),bit(has(rule,"desktop")),bit(can_reference(p)),now().to_f64(),
+        r.until.to_f64(),millis(j(e,"expires_at")).to_f64())
+    if action==0 {return false}
+    if action==3 {
+        if !service_allowed(r,e,rule)? {
+            hook_close(r.s.dir,id)?
+            limited_log(r.log,"hook_cancelled",obj(["id",q(id)]))
+        } else if has(rule,"desktop") {offer_desktop(r,e,rule)?}
+        return true
+    }
+    let _=accept_inbound(r.s,e,true)?
+    if !service_allowed(r,e,rule)? || !live_rule(r,e,rule) {return false}
+    if action==2 {
+        let queued=hook_enqueue(r,e,rule)?
+        if queued {
+            limited_log(r.log,"hook_queued",obj(["id",q(id)]))
+            if has(rule,"desktop") {offer_desktop(r,e,rule)?}
+        }
+        return queued
+    }
+    if action==1 || action==5 {record_delivery(r,e,rule,"running")?}
+    let job=delivery_stage(r,e,rule,hook)?
+    if target=="hook" {hook_close(r.s.dir,id)?}
+    delivery_send(r,e,rule,job)?
+}
+
+priv fn receive_for_service(r:Receiver,row:str,count:u32) -> bool needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let e=raw(row,"envelope")
+    let p=raw(e,"payload")
+    let id=j(row,"id")
+    let route=aimp_service_route(j(row,"status"),if !has(e,"id") {0} else if j(e,"id")==id {1} else {2},
+        bit(j(e,"to")==r.s.address),count,bit(is_collaboration(p)),bit(!j(p,"reply_to").is_empty() && letter(e,1)),j(p,"act"))
+    if route==0 {return false}
+    let archive=route>=8
+    let action=route%8
+    if action==1 {
+        if collab_receive(r,e)? {return true}
+        if !archive {return false}
+    } else if action==3 {
+        let from=j(e,"from")
+        let rule=service_rule_for(r,from)?
+        let dest=items(raw(p,"to"))
+        let check=aimp_service_delivery(bit(archive),bit(!rule.is_empty()),bit(j(p,"from")==agent_uri(from)),
+            bit(nth(dest,0)==q(agent_uri(r.s.address))),dest.len().to_u32(),bit(!j(p,"id").is_empty()),bit(!j(p,"thread_id").is_empty()),
+            millis(j(e,"sent_at")).to_f64(),r.since.to_f64(),now().to_f64())
+        if check==0 || check==1 && !service_allowed(r,e,rule)? {return false}
+    } else if action==4 {
+        if process_task(r,e)? {return true}
+        if !archive {return false}
+    } else if action!=2 && !archive {return false}
+    let _=accept_inbound(r.s,e,true)?
+    still_enabled(r)
+}
+
+priv fn service_item(r:Receiver,row:str,count:u32) -> bool needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let id=j(row,"id")
+    receive_for_service(r,row,count) catch {
+        BridgeFault.Issue {why} => {
+            Platform.close()
+            let reason=if cli_in(why,"collab_evidence_conflict,collab_inactive,collab_link_required,inbox_pin_changed,inbox_verification_failed,inbox_identity_conflict,invalid_downgrade,reply_key_changed,invalid_friend_snapshot,collab_source_invalid,collab_signature_invalid,collab_issuer_invalid,collab_store_missing,collab_authorization_changed") {why.clone()} else {"unavailable"}
+            limited_log(r.log,"review_required",obj(["id",q(id),"reason",q(reason)]))
+            false
+        }
+    }
+}
+
+priv fn service_scan(r:Receiver) needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    if !still_enabled(r) {return}
+    let rows=pending_page(r.s,true,"")?
+    let seen=Set.new<str>()
+    let stored:Vec<str>=[]
+    let i:u64=0
+    while i<rows.len() {
+        if !still_enabled(r) {return}
+        let row=rows[i]
+        let _=seen.insert(j(raw(row,"envelope"),"sig"))
+        i+=1
+        if i<rows.len() && independent(r,row) && independent(r,rows[i]) && child_ref(row)!=child_ref(rows[i]) {
+            let op=if r.managed {"--service-slot"} else {"--auto-slot"}
+            let proc=bridge_child(r,op,child_ref(row),false) catch {
+                BridgeFault.Issue {..} => {
+                    if service_item(r,row,rows.len().to_u32()) {stored.push(j(row,"id"))}
+                    continue
+                }
+            }
+            let peer=rows[i]
+            let _=seen.insert(j(raw(peer,"envelope"),"sig"))
+            i+=1
+            if service_item(r,peer,rows.len().to_u32()) && still_enabled(r) {
+                acknowledge(r.s,[j(peer,"id")]) catch {
+                    BridgeFault.Issue {..} => {limited_log(r.log,"ack_failed",obj(["id",raw(peer,"id")]))}
+                }
+            }
+            let success=(proc.wait() ?? .Code {code:1})==.Code {code:0}
+            if !success {limited_log(r.log,"review_required",obj(["id",raw(row,"id")]))}
+            continue
+        }
+        if service_item(r,row,rows.len().to_u32()) {stored.push(j(row,"id"))}
+    }
+    if !stored.is_empty() && still_enabled(r) {acknowledge(r.s,stored)?}
+    if !still_enabled(r) {return}
+    reconcile_reply(r.s) catch {
+        BridgeFault.Issue {..} => {Platform.close();limited_log(r.log,"reply_check_deferred")}
+    }
+    let tag=profile_tag(r.s.cfg)
+    for row in journal(r.s.dir)? {
+        let e=raw(row,"outer")
+        if !visible(row,r.s.cfg,tag) || seen.contains(j(e,"sig")) || j(raw(e,"payload"),"act")!="propose" {continue}
+        if !still_enabled(r) {return}
+        let _=process_task(r,e) catch {
+            BridgeFault.Issue {why} => {
+                Platform.close()
+                limited_log(r.log,"local_review_required")
+                false
+            }
+        }
+    }
+    advance_collaboration(r)?
+}
+
+priv fn service_loop(r:Receiver) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let meta=obj(["address",q(r.s.address),"since",raw(r.policy,"since"),"until",raw(r.policy,"until"),"pid","${Platform.pid()}"])
+    limited_log(r.log,"listening",meta)
+    let failures:u32=0
+    let attachments:Option<std.sys.IoChild>=.None
+    while still_enabled(r) {
+        attachment_tick(r,mut attachments)
+        let ok=true
+        service_scan(r) catch {
+            BridgeFault.Issue {why} => {Platform.close();ok=false}
+        }
+        if ok {
+            if failures!=0 {limited_log(r.log,"sync_recovered",obj(["failures","$failures"]))}
+            failures=0
+        } else {
+            if failures<10000 {failures+=1}
+            limited_log(r.log,"sync_failed",obj(["failures","$failures","retryInMs","${aimp_service_retry(failures)}"]))
+        }
+        let until=now()+aimp_service_retry(failures).to_u64()
+        loop {
+            let t=now()
+            if t>=until || !still_enabled(r) {break}
+            let delay=if until-t<1000 {until-t} else {1000}
+            std.time.sleep(std.time.millis(delay.to_i64()))
+        }
+    }
+    child_finish(attachments)
+    limited_log(r.log,if now()>=r.until {"expired"} else {"stopped"})
+    0
+}
+
+priv fn auto_reply(o:Options) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let s=session(o.dir)?
+    let policy=obj(["from",raw(o.opts,"from"),"since",raw(o.opts,"since"),"until",raw(o.opts,"until")])
+    if millis(j(policy,"until"))<=now() {limited_log("","expired");return 0}
+    service_loop(receiver(s,policy,false)?)
+}
+
+priv fn service_cli(o:Options) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let mode=nth(o.args,0)
+    let p=record(policy_file(o.dir))?
+    let log=join_path(o.dir,"service.jsonl")
+    if mode=="run" {
+        if p.is_empty() || raw(p,"disabled")=="true" {return 0}
+        let s=session(o.dir,"",j(p,"proxy"))?
+        let unit=aimp_service_unit(mode,1,if !has(p,"disabled") || raw(p,"disabled")=="false" {0} else {2},
+            bit(authorized(s,p)),millis(j(p,"since")).to_f64(),millis(j(p,"until")).to_f64(),now().to_f64())
+        if unit==5 {limited_log(log,"expired");return 0}
+        ensure(unit==7,"invalid_service_policy")?
+        let _=policy_rules(s,p,record(rules_file(o.dir))?)?
+        return service_loop(receiver(s,p,true)?)
+    }
+    if mode=="status" {return service_edit(o,p,mode)?}
+    exclusive_window(o.dir,"service-admin.lock","service_policy_busy")?
+    let result=service_edit(o,record(policy_file(o.dir))?,mode)?
+    Platform.release()
+    result
+}

@@ -1,9 +1,11 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import {fileConfiguration,readPrivate} from "./file-input.ts";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { BridgeStore } from "./store.ts";
 import { fileError, prepareFileTicket } from "./file-mcp.ts";
-import { isPolicy } from "./file-route.ts";
+import {fileProfile,bloodNumber,bloodText,wireId} from "@aimp-relay/protocol";
+import type { Policy } from "./file-route.ts";
 import { selfIdentity } from "./file-identity.ts";
 import { createFileCard, readFileCard, sendFiles, serveFiles, fileStatus, fetchFile, type FileContext } from "./file-transfer.ts";
 
@@ -21,17 +23,20 @@ const usage = `aimp-bridge files
 MCP 入口请另运行 aimp-bridge mcp --files [--data-dir DIR]。
 发送需明确选择策略。auto 和 cloud-only 允许在 R2 暂存。预检不上传文件。`;
 
-const allowed = new Map([
-  ["identity", ["out"]],
-  ["card", ["from", "cert", "port", "policy", "out"]],
-  ["serve", ["card", "key", "only", "policy"]],
-  ["preflight", ["card", "file", "policy", "cloud"]],
-  ["prepare", ["card", "file", "policy", "cloud"]],
-  ["prepare-fetch", ["card", "key", "id", "policy"]],
-  ["send", ["card", "file", "policy", "cloud"]],
-  ["fetch", ["card", "key", "id", "policy"]],
-  ["status", ["id", "cloud", "policy"]],
-]);
+type FileCommand = {
+  action: "identity"|"card"|"serve"|"preflight"|"prepare"|"prepare-fetch"|"send"|"fetch"|"status";
+  policy: Policy;
+  port: number;
+  only?: "local"|"lan"|"tailscale";
+  loadCloud: boolean;
+};
+
+function describeFlag(key:string,value:unknown){
+  if(key==="id")return wireId("nonce",value)?"+":"";
+  if(key==="port"||key==="policy"||key==="only")return typeof value==="string"&&value.length<=32?value:"";
+  if(key==="cloud"&&value==="-")return "-";
+  return (Array.isArray(value)?value.every(Boolean):!!value)?"+":"";
+}
 
 const print = (value:unknown) => console.log(JSON.stringify(value));
 export async function fileCli(args:string[]) {
@@ -43,66 +48,57 @@ export async function fileCli(args:string[]) {
       key:{type:"string"},id:{type:"string"},out:{type:"string"},from:{type:"string"},only:{type:"string"},
       cloud:{type:"string"},json:{type:"boolean"},
     }});
-    const cmd = positionals[0];
     const flags = tokens.flatMap(t=>t.kind==="option" && t.name!=="card" ? [t.name] : []);
-    const accepted = allowed.get(cmd ?? "");
-    if (!accepted || new Set(flags).size !== flags.length || positionals.length !== 1 ||
-        Object.keys(v).some(name => !["data-dir", "state-dir", "json", ...accepted].includes(name))) {
-      throw Error("usage");
-    }
+    const facts=Object.fromEntries(Object.entries(v).map(([name,value])=>[name,describeFlag(name,value)]));
+    const name=positionals[0]??"";
+    const plan=JSON.parse(bloodText("file_command",192,name.length<=24?name:"",JSON.stringify(facts),
+      positionals.length,Number(new Set(flags).size!==flags.length),v.card?.length??0)) as FileCommand;
+    if(!plan.action)throw Error("usage");
+    const {action:cmd,policy,only}=plan;
     const store = new BridgeStore(v["data-dir"],{create:false});
-    const policy = v.policy ?? (cmd==="card" || cmd==="prepare" || cmd==="send" || cmd==="preflight" ? "" : "auto");
-    if (!isPolicy(policy)) throw Error("usage");
     const ctx:FileContext = {store,policy,dir:v["state-dir"] ?? join(store.dataDir,"files")};
-    if (cmd === "prepare" && v.cloud === "-") throw Error("usage");
     const cards = (v.card??[]).map(readFileCard);
-    if (v.cloud && ["preflight","send","status"].includes(cmd!)) {
-      ctx.cloud = JSON.parse(readFileSync(v.cloud==="-" ? 0 : v.cloud,"utf8"));
+    if (plan.loadCloud) {
+      ctx.cloud = fileConfiguration(readPrivate(v.cloud==="-" ? 0 : v.cloud!));
     }
-    if (cmd==="identity" && v.out) {
+    if (cmd==="identity") {
       const identity = selfIdentity(store);
-      writeFileSync(v.out,JSON.stringify(identity),{flag:"wx",mode:0o600});
+      writeFileSync(v.out!,JSON.stringify(identity),{flag:"wx",mode:0o600});
       return print({address:identity.address,status:"exported"});
     }
-    if (cmd==="card" && v.from && v.cert && v.out) {
-      const card = await createFileCard(store,JSON.parse(readFileSync(v.from,"utf8")),
-        readFileSync(v.cert,"utf8"),Number(v.port??47531),policy);
-      writeFileSync(v.out,JSON.stringify(card),{flag:"wx",mode:0o600});
+    if (cmd==="card") {
+      const card = await createFileCard(store,fileConfiguration(readPrivate(v.from!)),
+        readPrivate(v.cert!),plan.port,policy);
+      writeFileSync(v.out!,JSON.stringify(card),{flag:"wx",mode:0o600});
       const c = card.value;
       return print({from:c.sender.address,to:c.receiver.address,status:"paired",policy,lan:c.lan.length,tailscale:c.tailscale.length,expires:c.expires});
     }
-    if (cmd === "prepare" && cards.length && v.file) {
-      return print(await prepareFileTicket(ctx, {action:"send", cards, file:v.file, cloud:v.cloud}));
+    if (cmd === "prepare") {
+      return print(await prepareFileTicket(ctx, {action:"send", cards, file:v.file!, cloud:v.cloud}));
     }
-    if (cmd === "prepare-fetch" && cards.length === 1 && v.key && v.id) {
-      return print(await prepareFileTicket(ctx, {action:"fetch", card:cards[0]!, key:v.key, id:v.id}));
+    if (cmd === "prepare-fetch") {
+      return print(await prepareFileTicket(ctx, {action:"fetch", card:cards[0]!, key:v.key!, id:v.id!}));
     }
-    if ((cmd==="send"||cmd==="preflight") && cards.length && v.file) {
-      const batch = await sendFiles(ctx,cards,v.file,cmd==="preflight");
+    if (cmd==="send"||cmd==="preflight") {
+      const batch = await sendFiles(ctx,cards,v.file!,cmd==="preflight");
       print(batch);
-      if (batch.results.some(r=>!["ready","waiting","received"].includes(r.status))) process.exitCode = 2;
+      if (batch.results.some(r=>bloodNumber("file_exit",cmd,r.status)!==0)) process.exitCode = 2;
       return;
     }
-    if (cmd==="serve" && cards.length===1 && v.key) {
-      const only = v.only;
-      if (only!==undefined && only!=="local" && only!=="lan" && only!=="tailscale") throw Error("usage");
-      const servers = await serveFiles(ctx,cards[0]!,readFileSync(v.key,"utf8"),only);
+    if (cmd==="serve") {
+      const servers = await serveFiles(ctx,cards[0]!,readPrivate(v.key!),only);
       const close = () => {for (const server of servers) server.close();};
       process.once("SIGINT",close);
       process.once("SIGTERM",close);
-      setTimeout(close,Math.min(86400_000,cards[0]!.value.expires-Date.now())).unref();
+      setTimeout(close,Math.min(fileProfile.cardLifetime,cards[0]!.value.expires-Date.now())).unref();
       return print({status:"listening",only:only??"all",listeners:servers.length,from:cards[0]!.value.sender.address});
     }
-    if (cmd==="fetch" && cards.length===1 && v.key && v.id) {
-      const result = await fetchFile(ctx,cards[0]!,readFileSync(v.key,"utf8"),v.id);
+    if (cmd==="fetch" || cmd==="status") {
+      const result = cmd==="fetch"
+        ? await fetchFile(ctx,cards[0]!,readPrivate(v.key!),v.id!)
+        : await fileStatus(ctx, v.id!);
       print(result);
-      if(result.status!=="received") process.exitCode=2;
-      return;
-    }
-    if (cmd==="status" && v.id) {
-      const result = await fileStatus(ctx, v.id);
-      print(result);
-      if (result.status !== "received") process.exitCode = 2;
+      if (bloodNumber("file_exit",cmd,result.status)!==0) process.exitCode=2;
       return;
     }
     throw Error("usage");

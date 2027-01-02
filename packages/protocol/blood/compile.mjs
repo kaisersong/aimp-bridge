@@ -1,8 +1,10 @@
 // Exhaustive specialization of the bounded Blood ABI for CSP-restricted workers.
 // Production builds run no compiler and perform no dynamic code generation.
+import {pureSymbols} from "./pure.mjs";
+import {declarations,hostSignatures} from "./signatures.mjs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,7 +25,12 @@ const abi = [
   ["retry", {"route":4,"fault":11}, 1],
   ["brake", {"operation":3,"status":3,"silent":2,"paused":2,"exhausted":2,"evidence":2}, 8],
   ["language", {"query":8,"cookie":8,"browser":8}, 7],
+  ["pin", {"first":3,"second":3,"ordered":2}, 2],
+  ["presence", {"vm":3,"companion":3}, 2],
+  ["posted", {"row":4,"progress":2,"draft":2}, 3],
 ];
+const symbols=["aimp_abi",...abi.map(([name])=>"aimp_"+name)];
+assert.deepEqual(pureSymbols(readFileSync(join(root,"package.blood"),"utf8")),symbols);
 const sourceHash = createHash("sha256")
   .update(readFileSync(join(root, "package.blood")))
   .update(readFileSync(join(root, "decisions.blood"))).digest("hex");
@@ -31,7 +38,10 @@ const sourceHash = createHash("sha256")
 function build() {
   const temp = mkdtempSync(join(tmpdir(), "aimp-blood-"));
   try {
-    const run = (...args) => execFileSync("blood", ["--frozen", ...args], { cwd: root, encoding: "utf8" });
+    // Blood discovers nested source units. Compile the finite ABI from
+    // its two declared sources only, independent of the network guest.
+    for (const file of ["package.blood", "decisions.blood"]) copyFileSync(join(root,file),join(temp,file));
+    const run = (...args) => execFileSync("blood", ["--frozen", ...args], { cwd: temp, encoding: "utf8" });
     const version = run("--version").trim();
     const output = join(temp, "aimp.wasm");
     run("check", "--offline");
@@ -47,10 +57,16 @@ function build() {
 const mode = process.argv[2] ?? "--check";
 assert(["--check", "--build", "--reproduce"].includes(mode));
 const oracle = mode === "--check" ? JSON.parse(readFileSync(fixture, "utf8")) : build();
+if(mode==="--reproduce")assert.deepEqual(oracle,JSON.parse(readFileSync(fixture,"utf8")),"stale Blood ABI oracle");
 assert.equal(oracle.sourceHash, sourceHash, "Recompile decisions.blood");
-assert.match(oracle.version, /^blood 0\.0\.30 \(#76630ce8,/);
-const mod = new WebAssembly.Module(Buffer.from(oracle.wasm, "base64"));
+assert.equal(oracle.version, "blood 0.0.30 (#76630ce8, store vintage #0a10e4f8)");
+const bytes=Buffer.from(oracle.wasm, "base64");
+const mod = new WebAssembly.Module(bytes);
 assert.deepEqual(WebAssembly.Module.imports(mod), []);
+const names=["abi",...abi.map(([name])=>name)];
+const signatures=declarations([readFileSync(join(root,"decisions.blood"),"utf8")],names);
+assert.deepEqual(WebAssembly.Module.exports(mod).map(x=>x.name).filter(k=>k.startsWith("aimp_")).sort(),symbols.sort());
+hostSignatures(bytes,symbols,signatures,"decisions");
 const wasm = new WebAssembly.Instance(mod).exports;
 assert.equal(wasm.aimp_abi(), 1);
 assert(wasm.memory.buffer.byteLength <= 2 * 1024 * 1024);

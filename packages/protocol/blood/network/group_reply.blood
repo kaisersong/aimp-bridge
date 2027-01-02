@@ -1,0 +1,250 @@
+namespace aimp
+
+// Response headers only. The platform checks the original UTF-8 and JSON
+// structure before projecting rows. Signed bodies are verified separately.
+priv fn membership_label(id: str) -> bool {
+    occupied(id) && id.len() <= 128
+}
+
+priv fn group_directory_item(row: std.json.DocNode, identity: str) -> bool {
+    if !group_summary_shape(row) || !positive_step(row,"membership_version") { return false }
+    if row.get("agent_address") is .Some(address) && address.as_str() != .Some(identity.clone()) { return false }
+    if !cli_in(field(row,"my_wake_mode"),"mention_only,silent") ||
+       !cli_in(field(row,"wake_budget_state"),"braked,exhausted,ok") ||
+       !cli_in(field(row,"status"),"active,frozen,dissolved") { return false }
+    let paused = row.get("brake_paused") ?? return false
+    if paused.as_bool() is .None { return false }
+    let joined = host_time(row,"joined_seq") ?? return false
+    let last = host_time(row,"last_seq") ?? return false
+    let count = host_time(row,"member_count") ?? return false
+    if joined > last || count > member_limit().to_u64() { return false }
+    if row.get("members") is .Some(members) {
+        if !members.is_array() || members.len() > count { return false }
+        let keys = Set.new<str>()
+        let it = members.elems()
+        loop {
+            let .Some(member) = it.next(members) else { break }
+            let key = field(member,"membership_id")
+            if !membership_label(key) || !keys.insert(key) || !label(field(member,"owner_handle"),false) ||
+                address_status(field(member,"agent_address")) != 1 { return false }
+            if member.get("last_active_at") is .Some(v) && v.as_str() is .None { return false }
+        }
+    }
+    true
+}
+
+// The list can be larger than one ABI frame. Validate each item on
+// its own, then check the short ID vector before returning the directory.
+priv fn directory_ids(row: std.json.DocNode) -> u32 {
+    let ids = row.get("ids") ?? return 0
+    if !ids.is_array() { return 0 }
+    let seen = Set.new<str>()
+    let it = ids.elems()
+    loop {
+        let .Some(item) = it.next(ids) else { break }
+        let id = item.as_str() ?? return 0
+        if !full_group_id(id) || !seen.insert(id) { return 0 }
+    }
+    1
+}
+
+// A nested device detail must include exactly its own active membership
+// in the full roster. No stale wake preference or generation may override
+// that row. Older flat directory items continue through group_directory_item.
+priv fn device_detail(row: std.json.DocNode, id: str, actor: str) -> u32 {
+    let group = row.get("group") ?? return 0
+    let mine = row.get("my_memberships") ?? return 0
+    let members = row.get("members") ?? return 0
+    let size = host_time(group,"active_member_count") ?? return 0
+    if field(group,"group_id") != id || address_status(actor) != 1 ||
+        !mine.is_array() || mine.len() != 1 || !members.is_array() ||
+        members.len() != size || size > member_limit().to_u64() { return 0 }
+    let own = mine.elems()
+    let user = own.next(mine) ?? return 0
+    let key = field(user,"membership_id")
+    let joined = host_time(user,"joined_seq") ?? return 0
+    if !membership_label(key) || field(user,"status") != "active" || field(user,"agent_address") != actor { return 0 }
+    let found = false
+    let it = members.elems()
+    loop {
+        let .Some(m) = it.next(members) else { break }
+        if field(m,"status") != "active" { return 0 }
+        let same = field(m,"membership_id") == key
+        if (field(m,"agent_address") == actor) != same { return 0 }
+        if same {
+            if found || field(m,"owner_handle") != field(user,"owner_handle") ||
+                field(m,"role") != field(user,"role") || field(m,"agent_id") != field(user,"agent_id") ||
+                field(m,"wake_mode") != field(user,"wake_mode") || host_time(m,"joined_seq") != .Some(joined) { return 0 }
+            found = true
+        }
+    }
+    if !found { return 0 }
+    let paused = group.get("brake_paused") ?? return 0
+    if paused.as_bool() == .Some(false) { return 1 }
+    if paused.as_bool() == .Some(true) { return 2 }
+    0
+}
+
+priv fn receipt_matches(row: std.json.DocNode, id: str) -> bool {
+    let receipt = row.get("receipt") ?? return false
+    field(receipt,"group_id") == id && host_time(receipt,"group_seq") == host_time(row,"group_seq") &&
+        host_time(receipt,"membership_version") == host_time(row,"membership_version")
+}
+
+// This page contains headers only. Verify the entire contiguous sequence,
+// including its upper bound and every receipt, before exposing any prefix.
+priv fn delivery_page(row: std.json.DocNode, id: str, member: str, start: u64) -> u32 {
+    let entries = row.get("rows") ?? return 0
+    let upper = host_time(row,"upper") ?? return 0
+    let end = host_time(row,"last") ?? return 0
+    if !entries.is_array() || entries.len() > 200 || !membership_label(member) { return 0 }
+    let it = entries.elems()
+    let seq = start
+    loop {
+        let .Some(entry) = it.next(entries) else { break }
+        if seq > upper || seq > end || field(entry,"group_id") != id || field(entry,"membership_id") != member ||
+            host_time(entry,"group_seq") != .Some(seq) || !group_socket(entry,"group.message") { return 0 }
+        seq += 1
+    }
+    1
+}
+
+@export("aimp_group_result") pub fn aimp_group_result(kind: [u8], input: [u8], group: [u8], member: [u8], seq: u64, actor: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let row = doc.root()
+    let mode = std.text.from_utf8_slice(kind) ?? return 0
+    let identity = std.text.from_utf8_slice(actor) ?? return 0
+    if mode == "relay" {
+        if occupied(field(row,"relay_public_key_b64")) && occupied(field(row,"relay_key_fingerprint")) { return 1 }
+        return 0
+    }
+    let id = std.text.from_utf8_slice(group) ?? return 0
+    if mode == "list" { return directory_ids(row) }
+    if mode == "item" {
+        if !id.is_empty() && field(row,"group_id") != id { return 0 }
+        if group_directory_item(row,identity) { return 1 }
+        return 0
+    }
+    if !full_group_id(id) || seq > 9_007_199_254_740_991 { return 0 }
+    if mode == "detail" { return device_detail(row,id,identity) }
+    if mode == "delivery" {
+        let who = std.text.from_utf8_slice(member) ?? return 0
+        return delivery_page(row,id,who,seq)
+    }
+    if mode == "wake" {
+        let granted = row.get("granted") ?? return 0
+        if granted.as_bool() == .Some(false) { return 2 }
+        if granted.as_bool() != .Some(true) { return 0 }
+    }
+    if field(row,"group_id") != id { return 0 }
+    if mode == "commit" {
+        if field(row,"status") == "committed" && positive_step(row,"group_seq") && positive_step(row,"membership_version") &&
+           receipt_matches(row,id) { return 1 }
+        return 0
+    }
+    let expected = std.text.from_utf8_slice(member) ?? return 0
+    let actual = field(row,"membership_id")
+    if !membership_label(actual) || (!expected.is_empty() && actual != expected) { return 0 }
+    if mode == "ack" {
+        let acked = host_time(row,"acked_seq") ?? return 0
+        if !expected.is_empty() && acked >= seq { return 1 }
+        return 0
+    }
+    if mode == "pull" {
+        let joined = host_time(row,"joined_seq") ?? return 0
+        let count = host_time(row,"count") ?? return 0
+        if count > 200 { return 0 }
+        if row.get("last_seq") is .Some(_) {
+            let last = host_time(row,"last_seq") ?? return 0
+            if last < joined { return 0 }
+        }
+        if row.get("history_expired") is .Some(history) {
+            let expired = history.as_bool() ?? return 0
+            if expired {
+                if row.get("expired_before_seq") is .Some(_) && !positive_step(row,"expired_before_seq") { return 0 }
+                return 3
+            }
+        }
+        return 1
+    }
+    if mode == "wake" && seq > 0 && !expected.is_empty() && !identity.is_empty() &&
+       host_time(row,"group_seq") == .Some(seq) && field(row,"claimed_device_id") == identity &&
+       field(row,"reason") == "ok" && field(row,"wake_budget_state") == "ok" &&
+       host_time(row,"brake_epoch") is .Some(_) { return 1 }
+    0
+}
+
+// A pull uses a fixed snapshot of the high-water mark. A busy group cannot
+// keep a reader in an endless loop and an empty page cannot advance the ACK.
+@export("aimp_group_sync") pub fn aimp_group_sync(through: u64, target: u64, previous: u64, same: u32, joined: u32, expired: u32, rows: u32) -> u32 {
+    if through > 9007199254740991 || target > 9007199254740991 || same != 1 || joined != 1 || rows > 200 { return 0 }
+    if expired == 1 { return 3 }
+    if through >= target || (previous > 0 && (through < previous || rows == 0)) { return 2 }
+    1
+}
+
+@export("aimp_group_snapshot") pub fn aimp_group_snapshot(same: u32, live: u32, roster: u64, current: u64, signed: u64) -> u32 {
+    if same != 1 || live != 1 || roster == 0 || current == 0 || roster > 9007199254740991 ||
+        roster < current || roster < signed { return 0 }
+    1
+}
+
+// Decide only whether this authenticated frame is safe to dispatch.
+// The local receiver still checks the current roster and both signatures.
+priv fn group_socket(frame: std.json.DocNode, kind: str) -> bool {
+    if kind == "group.purge" {
+        if frame.get("reason") is .Some(r) && r.as_str() is .None { return false }
+        return full_group_id(field(frame,"group_id")) && membership_label(field(frame,"membership_id"))
+    }
+    let row = frame.get("delivery") ?? frame
+    let id = field(row,"group_id")
+    if !full_group_id(id) || !membership_label(field(row,"membership_id")) ||
+        !positive_step(row,"group_seq") || !positive_step(row,"membership_version") { return false }
+    if frame.get("delivery") is .Some(_) && (frame.get("group_id") is .Some(_) || frame.get("receipt") is .Some(_) ||
+        frame.get("envelope") is .Some(_) || frame.get("membership_id") is .Some(_) || frame.get("group_seq") is .Some(_)) { return false }
+    let envelope = row.get("envelope") ?? return false
+    field(envelope,"group_id") == id && receipt_matches(row,id)
+}
+
+// Preserve directory order for small groups and equal activity timestamps.
+// Guest returns positions only. Missing dates sort as the Unix epoch.
+@export("aimp_group_rank") pub fn aimp_group_rank(input: [u8], count: u32, mut dst: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let times = doc.root().get("times") ?? return 0
+    let size = times.len()
+    if !times.is_array() || size > member_limit().to_u64() { return 0 }
+    if count <= group_limit(12) || size <= group_limit(12).to_u64() { return emit_text("all",mut dst) }
+    let scores = Vec.with_capacity<f64>(size)
+    let it = times.elems()
+    loop {
+        let .Some(v) = it.next(times) else { break }
+        scores.push(v.as_f64() ?? 0.0)
+    }
+    let out = ""
+    for k in 0..group_limit(13).to_u64() {
+        let best: u64 = 0
+        for i in 1..size {
+            if scores[i] > scores[best] { best = i }
+        }
+        scores[best] = -9007199254740991.0
+        if k > 0 { out.push(",") }
+        out.push("$best")
+    }
+    emit_text(out,mut dst)
+}
+
+// A G1 membership resolves to exactly one distinct public identity. No
+// raw key or device credential is needed to detect a conflicting binding.
+@export("aimp_group_manifest") pub fn aimp_group_manifest(input: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let rows = doc.root().get("ids") ?? return 0
+    if !rows.is_array() || rows.len() == 0 || rows.len() > member_limit().to_u64() { return 0 }
+    let seen = Set.new<str>()
+    let it = rows.elems()
+    loop {
+        let .Some(row) = it.next(rows) else { break }
+        let key = row.as_str() ?? return 0
+        if !membership_label(key) || !seen.insert(key) { return 0 }
+    }
+    1
+}

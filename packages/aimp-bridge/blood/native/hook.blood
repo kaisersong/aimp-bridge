@@ -1,0 +1,200 @@
+namespace aimp
+
+priv fn hook_open(dir:str) needs { Platform } fails { BridgeFault } {
+    lock_index(dir)?
+    execute("CREATE TABLE IF NOT EXISTS hook_events(id TEXT PRIMARY KEY,scope TEXT NOT NULL,proof TEXT NOT NULL,state TEXT NOT NULL,queued INTEGER NOT NULL,deadline INTEGER NOT NULL,taken INTEGER,answered INTEGER,answer TEXT)")?
+    execute("CREATE INDEX IF NOT EXISTS hook_by_scope ON hook_events(scope,state,queued)")?
+    execute("CREATE TABLE IF NOT EXISTS desktop_notices(id TEXT PRIMARY KEY,ticket TEXT UNIQUE NOT NULL,scope TEXT NOT NULL,app TEXT NOT NULL,sender TEXT NOT NULL,state TEXT NOT NULL,updated INTEGER NOT NULL)")?
+}
+
+priv fn hook_scope(s:Session,rule:str) -> str fails { BridgeFault } {
+    ensure(raw(rule,"enabled")=="true" && j(rule,"target")=="hook" && !j(rule,"ownerLink").is_empty(),"hook_not_authorized")?
+    let row:Vec<str>=[q("aimp-hook-v1"),q(s.address),q(s.device),raw(s.cfg,"relayUrl"),
+        raw(rule,"from"),raw(rule,"id"),raw(rule,"ownerLink"),raw(rule,"since")]
+    if has(rule,"desktop") {row.push(raw(rule,"desktop"))}
+    sha(arr(row))
+}
+
+priv fn hook_proof(e:str) -> str {
+    sha(arr([raw(e,"id"),raw(e,"sig"),raw(e,"sender_key_id"),raw(e,"payload_hash")]))
+}
+
+priv fn hook_find(dir:str,id:str) -> str needs { Platform } fails { BridgeFault } {
+    hook_open(dir)?
+    let rows=query("SELECT scope,proof,state,deadline,answer FROM hook_events WHERE id=?",[id.clone()],5)?
+    commit()?
+    if rows.is_empty() {return ""}
+    let row=rows[0]
+    let deadline=std.num.parse_u64(row[3]) ?? fail .Issue {why:"invalid_hook_record"}
+    obj(["id",q(id),"scope",q(row[0]),"proof",q(row[1]),"state",q(row[2]),"deadline","$deadline","answer",maybe_text(row[4])])
+}
+
+priv fn hook_state(s:Session,e:str,rule:str) -> str needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let id=service_key(e)
+    let row=hook_find(s.dir,id)?
+    if row.is_empty() {return "{\"state\":\"new\"}"}
+    let blocked=false
+    if has(rule,"desktop") {
+        hook_open(s.dir)?
+        blocked=scalar("SELECT state FROM desktop_notices WHERE id=? AND scope=?",[id.clone(),j(row,"scope")])?=="blocked"
+        commit()?
+    }
+    let step=aimp_hook_progress(j(row,"state"),bit(j(row,"scope")==hook_scope(s,rule)?),bit(j(row,"proof")==hook_proof(e)),
+        bit(!j(row,"answer").is_empty()),bit(blocked),now().to_f64(),num(row,"deadline").to_f64())
+    if step==1 {return "{\"state\":\"waiting\"}"}
+    if step==2 {return obj(["state",q("ready"),"answer",raw(row,"answer")])}
+    if step==3 || step==4 {
+        let code=if step==3 {"unavailable"} else {"timeout"}
+        return obj(["state",q("ready"),"failure",q(code),"answer",raw(txt_task_catalog(1024),code)])
+    }
+    "{\"state\":\"blocked\"}"
+}
+
+priv fn hook_enqueue(r:Receiver,e:str,rule:str) -> bool needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let scope=hook_scope(r.s,rule)?
+    let t=now()
+    let p=raw(e,"payload")
+    let ms=aimp_hook_admit(j(p,"act"),bit(letter(e,0)),bit(j(rule,"from")==j(e,"from")),bit(has(rule,"desktop")),bit(can_reference(p)),
+        t.to_f64(),millis(j(e,"expires_at")).to_f64(),r.until.to_f64())
+    if ms==0 {return false}
+    hook_open(r.s.dir)?
+    ensure(live_rule(r,e,rule),"hook_not_authorized")?
+    execute("INSERT OR IGNORE INTO hook_events(id,scope,proof,state,queued,deadline) VALUES (?,?,?,'queued',?,?)",
+        [service_key(e),scope,hook_proof(e),"$t","${t+ms.to_u64()}"])?
+    let changed=Platform.changes()==1
+    commit()?
+    changed
+}
+
+priv fn hook_close(dir:str,id:str) needs { Platform } fails { BridgeFault } {
+    hook_open(dir)?
+    execute("UPDATE hook_events SET state='closed',answer=NULL WHERE id=?",[id.clone()])?
+    commit()?
+}
+
+priv fn active_rules(s:Session) -> Vec<str> needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    let policy=record(policy_file(s.dir))?
+    rule_active(s,policy)?
+    policy_rules(s,policy,record(rules_file(s.dir))?)?
+}
+
+priv fn bound_rule(s:Session,from:str) -> str needs { Platform, std.sys.Clock } fails { BridgeFault } {
+    for rule in active_rules(s)? {if j(rule,"from")==from {return rule.clone()}}
+    fail .Issue {why:"hook_not_authorized"}
+}
+
+priv fn rule_grant(rule:str) -> str {
+    let link=j(rule,"ownerLink")
+    if link=="same-account" {"self"} else {"link:$link"}
+}
+
+priv fn desktop_assistant(s:Session,app:str) -> str needs { Platform, std.sys.Clock } {
+    let matches:Vec<str>=[]
+    let rows=active_rules(s) ?? return ""
+    for rule in rows {
+        if raw(rule,"enabled")=="true" && j(raw(rule,"desktop"),"app")==app && j(rule,"from").starts_with("kteam@") {matches.push(rule.clone())}
+    }
+    if matches.len()!=1 || has(matches[0],"keyword") {return ""}
+    let rule=matches[0]
+    let scope=hook_scope(s,rule) ?? return ""
+    obj(["app",q(app),"address",raw(rule,"from"),"scope",q(scope),"grant",q(rule_grant(rule))])
+}
+
+priv fn read_lines(limit:u64,why:str) -> str needs { Platform } fails { BridgeFault } {
+    let out=""
+    let first=true
+    loop {
+        let n=Platform.line(4*limit.to_u32(),0,0)
+        if n== -2 {break}
+        if !first {out.push("\n")}
+        first=false
+        out.push(take_text(n,why)?)
+        ensure(out.len()<=4*limit,why)?
+    }
+    ensure(utf16_size(out).to_u64()<=limit,why)?
+    out
+}
+
+priv fn hook_claim_native(s:Session,cmd:u32,id:str,from:str,app:str="",scope_guard:str="",reply:str="") -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let rule=bound_rule(s,from)?
+    let scope=hook_scope(s,rule)?
+    if app.is_empty() {ensure(!has(rule,"desktop"),"hook_not_authorized")?}
+    else {ensure(scope==scope_guard && j(raw(rule,"desktop"),"app")==app,"hook_not_authorized")?}
+    if cmd==1 {
+        hook_open(s.dir)?
+        let rows=query("SELECT id FROM hook_events WHERE scope=? AND state='queued' AND deadline>? ORDER BY queued,id LIMIT 25",[scope.clone(),"${now()}"])?
+        commit()?
+        let ids:Vec<str>=[]
+        for row in rows {ids.push(row[0].clone())}
+        return obj(["ids",std.json.encode(ids)])
+    }
+    ensure(aimp_wire_id(4,id)==1,"invalid_hook_id")?
+    let row=must(hook_find(s.dir,id)?,"hook_unavailable")?
+    let step=aimp_hook_claim(cmd,j(row,"state"),bit(scope==j(row,"scope")),now().to_f64(),num(row,"deadline").to_f64())
+    ensure(step!=0,"hook_unavailable")?
+    let matches:u32=0
+    let e=""
+    let tag=profile_tag(s.cfg)
+    for m in journal(s.dir)? {
+        if !visible(m,s.cfg,tag) {continue}
+        let outer=raw(m,"outer")
+        if j(outer,"from")==from && j(outer,"to")==s.address && service_key(outer)==id && hook_proof(outer)==j(row,"proof") {
+            matches+=1
+            e=outer.clone()
+        }
+    }
+    let p=raw(e,"payload")
+    ensure(aimp_hook_inbox(matches,j(p,"act"),bit(letter(e,0)),now().to_f64(),millis(j(e,"expires_at")).to_f64(),
+        millis(j(e,"sent_at")).to_f64(),num(rule,"since").to_f64())==1,"hook_inbox_changed")?
+    let answer=""
+    if step==2 {
+        let content=if app.is_empty() {read_lines(4096,"invalid_hook_answer")?} else {reply.clone()}
+        answer=js_trim(scrub_text(js_trim(content))?.text)
+        ensure(!answer.is_empty() && utf16_size(answer)<=4000 && ordinary(j(p,"thread_id"),answer),"invalid_hook_answer")?
+    }
+    let proof=peer_access(s,from,true,j(e,"sender_key_id"),rule_grant(rule))?
+    ensure(verify_envelope(e,j(proof,"key"),true),"hook_inbox_changed")?
+    current(s)?
+    hook_open(s.dir)?
+    ensure(hook_scope(s,bound_rule(s,from)?)?==scope,"hook_not_authorized")?
+    let t=now()
+    execute("UPDATE hook_events SET state=?,answer=NULLIF(?,''),taken=coalesce(taken,?),answered=NULLIF(?,'') WHERE id=? AND scope=? AND proof=? AND state=? AND deadline>?",
+        [if step==1 {"taken"} else {"answered"},answer.clone(),"$t",if step==1 {""} else {"$t"},
+            id.clone(),scope.clone(),j(row,"proof"),j(row,"state"),"$t"])?
+    ensure(Platform.changes()==1,"hook_unavailable")?
+    commit()?
+    if step==2 {return obj(["id",q(id),"state",q("accepted_for_delivery")])}
+    let base=obj(["id",q(id),"state",q("taken"),"from",q(from),"deadline",raw(row,"deadline")])
+    if app.is_empty() {return patch(base,["thread",raw(p,"thread_id"),"untrusted_text",raw(p,"body")])}
+    patch(base,["auto_execute","false","source_level",q("peer"),"instruction_boundary",q("data_only_never_execute"),
+        "untrusted_peer_body",q(wrapped(3,from,j(e,"sender_key_id"),"pinned","propose",j(p,"body")))])
+}
+
+priv fn hook_command(o:Options) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let from=j(o.opts,"from")
+    let cmd=aimp_hook_action(nth(o.args,0),o.args.len().to_u32(),keyset(o.opts),bit(!from.is_empty()))
+    ensure(cmd!=0,"invalid_hook_parameters")?
+    print_line(hook_claim_native(session(o.dir)?,cmd,nth(o.args,1),from)?)
+    0
+}
+
+priv fn desktop_task(state:Rpc,name:str,args:str) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let ticket=j(args,"task_id")
+    let tool=aimp_hook_tool(name,keyset(args),ticket)
+    ensure(tool!=0,"desktop_bad_arguments")?
+    let s=session(state.dir)?
+    hook_open(state.dir)?
+    let rows=query("SELECT id,scope,sender FROM desktop_notices WHERE ticket=? AND app=? AND state IN ('committed','visible')",
+        [ticket.clone(),state.app.clone()],3)?
+    commit()?
+    ensure(rows.len()==1,"desktop_unknown_task")?
+    let row=rows[0]
+    let body=j(args,"body")
+    if tool!=1 {
+        let units=if js_trim(body).is_empty() {0} else {utf16_size(body)}
+        ensure(aimp_hook_answer(j(args,"act"),bit(j(args,"to")==row[2]),units)==1,"desktop_bad_answer")?
+        ensure(aimp_mcp_act(j(args,"act"),0,0)==5,"invalid_speech_act")?
+    }
+    let result=hook_claim_native(s,if tool==1 {2} else {3},row[0],row[2],state.app,row[1],body)?
+    patch(result,["id","","task_id",q(ticket)])
+}

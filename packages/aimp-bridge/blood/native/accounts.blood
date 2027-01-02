@@ -1,0 +1,205 @@
+namespace aimp
+
+priv fn norm_label(s:str) -> str {std.text.ascii_lower_str(js_trim(s))}
+
+priv fn select_fields(row:str,names:str) -> str {
+    let fields:Vec<str>=[]
+    for name in names.split(",") {fields.push(name.clone());fields.push(raw(row,name))}
+    obj(fields)
+}
+
+priv fn verify_owner(dir:str,old:str) needs { Platform } fails { BridgeFault } {
+    ensure(record(owner_file(dir))?==old,"enrollment_changed")?
+}
+
+priv fn header_token(s:str) -> str fails { BridgeFault } {
+    ensure(!s.is_empty() && s.len()<=4096,"invalid_header_value")?
+    for i in 0..s.len() {ensure(s.byte(i)>=33 && s.byte(i)<127,"invalid_header_value")?}
+    s.clone()
+}
+
+priv fn mail_code(handle:str) -> str needs { Platform, std.sys.Stdio } fails { BridgeFault } {
+    let code=prompt("@$handle 请在 10 分钟内输入邮箱收到的 8 位验证码（输入不显示）",true)?
+    let digits=true
+    for i in 0..code.len() {if code.byte(i)<48 || code.byte(i)>57 {digits=false}}
+    ensure(aimp_owner_mail_step(2,1,1,0,0,0,code.len().to_u32(),bit(digits))==1,"expected 8 digits")?
+    code
+}
+
+priv fn register_account(o:Options,previous:str) -> str needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let handle=norm_label(j(o.opts,"handle"))
+    let email=norm_label(j(o.opts,"email"))
+    let invite=j(o.opts,"invite-code")
+    ensure(!email.is_empty() && !handle.is_empty(),"owner-register --handle HANDLE --email EMAIL")?
+    ensure(aimp_prompt_mode(o.cmd,Platform.tty(),0,0)==1,"请在交互终端完成邮箱验证")?
+    let base=relay_base(j(o.opts,"relay"),"")
+    ensure(!relay_host(base).is_empty(),"invalid_relay")?
+    let hdr="Content-Type: application/json"
+    let request=obj(["handle",q(handle),"email",q(email),"invite_code",maybe_text(invite)])
+    let initial=http("$base${api("signupCode")}","POST",hdr,request,"",20000,65536)?
+    let challenge=enrollment(initial,"challenge","{}")?
+    let code=mail_code(handle)?
+    verify_owner(o.dir,previous)?
+    if !invite.is_empty() {hdr.push("\nX-Invite-Code: ${header_token(invite)?}")}
+    let body=patch(request,["challenge_id",raw(challenge,"challenge_id"),"email_code",q(code)])
+    let result=http("$base${api("ownerRegister")}","POST",hdr,body,"",20000,65536)?
+    let data=enrollment(result,"account",obj(["handle",q(handle)]))?
+    let creds=obj(["relayUrl",q(base),"handle",raw(data,"handle"),"domain",raw(data,"domain"),
+        "ownerToken",raw(data,"owner_token"),"savedAt",q(iso())])
+    mkdirs(join_path(o.dir,"keys"))?
+    lock_index(o.dir)?
+    verify_owner(o.dir,previous)?
+    save_json(owner_file(o.dir),creds,previous.is_empty())?
+    commit()?
+    obj(["status",q("registered"),"handle",q(handle),"domain",raw(data,"domain"),"relayUrl",q(base),
+        "savedAt",q(owner_file(o.dir)),"note",q("owner_token saved locally with 0600 permissions")])
+}
+
+priv fn owner_request(o:Options,previous:str,base:str,method:str,path:str,body:str="") -> Reply needs { Platform } fails { BridgeFault } {
+    let supplied=j(o.opts,"token")
+    let handle=norm_label(or_text(j(o.opts,"handle"),j(previous,"handle")))
+    let token=js_trim(or_text(supplied,j(previous,"ownerToken")))
+    ensure(!relay_host(base).is_empty() && path.starts_with("/aimp/v1/"),"invalid_relay")?
+    ensure(!token.is_empty() && !handle.is_empty() && aimp_label(handle,0,1)==1,"owner_credentials_required")?
+    // Never forward a saved owner secret to another origin via CLI or env.
+    if supplied.is_empty() {
+        ensure(base==strip_slash(j(previous,"relayUrl")) && handle==j(previous,"handle"),"owner_relay_mismatch")?
+    }
+    verify_owner(o.dir,previous)?
+    let hdr="Content-Type: application/json\nAuthorization: Owner $handle:${header_token(token)?}"
+    let result=http("$base$path",method,hdr,body,"",20000,16384)?
+    verify_owner(o.dir,previous)?
+    result
+}
+
+priv fn verify_email(o:Options,previous:str) -> str needs { Platform, std.sys.Stdio } fails { BridgeFault } {
+    ensure(aimp_prompt_mode("owner-email",Platform.tty(),0,0)==1,"请在交互终端验证邮箱")?
+    let handle=must(j(previous,"handle"),"owner_credentials_required")?
+    let base=strip_slash(j(previous,"relayUrl"))
+    let email=""
+    let request=""
+    let step:u32=0
+    for name in ["authMe","authEmailCode","authEmail"] {
+        let method=if step==0 {"GET"} else if step==1 {"POST"} else {"PATCH"}
+        let data=page(owner_request(o,previous,base,method,api(name),request)?,"email_verification_failed")?
+        let address=j(data,"email")
+        let proof=aimp_owner_mail_step(step,1,bit(j(data,"handle")==handle),bit(!js_trim(address).is_empty() && (step==0 || email==address)),
+            bit(!js_trim(j(data,"challenge_id")).is_empty()),bit(raw(data,"email_verified")=="true"),0,0)
+        ensure(proof==1,"invalid_owner_email_receipt")?
+        if step==0 {
+            email=address.clone()
+            request=obj(["email",q(email)])
+            step=1
+        } else if step==1 {
+            request=patch(request,["challenge_id",raw(data,"challenge_id"),"email_code",q(mail_code(handle)?)])
+            step=3
+        }
+    }
+    obj(["handle",q(handle),"email_verified","true"])
+}
+
+priv fn approve_link(o:Options,previous:str) -> str needs { Platform, std.sys.Stdio, std.sys.Env } fails { BridgeFault } {
+    let user=std.text.ascii_upper_str(js_trim(or_text(j(o.opts,"user-code"),nth(o.args,0))))
+    ensure(!user.is_empty() && user.len()<=256,"owner-approve USER_CODE [--fingerprint SHA256:...]")?
+    let code=txt_device_format(user,257)
+    let base=relay_base(j(o.opts,"relay"),j(previous,"relayUrl"))
+    ensure(!relay_host(base).is_empty(),"invalid_relay")?
+    let link=http("$base${api("linkInfo",code)}","GET","","","",20000,65536)?
+    let meta=enrollment(link,"metadata",obj(["code",q(code)]))?
+    let fp=js_trim(j(o.opts,"fingerprint"))
+    let mode=aimp_prompt_mode(o.cmd,Platform.terminal(),0,bit(!fp.is_empty()))
+    if mode!=2 {
+        ensure(mode==1,"provide --fingerprint or use an interactive terminal")?
+        print_line(meta)
+        ensure(norm_label(prompt("Confirm full key_fingerprint matches your device? Type 'yes' to approve")?)=="yes","owner_approval_aborted")?
+        fp=j(meta,"key_fingerprint")
+    }
+    ensure(!fp.is_empty() && fp==j(meta,"key_fingerprint"),"fingerprint_mismatch")?
+    let handle=norm_label(or_text(j(o.opts,"handle"),j(previous,"handle")))
+    let name=j(o.opts,"name")
+    let body=obj(["expected_fingerprint",q(fp),"agent_name",maybe_text(name)])
+    let res=owner_request(o,previous,base,"POST",api("linkApproveCode",code),body)?
+    let result=enrollment(res,"approve",obj(["handle",q(handle),"fp",q(fp),"agent",q(norm_label(name))]))?
+    select_fields(result,"status,address,device_id,key_fingerprint")
+}
+
+priv fn device_email(o:Options) -> str needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let s=session(o.dir)?
+    let action=nth(o.args,0)
+    let post=action=="request"
+    ensure(post || action=="status","device-email status | request")?
+    if post {
+        let _=confirm_action(o.opts,"request","以 ${s.address} 申请验证 @${s.handle} 的原通知邮箱。只能发到已登记地址。请在本人邮箱中核对并确认，无需回传邮件或链接。")?
+    }
+    let res=signed(s,if post {"POST"} else {"GET"},api("deviceEmail"),if post {"{}"} else {""},20000,16384)?
+    let data=checked_json(res.body) ?? ""
+    let value=raw(data,"email_verified")
+    let kind=if value=="true" {1} else if value=="false" {0} else {2}
+    let code=aimp_device_mail_result(bit(post),res.code,bit(data.starts_with("{") && !has(data,"error")),
+        kind,bit(raw(data,"sent")=="true"),real_field(data,"expires_in"))
+    let status=obj(["handle",q(s.handle),"address",q(s.address),"email_verified",js(value=="true")])
+    if code==1 {return status}
+    if code==2 {return patch(status,["sent","true","expires_in",raw(data,"expires_in"),
+        "next",q("请从原邮箱打开最新邮件，核对账号后确认。不要转发链接。随后执行 device-email status 核对结果。")])}
+    ensure(code!=3,"email_delivery_unconfirmed")?
+    ensure(code!=4,"邮箱验证请求过于频繁，请先查看最近的邮件。")?
+    ensure(code!=5,"无法核实已登记的邮箱，请使用账号所有者入口确认。")?
+    ensure(code!=6,"未确认邮箱验证状态 HTTP ${res.code}")?
+    fail .Issue {why:"invalid_email_verification_status"}
+}
+
+priv fn account_command(o:Options) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    if o.cmd=="device-email" {print_line(device_email(o)?);return 0}
+    let prior=record(owner_file(o.dir))?
+    if o.cmd=="owner-register" {print_line(register_account(o,prior)?)}
+    else if o.cmd=="owner-approve" {print_line(approve_link(o,prior)?)}
+    else {print_line(verify_email(o,prior)?)}
+    0
+}
+
+priv fn friend_command(o:Options) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let s=session(o.dir,j(o.opts,"relay"))?
+    let invite=o.cmd=="friend-invite"
+    let accept=o.cmd=="friend-accept"
+    let kind=if invite {"invite"} else if accept {"accept"} else {"confirm"}
+    let path=api(if invite {"friendInvite"} else if accept {"friendAccept"} else {"friendConfirm"})
+    let many:Vec<str>=[]
+    let seen=Set.new<str>()
+    for arg in o.many {
+        let name=std.text.ascii_lower_str(arg)
+        ensure(aimp_label(name,1,1)==1 && seen.insert(name.clone()),"expected_distinct_agent_name")?
+        many.push(q(name))
+    }
+    let peer=""
+    let body="{}"
+    if accept {
+        let token=must(or_text(j(o.opts,"token"),nth(o.args,0)),"friend-accept TOKEN")?
+        body=obj(["invite_token",q(token)])
+    } else if !invite {
+        let target=or_text(j(o.opts,"handle"),or_text(j(o.opts,"address"),nth(o.args,0)))
+        let address=if target.contains("@") {must(norm(target),"invalid_address")?} else {""}
+        peer=if address.is_empty() {norm_label(target)} else {owner_of(address)}
+        ensure(aimp_label(peer,0,1)==1,"friend-confirm HANDLE")?
+        body=if address.is_empty() {obj(["handle",q(peer)])} else {obj(["address",q(address)])}
+    }
+    if !many.is_empty() {body=patch(body,["allowed_agents",arr(many)])}
+    let res=signed(s,"POST",path,body)?
+    let data=page(res,"invalid_friend_receipt")?
+    let token=j(data,"invite_token")
+    let url=j(data,"invite_url")
+    let matched=!token.is_empty() && url=="${s.base}/invite/${encode_uri(token)}"
+    let expected=obj(["kind",q(kind),"actor",q(s.address),"fp",q(s.fp),"peer",maybe_text(peer),
+        "agents",arr(many),"url",q(if matched {"matched"} else {""})])
+    let frame=obj(["row",patch(data,["invite_token","","invite_url",""]),"expect",expected])
+    let result=aimp_friend_receipt(frame)
+    ensure(result==1 || result==2,"invalid_friend_receipt")?
+    if result==2 {
+        let address=j(data,"inviter_address")
+        let device=select_key(s,address,obj(["action",q("inbox"),"expected",raw(data,"inviter_fingerprint")]))?
+        lock_index(s.dir)?
+        ensure_pin(s,address,pin_record(address,device),false)?
+        commit()?
+    }
+    print_line(data)
+    0
+}

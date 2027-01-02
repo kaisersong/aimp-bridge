@@ -1,0 +1,9 @@
+# The compiler and build checks hash source bytes and compare generated files exactly.
+*.blood text eol=lf
+*.wasm binary
+*.generated.ts text eol=lf
+*.generated.json text eol=lf
+blood/*.json text eol=lf
+blood/native/* text eol=lf
+bin/* text eol=lf
+package.json text eol=lf

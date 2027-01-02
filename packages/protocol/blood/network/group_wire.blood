@@ -1,0 +1,173 @@
+namespace aimp
+
+priv fn positive_step(n: std.json.DocNode, name: str) -> bool {
+    let cell = n.get(name) ?? return false
+    let value = cell.as_u64() ?? return false
+    value >= 1 && value <= 9_007_199_254_740_991
+}
+
+priv fn g1_signature(n: std.json.DocNode, name: str) -> bool {
+    n.get(name) is .None || field(n,name) == signer_algorithm()
+}
+
+// Shared by group writers and readers. 0 envelope, 1 commit receipt,
+// 2 membership/key roster. The caller parses platform dates, measures UTF-8,
+// and performs crypto on the original canonical signed bytes.
+@export("aimp_group_wire") pub fn aimp_group_wire(kind: u32, input: [u8], body: u32, size: u32, committed: f64) -> u32 {
+    if kind > 2 { return 0 }
+    let doc = strict(input) ?? return 0
+    let n = doc.root()
+    if kind == 0 {
+        if field(n,"scope") != "group" { return 2 }
+        if field(n,"aimp_relay") != relay_version() { return 3 }
+    }
+    if !g1_signature(n,"sig_alg") { return 4 }
+    let id = field(n,"group_id")
+    if !full_group_id(id) { return 5 }
+    if kind == 0 {
+        let address = field(n,"group_address")
+        if !group_endpoint(id,address) { return 6 }
+        if n.get("expected") is .Some(_) && field(n,"expected") != address { return 7 }
+        if !occupied(field(n,"sender_membership_id")) { return 8 }
+        let key = field(n,"idempotency_key")
+        if !occupied(key) || utf16_size(key) > 128 { return 9 }
+        return group_message_limit(body,size)
+    }
+    if kind == 1 && !positive_step(n,"group_seq") { return 13 }
+    if !positive_step(n,"membership_version") { return 14 }
+    if kind == 1 {
+        let hash = field(n,"msg_sha256")
+        if hash.len() != 64 || !lower_hex(hash) { return 15 }
+        if !(committed >= -8640000000000000.0 && committed <= 8640000000000000.0) { return 16 }
+    } else {
+        let members = n.get("members") ?? return 17
+        if !members.is_array() || !(committed >= -8640000000000000.0 && committed <= 8640000000000000.0) { return 17 }
+        let ids = Set.new<str>()
+        let active = Set.new<str>()
+        let count: u32 = 0
+        let it = members.elems()
+        loop {
+            let .Some(m) = it.next(members) else { break }
+            if !m.is_object() || !g1_signature(m,"key_alg") { return 18 }
+            let member = field(m,"membership_id")
+            let raw = field(m,"agent_address")
+            let address = parse_address(raw) ?? return 17
+            if !occupied(member) || member.len() > 128 || !ids.insert(member) ||
+               raw != address.address || address.handle != field(m,"owner_handle") { return 17 }
+            let key = m.get("key") ?? return 17
+            let fp = m.get("fingerprint") ?? return 17
+            if key.as_bool() != .Some(true) || fp.as_bool() != .Some(true) { return 17 }
+            // Old, revoked memberships can refer to a rejoined address.
+            // Never accept two live bindings or a false-looking revocation.
+            let revoked = m.get("revoked") ?? return 17
+            if revoked.is_null() {
+                count += 1
+                if count > member_limit() || !active.insert(raw) { return 17 }
+            } else if revoked.as_bool() != .Some(true) { return 17 }
+        }
+    }
+    1
+}
+
+priv fn occupied(value: str) -> bool {
+    for c in value.chars() {
+        if !js_space(c) { return true }
+    }
+    false
+}
+
+// A normalized address accepted by address_status consists only of ASCII
+// labels, dots, hyphens and a single @, so no JSON escapes are needed.
+// Failure codes also carry the original index for a precise client error.
+@export("aimp_group_mentions") pub fn aimp_group_mentions(input: [u8], mut dst: [u8]) -> u32 {
+    let doc = strict(input) ?? return emit_text("1",mut dst)
+    let items = doc.root().get("items") ?? return emit_text("1",mut dst)
+    if !items.is_array() { return emit_text("1",mut dst) }
+    let it = items.elems()
+    let seen = Set.new<str>()
+    let index: u32 = 0
+    let count: u32 = 0
+    let keys = Vec.with_capacity<str>(mention_limit().to_u64())
+    loop {
+        let .Some(item) = it.next(items) else { break }
+        let text = js_trim(item.as_str() ?? return emit_text("2:$index",mut dst))
+        let kind = mention_kind(text)
+        if kind == 0 { return emit_text("3:$index",mut dst) }
+        if kind == 3 { return emit_text("4:$index",mut dst) }
+        let key = if kind == 2 { js_trim(text[1..text.len()]) } else { text.clone() }
+        if key.len() > 254 || address_status(key) != 1 { return emit_text("5:$index",mut dst) }
+        if seen.insert(key.clone()) {
+            if count == mention_limit() { return emit_text("6:$index",mut dst) }
+            keys.push(key)
+            count += 1
+        }
+        index += 1
+    }
+    keys.sort_by(|a,b| std.bytes.cmp(a,b))
+    let result = "["
+    for i in 0..keys.len() {
+        let value = keys[i].clone()
+        if i > 0 { result.push(",") }
+        result.push("\"$value\"")
+    }
+    result.push("]")
+    emit_text(result,mut dst)
+}
+
+// A Relay commit signs the complete serialized envelope, including the
+// sender signature. A body digest alone cannot disambiguate repeated text,
+// a new sender or a different mention. Use the same predicate on both sides.
+@export("aimp_group_binding") pub fn aimp_group_binding(group: u32, sequence: u32, version: u32, representation: u32, digest: u32, current: u32) -> u32 {
+    if current != 1 { return 6 }
+    if group != 1 { return 2 }
+    if sequence != 1 { return 3 }
+    if version != 1 { return 4 }
+    if representation != 1 || digest != 1 { return 5 }
+    1
+}
+
+// Compare a stored commit to the signed document, without reserializing
+// the bytes covered by the receipt. 2 requires a strict second parse.
+@export("aimp_group_representation") pub fn aimp_group_representation(text: u32, length: u32, exact: u32) -> u32 {
+    if text != 1 || length == 0 || length > envelope_limit() { return 0 }
+    if exact == 1 { return 1 }
+    2
+}
+
+// Relay receipts use WebCrypto Ed25519 and standard padded Base64.
+// This guards the on-disk encoding. Verification of the signed bytes
+// remains the receiver's independent cryptographic check.
+priv fn receipt_encoding(sig: str) -> bool {
+    if sig.len() != 88 || sig.byte(86) != 61 || sig.byte(87) != 61 { return false }
+    for i in 0..85 {
+        let ch = sig.byte(i)
+        if !((ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) ||
+            (ch >= 97 && ch <= 122) || ch == 43 || ch == 47) { return false }
+    }
+    let end = sig.byte(85)
+    end == 65 || end == 81 || end == 103 || end == 119
+}
+
+// The receipt is a public signed record. Check its original JSON before
+// host decoding can discard duplicate fields or substitute a roster version.
+// The producer signs once and the receiver verifies that signature. These
+// storage checks also bind retries, history, fanout and wake grants to it.
+@export("aimp_group_record") pub fn aimp_group_record(
+    input: [u8], group: [u8], seq: f64, hash: [u8], version: f64, sender: u32, member: u32
+) -> u32 {
+    if sender != 1 || member != 1 { return 0 }
+    let doc = strict(input) ?? return 0
+    let row = doc.root()
+    let id = std.text.from_utf8_slice(group) ?? return 0
+    let digest = std.text.from_utf8_slice(hash) ?? return 0
+    if !occupied(id) || field(row,"group_id") != id || !g1_signature(row,"sig_alg") ||
+        !receipt_encoding(field(row,"sig")) || !positive_step(row,"group_seq") || !positive_step(row,"membership_version") { return 0 }
+    let actual = field(row,"msg_sha256")
+    if !full_hash(actual) || (!digest.is_empty() && digest != actual) { return 0 }
+    let step = row.get("group_seq") ?? return 0
+    let order = step.as_u64() ?? return 0
+    let revision = row.get("membership_version") ?? return 0
+    let roster = revision.as_u64() ?? return 0
+    if order.to_f64() != seq || (version != 0.0 && roster.to_f64() != version) { return 0 }
+    1
+}

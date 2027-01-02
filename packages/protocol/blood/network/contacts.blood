@@ -1,0 +1,79 @@
+namespace aimp
+
+// The actor must appear on exactly one side. Tiers describe what the sender
+// can do, so a contact's grant to the actor is the actor's own sender tier.
+// A live owner link overlays the grants only for an active relationship.
+// Low two bits identify the actor. Bits 2..5 are peer and actor privileges.
+// Bit 6 exposes active controls and requests, 7 bilateral, 8 owner link.
+priv fn contact_tier(tier: u32) -> u32 {
+    if tier == 2 || tier == 3 { return tier }
+    1
+}
+
+@export("aimp_contact_view") pub fn aimp_contact_view(actor: u32, state: [u8], link: [u8], has_link: u32, a: u32, b: u32) -> u32 {
+    if actor != 1 && actor != 2 { return 0 }
+    let status = std.text.from_utf8_slice(state) ?? return 0
+    if status != "active" && status != "pending_inviter_confirm" { return 0 }
+    let relation = std.text.from_utf8_slice(link) ?? return 0
+    let flags = actor
+    let mine = contact_tier(a)
+    let other = contact_tier(b)
+    if actor == 2 {
+        mine = contact_tier(b)
+        other = contact_tier(a)
+    }
+    if status == "active" {
+        flags |= 64
+        if has_link == 1 && (relation == "pending" || relation == "active") { flags |= 256 }
+        if has_link == 1 && relation == "active" {
+            mine = 3
+            other = 3
+        } else { flags |= 128 }
+    }
+    flags | (other << 2) | (mine << 4)
+}
+
+// A paused thread and the cross-thread window are independent reasons to
+// stop. A zero count is valid immediately after an owner's explicit reset.
+@export("aimp_turn_paused") pub fn aimp_turn_paused(threads: u32, recent: u32) -> u32 {
+    if threads > 0 || recent >= mail_limit(8) { return 1 }
+    0
+}
+
+// List whole Agents, never split the devices needed for delete confirmation.
+@export("aimp_agent_page") pub fn aimp_agent_page(offset: f64) -> u32 {
+    if !(offset >= 0.0 && offset <= 9007199254740991.0) { return 0 }
+    if offset.to_u64().to_f64() != offset { return 0 }
+    20
+}
+
+// Do not describe a failed presence query as offline.
+@export("aimp_agent_presence") pub fn aimp_agent_presence(known: u32, size: u32, connected: u32) -> u32 {
+    if known != 1 || size == 0 || connected > size { return 0 }
+    if connected > 0 { return 2 }
+    1
+}
+
+// Number("") and Number("1e0") are numeric coercions, not an unambiguous
+// HTTP cursor. An omitted cursor alone selects the default first page.
+@export("aimp_agent_query") pub fn aimp_agent_query(raw: [u8], count: u32) -> u32 {
+    if count == 0 && raw.len() == 0 { return 1 }
+    if count != 1 || raw.len() == 0 || raw.len() > 16 { return 0 }
+    let offset: u64 = 0
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c < 48 || c > 57 { return 0 }
+        offset = offset*10+(c-48).to_u64()
+    }
+    if offset > 9_007_199_254_740_991 { return 0 }
+    1
+}
+
+// Overlay an active owner link on an existing exposure. A pending link
+// advertises the bilateral request controls (bit 7) and cannot elevate.
+@export("aimp_contact_grant") pub fn aimp_contact_grant(view: u32, tier: u32) -> u32 {
+    let role = view & 3
+    let owner = 256 | 64 | (3 << 4) | (3 << 2)
+    if (role == 1 || role == 2) && view == (owner | role) { return 3 }
+    contact_tier(tier)
+}

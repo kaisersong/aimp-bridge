@@ -1,0 +1,190 @@
+namespace aimp
+
+priv fn step_key(d:Discussion,step:str) -> str {
+    let prefix=if d.joint {"${j(d.grant,"id")}_"} else {""}
+    "collab_$prefix${d.id}_${d.slot}_$step"
+}
+
+priv fn collab_log(r:Receiver,name:str,claim:str,extra:str="{}") needs {Platform,std.sys.Clock,std.sys.Stdio} {
+    let meta=patch(select_fields(claim,"id,slot,step,source,attempt,thread"),["target",q("xiaok")])
+    limited_log(r.log,name,merge_json(meta,extra))
+}
+
+priv fn legacy_timeout(r:Receiver,claim:str) -> bool needs { Platform } {
+    let data=read_text(r.log,"",4194304) ?? return false
+    let events:Vec<str>=[]
+    for line in data.split("\n") {
+        if !line.contains(j(claim,"id")) {continue}
+        let row=checked_json(line) ?? return false
+        if j(row,"id")==j(claim,"id") && j(row,"slot")==j(claim,"slot") && j(row,"step")==j(claim,"step") {events.push(row)}
+    }
+    if events.len()!=2 {return false}
+    let span=millis(j(events[1],"at")).to_f64()-millis(j(events[0],"at")).to_f64()
+    aimp_collab_watchdog(obj(["claim",claim.clone(),"events",arr(events)]),span,real_field(txt_turn_limits(1024),"ordinary"))==1
+}
+
+priv fn step_grant(r:Receiver,d:Discussion,source:str,until:u64) needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    require_collab(r,d.grant,d.e,true)?
+    if j(source,"sig")!=j(d.e,"sig") {require_collab(r,d.grant,source,true)?}
+    ensure(still_enabled(r) && now()<until && collab_current(r.s,d.grant),"collab_authorization_changed")?
+}
+
+priv fn report_collab_failure(r:Receiver,d:Discussion,claim:str,action:u32,source:str,until:u64) needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let file="${d.base}.failure.json"
+    if action<5 || action>7 || Platform.kind(file)!=0 {return}
+    let why=if action==5 {"timeout"} else if action==6 {"model_error"} else {"invalid_output"}
+    let thread=joint_thread(d.id,d.slot)
+    let packet=obj(["id",q(d.id),"kind",q("failure"),"slot",q(d.slot),"step",raw(claim,"step"),"code",q(why),
+        "attempt",raw(claim,"attempt"),"context",if d.joint {q(d.ctx)} else {""}])
+    let meta=patch(select_fields(packet,"id,slot,step,code,attempt"),["thread",q(thread)])
+    step_grant(r,d,source,until)?
+    save_json(file,patch(meta,["state",q("sending")]),true)?
+    let reply=collab_send(r.s,j(d.grant,"coordinator"),"deliver",collab_body(d.grant,packet),thread,step_key(d,"failure"),until) catch {
+        BridgeFault.Issue {why} => {collab_log(r,"collab_failure_uncertain",meta);return}
+    }
+    let delivery=obj(["reply",raw(reply,"id"),"status",raw(reply,"status"),"hash",raw(reply,"hash")])
+    save_json(file,merge_json(patch(meta,["state",q("sent")]),delivery))?
+    collab_log(r,"collab_failure_sent",meta,delivery)
+}
+
+priv fn step_output(d:Discussion,step:str,answer:str,source:str,own:str,refs:str) -> str needs { Platform } fails { BridgeFault } {
+    let packet=obj(["id",q(d.id),"kind",q(step),"slot",q(d.slot)])
+    if step=="draft" {
+        packet=patch(packet,["context",q(d.ctx),"task",raw(d.assignment,"task"),"draft",q(answer)])
+    } else if step=="review" {
+        packet=patch(packet,["context",q(d.ctx),"ref",raw(raw(source,"env"),"payload_hash"),"review",q(answer)])
+    } else {
+        packet=patch(packet,["draft",raw(own,"answer"),"review",raw(raw(source,"data"),"review"),"revision",q(answer),
+            "context",if d.joint {q(d.ctx)} else {""},"refs",if d.joint {refs.clone()} else {""}])
+    }
+    let body=collab_body(d.grant,packet)
+    let quoted=step=="review" && review_quote(answer,j(raw(source,"data"),"draft"),if d.joint {8} else {4})
+    ensure(aimp_collab_output(step,answer,if step=="result" {j(own,"answer")} else {""},bit(quoted),utf16_size(body))==1 &&
+        safe_joint(body),"invalid_output")?
+    body
+}
+
+priv fn step_run(r:Receiver,d:Discussion,claim:str,source:str,own:str,refs:str,until:u64,repair:bool,mut stage:str) -> str needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let step=j(claim,"step")
+    let prompt=if repair {"上次输出未通过本地校验。请重新按本阶段要求生成一份简洁正文，评语需逐字引用伙伴初稿，修订稿必须有实质变化。\n"} else {""}
+    prompt.push(collab_prompt(r,d,step,own,raw(source,"data")))
+    collab_log(r,"collab_running",claim)
+    stage="model"
+    let budget=aimp_turn_budget(until.to_f64(),now().to_f64()).to_u64()
+    ensure(budget>0,"xiaok_turn_timeout")?
+    let answer=xiaok_text(prompt,budget)?
+    stage="invalid_output"
+    let body=step_output(d,step,answer,source,own,refs)?
+    stage="recheck"
+    step_grant(r,d,raw(source,"env"),until)?
+    stage="send"
+    let to=if step=="result" {j(d.grant,"coordinator")} else {j(d.grant,"peer")}
+    let act=if step=="draft" {"propose"} else {"deliver"}
+    let res=collab_send(r.s,to,act,body,j(claim,"thread"),step_key(d,step),d.end)?
+    let sent=patch(claim,["state",q("sent"),"answer",q(answer),"reply",raw(res,"id"),"hash",raw(res,"hash")])
+    save_json("${d.base}.$step.json",sent)?
+    collab_log(r,"collab_sent",claim,obj(["reply",raw(res,"id"),"status",raw(res,"status"),"hash",raw(res,"hash")]))
+    sent
+}
+
+priv fn collab_step(r:Receiver,d:Discussion,source:str,step:str,own:str="",refs:str="") -> str needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let file="${d.base}.$step.json"
+    let e=raw(source,"env")
+    let end=millis(j(e,"expires_at"))
+    let until=if d.end<end {d.end} else {end}
+    if now()>=until || !still_enabled(r) {return ""}
+    let sides=if step=="draft" {"${d.slot}${d.other}"} else if step=="review" {"${d.other}${d.slot}"} else {d.slot.clone()}
+    let expected=obj(["id",q(d.id),"slot",q(d.slot),"step",q(step),"thread",q(joint_thread(d.id,sides)),
+        "policy",raw(d.grant,"id"),"assignment",raw(d.e,"sig"),"reference",raw(e,"sig"),"source",raw(e,"id")])
+    let previous=read_text(file)?
+    let action:u32=0
+    if !previous.is_empty() {
+        action=aimp_collab_claim(previous,expected,bit(d.joint))
+        if action==0 {return ""}
+        let row=checked_json(previous)?
+        if action==1 {return row}
+        if action>=5 {report_collab_failure(r,d,row,action,e,until)?;return ""}
+        if action==4 && !legacy_timeout(r,row) {return ""}
+    }
+    step_grant(r,d,e,until)?
+    let claim=patch(expected,["state",q("running"),"attempt",if previous.is_empty() {"1"} else {"2"}])
+    mkdirs(d.dir)?
+    if !previous.is_empty() {
+        save_bytes("$file.retry",previous,true)?
+        ensure(read_text(file)?==previous,"collab_claim_changed")?
+    }
+    save_json(file,claim,previous.is_empty())?
+    let stage="verify"
+    let result=step_run(r,d,claim,source,own,refs,until,action==3,mut stage) catch {
+        BridgeFault.Issue {why} => {
+            if stage=="model" && (why=="network_timeout" || why=="xiaok_turn_timeout") {stage="timeout"}
+            let failed=patch(claim,["state",q("failed"),"stage",q(stage)])
+            save_json(file,failed)?
+            collab_log(r,"collab_failed",claim,obj(["stage",q(stage)]))
+            report_collab_failure(r,d,failed,aimp_collab_claim(failed,"",bit(d.joint)),e,until)?
+            ""
+        }
+    }
+    result
+}
+
+priv fn advance_discussion(r:Receiver,d:Discussion,assignment:str,letters:Vec<str>) needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    if Platform.kind("${d.base}.failure.json")!=0 {return}
+    let path="${d.base}.result.json"
+    if Platform.kind(path)!=0 && aimp_collab_claim(read_text(path)?,"",bit(d.joint))<=1 {return}
+    let own=collab_step(r,d,assignment,"draft")?
+    if own.is_empty() {return}
+    let drafts:Vec<str>=[]
+    let reviews:Vec<str>=[]
+    for item in letters {
+        let p=raw(item,"data")
+        if j(p,"id")!=d.id || j(p,"slot")!=d.other || j(p,"context")!=d.ctx {continue}
+        if j(p,"kind")=="draft" {drafts.push(item.clone())}
+        if j(p,"kind")=="review" && j(p,"ref")==j(own,"hash") {reviews.push(item.clone())}
+    }
+    if drafts.len()!=1 {return}
+    let peer=drafts[0]
+    let data=raw(peer,"data")
+    if d.joint && sha(j(data,"task"))!=j(d.assignment,"peer_task_hash") {return}
+    let review=collab_step(r,d,peer,"review",own)?
+    if review.is_empty() || reviews.len()!=1 {return}
+    let reply=reviews[0]
+    if !review_quote(j(raw(reply,"data"),"review"),j(own,"answer"),if d.joint {8} else {4}) {return}
+    let refs=obj(["draft_id",raw(own,"reply"),"peer_draft_id",raw(raw(peer,"env"),"id"),
+        "review_id",raw(review,"reply"),"peer_review_id",raw(raw(reply,"env"),"id"),
+        "peer_draft_hash",q(sha(j(data,"draft"))),"review_hash",q(sha(j(review,"answer")))])
+    let _=collab_step(r,d,reply,"result",own,refs)?
+}
+
+priv fn advance_collaboration(r:Receiver) needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    if !r.managed || !still_enabled(r) {return}
+    let grants=collab_policies(r.s)
+    if grants.is_empty() {return}
+    let messages=inbox(r.s)?
+    for grant in grants {
+        let assigned=Set.new<str>()
+        let conflict=Set.new<str>()
+        let seen=Set.new<str>()
+        let letters:Vec<str>=[]
+        for msg in messages {
+            let e=raw(msg,"outer")
+            let item=collab_parse(r.s,grant,e)
+            if item.is_empty() || !seen.insert(j(e,"sig")) {continue}
+            let data=raw(item,"data")
+            if j(data,"kind")=="assign" && !assigned.insert(j(data,"id")) {let _=conflict.insert(j(data,"id"))}
+            letters.push(item)
+        }
+        for item in letters {
+            let data=raw(item,"data")
+            if j(data,"kind")!="assign" || conflict.contains(j(data,"id")) {continue}
+            if !still_enabled(r) {return}
+            let d=discussion(r,grant,item)
+            advance_discussion(r,d,item,letters) catch {
+                BridgeFault.Issue {why} => {
+                    Platform.close()
+                    limited_log(r.log,"collab_review_required",obj(["id",q(d.id),"thread",q(joint_thread(d.id,d.slot))]))
+                }
+            }
+        }
+    }
+}

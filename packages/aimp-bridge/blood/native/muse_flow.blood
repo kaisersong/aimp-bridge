@@ -1,0 +1,182 @@
+namespace aimp
+
+priv fn wake_tick(mut ch:Channel,ready:bool,expires:u64) needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let t=now()
+    let step=aimp_host_tick(bit(ready),ch.last.to_f64(),expires.to_f64(),t.to_f64())
+    ensure(step!=3,"host_wake_unauthorized_or_invalid")?
+    ensure(step==1,"socket_timed_out")?
+    if t>=ch.sent+10000 {write_frame(9,"")?;ch.sent=t}
+}
+
+priv fn witness_nodes(w:Wake,mut v:Visit,mut ch:Channel) -> bool needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let sample=pinned_nodes(w.binding)?
+    let seen=raw(sample,"seen")
+    let start=std.sys.Clock.now()
+    let wall=now()
+    let first=true
+    let prev=start
+    let previous=wall
+    loop {
+        live_wake(w,v,mut ch,false)?
+        let mono=std.sys.Clock.now()
+        let t=now()
+        let step=aimp_host_observation(bit(first),bit(raw(sample,"offline")=="true"),bit(raw(sample,"observe")=="true"),
+            bit(raw(sample,"seen")==seen),(mono-start).to_f64()/1000000.0,(mono-prev).to_f64()/1000000.0,
+            t.to_f64()-wall.to_f64(),t.to_f64()-previous.to_f64(),num(v.event,"expires").to_f64()-t.to_f64())
+        if step==0 {return false}
+        if step==1 {
+            if !first {v.seen=seen.clone()}
+            return true
+        }
+        first=false
+        prev=mono
+        previous=t
+        std.time.sleep(std.time.millis(step.to_i64()))
+        sample=pinned_nodes(w.binding)?
+    }
+}
+
+priv fn muse_click(token:str) -> str {obj(["click",obj(["element_token",q(token)])])}
+
+priv fn select_muse_main(w:Wake,mut v:Visit,mut ch:Channel,token:str,search:bool) needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    live_wake(w,v,mut ch)?
+    if search {quiet_window(v)?}
+    wake_record(w,v.event,"locating_main")?
+    let view=host_gesture(v.host,[muse_click(token)])?
+    if search {v.after=std.sys.Clock.now()}
+    let previous=""
+    let attempt:u32=0
+    loop {
+        live_wake(w,v,mut ch)?
+        if search {
+            let pane=muse_pane_info(view,v.host.target)?
+            if num(pane,"inputs")>0 {muse_idle(view.rows,muse_input(view.rows,pane))?}
+        }
+        let problem=""
+        let _=muse_composer(view,v.host.target,w.binding,w.pair) catch {
+            BridgeFault.Issue {why} => {problem=why;""}
+        }
+        if problem.is_empty() {
+            if attempt==0 && search {std.time.sleep(std.time.millis(host_delay("render").to_i64()))}
+            return
+        }
+        let step=aimp_muse_mount(problem,bit(search),attempt,0,0)
+        if search && problem=="host_conversation_changed" {
+            let pos=j(history_row(view,v.host.target,w.pair)?,"position")
+            if step==2 {
+                step=aimp_muse_mount(problem,1,attempt,1,bit(!pos.is_empty() && pos==previous))
+                previous=pos.clone()
+            }
+        } else {previous=""}
+        if step==1 {return}
+        ensure(step>2,problem)?
+        std.time.sleep(std.time.millis(step.to_i64()))
+        if search {quiet_window(v)?}
+        view=host_capture(v.host)?
+        attempt+=1
+    }
+}
+
+priv fn muse_sample(frame:AxFrame,target:str,body:str,pinned:bool,attempt:u32,candidate:bool,remaining:f64) -> u32 fails { BridgeFault } {
+    let pane=muse_pane_info(frame,target,true)?
+    let input=muse_input(frame.rows,pane)
+    ensure(input.valid,"host_submission_unconfirmed")?
+    let count:u32=0
+    let bare=false
+    let same=false
+    let before=false
+    for row in frame.rows {
+        if row.role!="AXStaticText" || !(row.value==body || row.value=="用户消息：$body") {continue}
+        count+=1
+        bare=row.value==body
+        same=row.parent==input.parent
+        before=row.number<input.number && input.number!=NO_SLOT
+    }
+    aimp_muse_observe(bit(muse_main(input)),num(pane,"block").to_u32(),count,bit(bare),bit(same),bit(before),
+        bit(pinned),muse_areas(frame.rows,input),num(pane,"pending").to_u32(),bit(!input.value.is_empty() && input.value!=input.hint),
+        attempt,bit(candidate),remaining)
+}
+
+priv fn post_muse(w:Wake,mut v:Visit,mut ch:Channel,view:AxFrame,body:str,search:bool) needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let current=muse_composer(view,v.host.target,w.binding,w.pair,body,body)?
+    let n=num(muse_pane_info(view,v.host.target)?,"send")
+    ensure(n!=65535 && n<=view.rows.len(),"host_ambiguous_send")?
+    let action=if n>0 {muse_click(view.rows[n-1].token)}
+        else {obj(["press_key",obj(["element_token",q(current),"key",q("return")])])}
+    live_wake(w,v,mut ch)?
+    if search {quiet_window(v)?}
+    wake_record(w,v.event,"committing",if v.scrolls==0 {"{}"} else {obj(["history_scrolls","${v.scrolls}"])})?
+    let observed=host_gesture(v.host,[action])?
+    let candidate=false
+    let attempt:u32=0
+    loop {
+        live_wake(w,v,mut ch,false)?
+        let left=num(v.event,"expires").to_f64()-now().to_f64()
+        let status=muse_sample(observed,v.host.target,body,!w.pair.is_empty(),attempt,candidate,left)?
+        if status==2 {
+            live_wake(w,v,mut ch)?
+            wake_record(w,v.event,"visible",obj(["evidence",q("window_only"),"samples","2"]))?
+            return
+        }
+        candidate=status==4
+        ensure(status!=3,"host_submission_pending")?
+        ensure(candidate || status==1,"host_submission_unconfirmed")?
+        let delay=host_delay(if attempt.to_u64()<host_delay("rapid") {"quick"} else {"normal"})
+        std.time.sleep(std.time.millis(delay.to_i64()))
+        observed=host_capture(v.host)?
+        attempt+=1
+    }
+}
+
+priv fn notify_muse(w:Wake,mut v:Visit,mut ch:Channel) needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    exclusive_window(w.dir,"host-window.lock","host_window_busy")?
+    verify_muse()?
+    live_wake(w,v,mut ch)?
+    if !witness_nodes(w,mut v,mut ch)? {wake_record(w,v.event,"online_or_uncertain")?;return}
+    let p=confirm_visit(w,mut v,mut ch)?
+    let last:u64=0
+    for item in items(raw(p,"seen")) {
+        let n=std.num.parse_u64(item) ?? 0
+        if n>last {last=n}
+    }
+    wake_record(w,v.event,"offline",obj(["lastSeen","$last","localObservation",js(raw(p,"offline")!="true")]))?
+    let view=host_capture(v.host)?
+    let search=has(w.opts,"find-pinned-history")
+    if search {history_rest(w,mut v,mut ch,mut view)?}
+    let main=if has(w.opts,"locate-main") {muse_control(view,v.host.target)?} else {""}
+    let body=muse_notice_text(j(v.event,"event"))?
+    if !main.is_empty() {select_muse_main(w,mut v,mut ch,main,search)?}
+    if search {find_notices(w,mut v,mut ch,mut view)?}
+    else if !main.is_empty() {
+        let _=confirm_visit(w,mut v,mut ch)?
+        view=host_capture(v.host)?
+    }
+    live_wake(w,v,mut ch)?
+    let token=muse_composer(view,v.host.target,w.binding,w.pair,"",body)?
+    if !main.is_empty() {
+        wake_record(w,v.event,"main_verified",if v.scrolls==0 {"{}"} else {obj(["history_scrolls","${v.scrolls}"])})?
+    }
+    if search {
+        if v.after>0 {quiet_window(v)?}
+        else {ensure(muse_background(v.host),"host_console_busy")?}
+    }
+    let insert=obj(["type_text",obj(["element_token",q(token),"text",q(body)])])
+    let typed=host_gesture(v.host,[muse_click(token),insert])?
+    v.after=std.sys.Clock.now()
+    let _=muse_composer(typed,v.host.target,w.binding,w.pair,body,body) catch {
+        BridgeFault.Issue {why} => {
+            ensure(why=="host_text_unconfirmed",why)?
+            std.time.sleep(std.time.millis(host_delay("render").to_i64()))
+            ""
+        }
+    }
+    let _=confirm_visit(w,mut v,mut ch)?
+    if search {std.time.sleep(std.time.millis(host_delay("render").to_i64()))}
+    let latest=host_capture(v.host)?
+    post_muse(w,mut v,mut ch,latest,body,search)?
+}
+
+priv fn verify_muse() needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    signed_app("/Applications/Muse.app","com.meta.endo","V9WTTPBFK9")?
+    signed_app("/Applications/Tailscale.app","io.tailscale.ipn.macsys","W5364U7YZB")?
+}

@@ -1,0 +1,93 @@
+namespace aimp
+
+priv fn x_chart(data:[u8]) -> std.bytes.Bytes fails { BridgeFault } {
+    let buf=std.bytes.Bytes.zeroed(1048576)
+    let dst=buf.slice_mut(0,1048576)
+    let n=aimp_chart(data,mut dst).to_u64()
+    ensure(n>8 && n<=buf.len(),"invalid_chart")?
+    buf.truncate(n)
+    buf
+}
+priv fn x_graph(data:[u8]) -> std.bytes.Bytes fails { BridgeFault } {
+    let frame=x_chart(data)?
+    let w=std.bytes.load_u32_be(frame,0)
+    let h=std.bytes.load_u32_be(frame,4)
+    let compressed=std.compress.deflate.deflate_zlib(frame.view_range(8,frame.len()))
+    let cap=compressed.len()+57
+    let buf=std.bytes.Bytes.zeroed(cap)
+    let dst=buf.slice_mut(0,cap)
+    ensure(aimp_png_wrap(compressed,w,h,mut dst).to_u64()==cap,"invalid_chart")?
+    buf
+}
+priv fn x_pixels(data:[u8],w:u32,h:u32,c:u32) -> std.bytes.Bytes fails { BridgeFault } {
+    let cap=64+w.to_u64()*h.to_u64()*4
+    ensure(cap<=16777280,"image_too_large")?
+    let buf=std.bytes.Bytes.zeroed(cap)
+    let dst=buf.slice_mut(0,cap)
+    ensure(aimp_pixels(data,w,h,c,mut dst).to_u64()==cap,"invalid_png")?
+    buf
+}
+priv fn x_image(data:[u8]) -> str fails { BridgeFault } {
+    let cap=data.len()
+    let header=std.bytes.Bytes.zeroed(cap)
+    let dst=header.slice_mut(0,cap)
+    let n=aimp_png_open(data,mut dst).to_u64()
+    if n<=16 || n>cap {fail .Issue {why:or_text(nth(["invalid_png","invalid_png","unsupported_png","image_too_large","incomplete_png"],n),"invalid_attachment")}}
+    let w=std.bytes.load_u32_be(header,0)
+    let h=std.bytes.load_u32_be(header,4)
+    let c=std.bytes.load_u32_be(header,8)
+    let limits=std.compress.deflate.Options.default()
+    limits.max_out=std.bytes.load_u32_be(header,12).to_u64()
+    ensure(limits.max_out<=16781312,"image_too_large")?
+    let raw=std.compress.deflate.inflate_zlib(header.view_range(16,n),limits) ?? fail .Issue {why:"invalid_png"}
+    let pixels=x_pixels(raw,w,h,c)?
+    let measured:Vec<u8>=[]
+    let ink:Vec<u32>=[]
+    for i in 0..12 {
+        let value=pixels.view_of()[52+i]
+        if value!=0 {measured.push(value)}
+        ink.push(std.bytes.load_u32_be(pixels,4+i*4))
+    }
+    let digest=sha(pixels.view_range(64,pixels.len()))
+    let series=""
+    if !measured.is_empty() {
+        let expected=x_chart(measured)?
+        let cmp=x_pixels(expected.view_range(8,expected.len()),std.bytes.load_u32_be(expected,0),std.bytes.load_u32_be(expected,4),3)?
+        if digest==sha(cmp.view_range(64,cmp.len())) {series=std.json.encode(measured)}
+    }
+    obj(["width","$w","height","$h","visible","${std.bytes.load_u32_be(pixels,0)}","rgbaSha256",q(digest),
+        "barsFromPixels",series,"inkByColumn",std.json.encode(ink)])
+}
+priv fn x_extract(kind:str,bytes:[u8]) -> str needs { Platform } fails { BridgeFault } {
+    ensure(!bytes.is_empty() && bytes.len()<=1048576,"file_size")?
+    if kind=="png" {return x_image(bytes)?}
+    let text=std.text.from_utf8_slice(bytes) ?? fail .Issue {why:"unsafe_text"}
+    let mode:u32=if kind=="csv" {2} else if kind=="json" {3} else {1}
+    let data=txt_inspect(text,1048576,mode,x_prohibited(text),256)
+    let code=num(data,"status",1)
+    ensure(code==0,nth(["","unsafe_text","unsafe_csv","invalid_csv","invalid_json"],code))?
+    let preview=""
+    let n:u32=0
+    for c in text.chars() {
+        n+=if c>65535 {2} else {1}
+        if n>1800 {break}
+        std.text.push_scalar(mut preview,c)
+    }
+    let summary=""
+    if kind=="csv" && has(data,"row") {
+        let a=std.num.parse_f64(j(data,"max")) ?? fail .Issue {why:"invalid_csv"}
+        let b=std.num.parse_f64(j(data,"min")) ?? fail .Issue {why:"invalid_csv"}
+        summary=obj(["max",decimal_text(a)?,"min",decimal_text(b)?,"firstMaxLine",raw(data,"row")])
+    }
+    obj(["format",if kind=="csv" {""} else {q(kind)},"lines",raw(data,"lines"),"preview",q(preview),
+        "truncated",js(n>1800),"lastNumericColumn",summary])
+}
+
+test "Local PNG encoder and bounded inflate reproduce all measured bars" {
+    let values:Vec<u8>=[42,19,80,71,13,50]
+    let graph=x_graph(values)?
+    let facts=x_image(graph.view_of())?
+    assert raw(facts,"barsFromPixels")=="[42,19,80,71,13,50]"
+    assert items(raw(facts,"inkByColumn")).len()==12
+    assert (x_image(graph.view_range(0,graph.len()-1)) ?? "").is_empty()
+}

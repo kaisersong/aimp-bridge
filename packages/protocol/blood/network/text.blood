@@ -1,0 +1,39 @@
+namespace aimp
+
+priv fn js_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 0x1680 ||
+        (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 ||
+        c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
+}
+
+priv fn utf16_size(s: str) -> u32 {
+    let n: u32 = 0
+    for c in s.chars() {
+        if c > 0xffff { n += 2 } else { n += 1 }
+    }
+    n
+}
+
+priv fn emit_text(value: str, mut dst: [u8]) -> u32 {
+    if value.len() > dst.len() { return 0 }
+    for i in 0..value.len() { dst[i] = value.byte(i) }
+    value.len().to_u32()
+}
+
+// ECMAScript String.trim includes NBSP and U+3000, while Blood's default
+// ASCII whitespace trim deliberately excludes them. Preserve byte offsets.
+priv fn js_trim(s: str) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    let offset: u64 = 0
+    for c in s.chars() {
+        let width: u64 = if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+        if !js_space(c) {
+            if offset < start { start = offset }
+            end = offset+width
+        }
+        offset += width
+    }
+    if end <= start { return "" }
+    s[start..end].clone()
+}

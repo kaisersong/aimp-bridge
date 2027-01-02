@@ -19,16 +19,6 @@ importers:
         version: 3.2.7(@types/node@22.20.8)(tsx@4.23.16)
 
   packages/aimp-bridge:
-    dependencies:
-      aws4fetch:
-        specifier: ^1.0.20
-        version: 1.0.20
-      jose:
-        specifier: ^6.3.1
-        version: 6.3.1
-      ws:
-        specifier: ^8.18.0
-        version: 8.23.4
     devDependencies:
       '@aimp-relay/protocol':
         specifier: workspace:*
@@ -39,9 +29,18 @@ importers:
       '@types/ws':
         specifier: ^8.5.14
         version: 8.18.2
+      aws4fetch:
+        specifier: ^1.0.20
+        version: 1.0.20
       esbuild:
         specifier: ^0.25.0
         version: 0.25.12
+      jose:
+        specifier: ^6.3.1
+        version: 6.3.1
+      ws:
+        specifier: ^8.18.0
+        version: 8.23.4
 
   packages/protocol: {}
 

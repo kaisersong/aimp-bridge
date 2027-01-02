@@ -1,0 +1,86 @@
+namespace aimp
+
+priv fn files_help() -> str {"aimp-bridge files\n  identity --out public.json\n  card --from public.json --cert tls.crt --port 47531 --out receive.json --policy auto\n  serve --card receive.json --key tls.key [--only local|lan|tailscale]\n  preflight|send --card receive.json [--card other.json] --file PATH --policy auto [--cloud PATH|-]\n  prepare --card receive.json [--card other.json] --file PATH --policy auto [--cloud PATH]\n  prepare-fetch --card receive.json --key tls.key --id ID\n  fetch --card receive.json --key tls.key --id ID\n  status --id ID [--cloud PATH|-]\n  [--data-dir DIR] [--state-dir DIR] [--json]\n  auto | private-only | lan-only | cloud-only | disabled\nMCP 入口请另运行 aimp-bridge mcp --files [--data-dir DIR]。\n发送需明确选择策略。auto 和 cloud-only 允许在 R2 暂存。预检不上传文件。"}
+
+priv fn file_error(why:str) -> str {
+    let messages="{\"invalid_ticket\":\"请使用本机为此操作签发的文件票据，工具只接受 ticket。\",\"already_started\":\"此票据已启动过发送。请用 aimp_file_status 查询原传输，勿重发。\",\"file_changed\":\"文件内容已变化，请重新核对文件并在本机准备新票据。\",\"config_changed\":\"本机文件传输配置已变化，请核对配置。\",\"denied\":\"文件访问被拒绝，请检查双向授权与接收策略。\",\"auth_unavailable\":\"无法核实授权，请检查 Relay 网络连接。\",\"integrity_failed\":\"签名、票据或文件校验失败。\",\"identity_mismatch\":\"设备或证书不匹配。\",\"expired\":\"授权或传输已过期。\",\"unconfigured\":\"请核对配对卡、存储配置和文件大小（1 字节至 32 MiB）。\",\"unavailable\":\"网络接口或文件当前不可用。\",\"unreachable\":\"网络不可达，请检查接收端 Bridge 和 R2 连接。\",\"refused\":\"目标端口拒绝连接，请检查接收端 Bridge。\",\"timeout\":\"网络连接超时，请查询原记录，暂不重传。\"}"
+    let reason=if has(messages,why) || why=="usage" {why.clone()} else {"invalid_input"}
+    let msg=if why=="usage" {files_help()} else {or_text(j(messages,reason),"请检查文件路径、设备配置和服务连接，未确认结果前请勿重发。")}
+    obj(["status",q("blocked"),"reason",q(reason),"message",q(msg)])
+}
+
+priv fn files_plan(o:Options) -> str fails { BridgeFault } {
+    let fields:Vec<str>=[]
+    for k in keys(o.opts) {
+        let v=j(o.opts,k)
+        let mark=if k=="id" {if decision_id(v) {"+"} else {""}}
+            else if cli_in(k,"port,policy,only") {if v.len()<=32 {v.clone()} else {""}}
+            else if k=="cloud" && v=="-" {"-"}
+            else if !v.is_empty() {"+"} else {""}
+        fields.push(k.clone())
+        fields.push(q(mark))
+    }
+    for p in o.many {ensure(!p.is_empty(),"usage")?}
+    let plan=txt_file_command(nth(o.args,0),obj(fields),o.args.len().to_u32(),0,o.many.len().to_u32(),192)
+    ensure(has(plan,"action"),"usage")?
+    plan
+}
+
+priv fn file_command(o:Options) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let plan=files_plan(o)?
+    let cmd=j(plan,"action")
+    let flags=o.opts
+    let s=session(o.dir) ?? fail .Issue {why:"identity_mismatch"}
+    let policy=j(plan,"policy")
+    let ctx=file_context(s,policy,j(flags,"state-dir"))?
+    let cards:Vec<str>=[]
+    for path in o.many {cards.push(file_record_at(path)?)}
+    let card=nth(cards,0)
+    let out=j(flags,"out")
+    if cmd=="identity" {
+        save_json(out,file_self(s),true)?
+        print_line(obj(["address",q(s.address),"status",q("exported")]))
+        return 0
+    }
+    if cmd=="card" {
+        let peer=file_record_at(j(flags,"from"))?
+        let cert=read_text(j(flags,"cert"),"",16384)?
+        let created=create_card(ctx,peer,cert,num(plan,"port").to_u32())?
+        save_json(out,created,true)?
+        let c=raw(created,"value")
+        print_line(obj(["from",raw(peer,"address"),"to",q(s.address),"status",q("paired"),"policy",q(policy),
+            "lan","${items(raw(c,"lan")).len()}","tailscale","${items(raw(c,"tailscale")).len()}","expires",raw(c,"expires")]))
+        return 0
+    }
+    if cmd=="serve" {return serve_transfer(ctx,card,read_text(j(flags,"key"),"",16384)?,j(plan,"only"))?}
+    if cmd=="prepare" || cmd=="prepare-fetch" {
+        print_line(prepare_ticket(ctx,cards,flags,cmd=="prepare-fetch")?)
+        return 0
+    }
+    if raw(plan,"loadCloud")=="true" {
+        let source=j(flags,"cloud")
+        let text=if source=="-" {read_lines(65536,"unconfigured")?} else {read_text(source,"",65536)?}
+        ctx.cloud=cloud_config(text)?
+    }
+    if cmd=="send" || cmd=="preflight" {
+        let batch=send_batch(ctx,cards,j(flags,"file"),cmd=="preflight")?
+        print_line(batch)
+        for result in items(raw(batch,"results")) {
+            if aimp_file_exit(cmd,j(result,"status"))!=0 {return 2}
+        }
+        return 0
+    }
+    let id=j(flags,"id")
+    let result=if cmd=="fetch" {fetch_transfer(ctx,card,read_text(j(flags,"key"),"",16384)?,id)?} else {transfer_status(ctx,id)?}
+    print_line(result)
+    aimp_file_exit(cmd,j(result,"status")).to_u8()
+}
+
+priv fn files_cli() -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let first=std.sys.Env.arg(1) ?? ""
+    if first.is_empty() || first=="--help" || first=="help" {print_line(files_help());return 0}
+    let opts=parse_options("files") ?? {print_line(file_error("usage"));return 2}
+    file_command(opts) catch {
+        BridgeFault.Issue {why} => {print_line(file_error(why));2u8}
+    }
+}

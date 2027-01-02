@@ -1,0 +1,158 @@
+namespace aimp
+
+@export("aimp_mcp_method") pub fn aimp_mcp_method(input: [u8], isolated: u32) -> u32 {
+    if isolated > 1 { return 0 }
+    let name = std.text.from_utf8_slice(input) ?? return 0
+    if isolated == 1 {
+        if name == "initialize" { return 11 }
+        if name == "resources/list" { return 12 }
+        if name.starts_with("resources/") { return 13 }
+    }
+    mcp_method_code(name)
+}
+
+@export("aimp_mcp_visible") pub fn aimp_mcp_visible(input: [u8], readonly: u32) -> u32 {
+    if readonly > 1 { return 0 }
+    let name = std.text.from_utf8_slice(input) ?? return 0
+    if mcp_gate(name,readonly,false) == 9 { return 1 }
+    0
+}
+
+// scope: files 1, joint 2, verified desktop 4. The generic methods 1..4
+// are last so a request with a task id cannot escape a scoped session.
+// Return 6/7 as on native stdio; 8/9/10 represent invalid task/file/send ids.
+@export("aimp_mcp_call") pub fn aimp_mcp_call(input: [u8], readonly: u32, redirect: u32, task: u32, scope: u32, pinned: u32, has_id: u32, rpc: u32) -> u32 {
+    if readonly > 1 || redirect > 1 || task > 1 || scope > 7 || pinned > 1 || has_id > 1 || rpc > 1 { return 0 }
+    let name = std.text.from_utf8_slice(input) ?? return 0
+    let decision = mcp_gate(name,readonly,redirect == 1)
+    if decision != 9 { return decision }
+    if task == 1 {
+        if scope != 4 || pinned == 1 || rpc != 1 || has_id != 1 { return 8 }
+        return 11
+    }
+    if scope & 1 == 1 {
+        if rpc != 1 || has_id != 1 { return 9 }
+        return 12
+    }
+    if scope & 2 == 2 { return 13 }
+    if name == "aimp_list_contacts" { return 1 }
+    if name == "aimp_send" {
+        if has_id != 1 { return 10 }
+        return 2
+    }
+    if name == "aimp_inbox" { return 3 }
+    if name == "aimp_status" { return 4 }
+    0
+}
+
+// Only option names and bounded routing facts are needed. Never reinterpret
+// a private reply, task, attachment, or wait as a broadcast. A group wire
+// envelope cannot represent any of those semantics.
+// Phase 0 unresolved, 1 exact group, 2 contact, 3 desktop alias not matched.
+// 1 plain, 2 tracked, 3 assistant, 4 resolve, 5 group, 6..14 failures.
+@export("aimp_mcp_outbound") pub fn aimp_mcp_outbound(phase: u32, input: [u8], verb: [u8], desktop: u32, alias: u32, candidate: u32, trusted: u32, lookup: u32) -> u32 {
+    if phase > 3 || desktop > 1 || alias > 1 || candidate > 1 || trusted > 1 || lookup > 1 { return 0 }
+    let doc = strict(input) ?? return 0
+    let opts = doc.root()
+    let act = std.text.from_utf8_slice(verb) ?? return 0
+    let attached = opts.get("inline_attachments") is .Some(_)
+    let mentioned = opts.get("mentions") is .Some(_)
+    let reply = opts.get("reply_to") is .Some(_)
+    let wait = opts.get("wait_id") is .Some(_)
+    let tracking = reply || wait || opts.get("wait_for_reply") is .Some(_) || opts.get("wait_timeout_sec") is .Some(_)
+    if phase == 0 && lookup == 1 { return 4 }
+    if phase == 1 {
+        if attached { return 6 }
+        if tracking || !cli_in(act,"chat,inform") || !cli_options(opts,"to,body,act,mentions") { return 7 }
+        return 5
+    }
+    if desktop == 1 && act == "deliver" && !reply { return 8 }
+    if phase != 3 && desktop == 1 && (alias == 1 || (act == "propose" && candidate == 1 && !wait && !attached && !reply)) {
+        if trusted != 1 || act != "propose" || !cli_options(opts,"to,body,act,thread_id,wait_id,wait_for_reply,wait_timeout_sec") { return 9 }
+        return 3
+    }
+    if phase == 3 && alias == 1 { return 10 }
+    if tracking {
+        if attached || !cli_options(opts,"to,body,act,thread_id,reply_to,wait_id,wait_for_reply,wait_timeout_sec") { return 11 }
+        return 2
+    }
+    if mentioned { return 12 }
+    if !cli_options(opts,"to,body,act,thread_id,inline_attachments") { return 13 }
+    1
+}
+
+// 1 full or short group ID, 2 requires the contact directory to rule
+// out collisions, 0 invalid. A directory error is not an empty directory.
+@export("aimp_mcp_contacts") pub fn aimp_mcp_contacts(input: [u8]) -> u32 {
+    let query = std.text.from_utf8_slice(input) ?? return 0
+    if query.is_empty() { return 0 }
+    if target_kind(query) <= 2 { return 1 }
+    2
+}
+
+// A malformed group selector must never expose or ACK the private inbox.
+@export("aimp_mcp_inbox") pub fn aimp_mcp_inbox(input: [u8], group: u32, sync: u32, enrolled: u32) -> u32 {
+    let doc = strict(input) ?? return 0
+    let opts = doc.root()
+    if !cli_options(opts,"group,sync,limit") || sync > 1 { return 0 }
+    if opts.get("group") is .Some(_) {
+        if group != 1 { return 4 }
+        if enrolled != 1 { return 5 }
+        return 3
+    }
+    if sync == 1 && enrolled == 1 { return 2 }
+    1
+}
+
+@export("aimp_mcp_resource") pub fn aimp_mcp_resource(input: [u8]) -> u32 {
+    let uri = std.text.from_utf8_slice(input) ?? return 0
+    if uri == "aimp://inbox" { return 1 }
+    if uri == "aimp://contacts" { return 2 }
+    0
+}
+
+// One selection applies to handshake, listing and dispatch. Mixed modes
+// cannot silently inherit the catalog and permissions of the first option.
+// - 1 normal (may start WebSocket), 2 files, 3 joint, 4 desktop.
+// - 5..7 are startup refusals. A desktop transport must never start a socket.
+@export("aimp_mcp_session") pub fn aimp_mcp_session(files: u32, joint: u32, desktop: u32, pinned: u32, start: u32, tracking: u32, socket: u32) -> u32 {
+    if files > 1 || joint > 1 || pinned > 1 || start > 1 || tracking > 1 || socket > 1 { return 0 }
+    if files == 1 && (joint == 1 || pinned == 1) { return 5 }
+    if desktop != 0 {
+        if desktop != 1 || joint != 0 || files != 0 || pinned != 0 ||
+            (start == 1 && (tracking != 1 || socket != 0)) { return 6 }
+        return 4
+    }
+    if files == 1 { return 2 }
+    if joint == 1 {
+        if pinned == 1 { return 7 }
+        return 3
+    }
+    1
+}
+
+// The host supplies Unicode case folding, not a fuzzy address search.
+// Only ASCII spaces are permitted inside the explicit desktop alias.
+priv fn assistant_name(name: str) -> bool {
+    let pos: u64 = 0
+    if name.starts_with("kteam") {
+        pos = 5
+        while pos < name.len() && name.byte(pos) == 32 { pos += 1 }
+        if name[pos..].starts_with("的") { pos += 3 }
+        while pos < name.len() && name.byte(pos) == 32 { pos += 1 }
+    }
+    let value = name[pos..]
+    value == "小k" || value == "小ｋ" || value == "小k助理" || value == "小ｋ助理"
+}
+
+// 1 explicit alias, 2 exact product prefix, 4 implicit proposal.
+// Never remap an explicit wire act. The verified desktop profile and
+// the exact directory address and grant are still required downstream.
+@export("aimp_assistant_target") pub fn aimp_assistant_target(folded: [u8], prefix: [u8], desktop: u32, absent: u32) -> u32 {
+    if desktop != 1 || absent > 1 { return 0 }
+    let name = std.text.from_utf8_slice(folded) ?? return 0
+    if assistant_name(name) { return 1+absent*4 }
+    let raw = std.text.from_utf8_slice(prefix) ?? return 0
+    if raw.starts_with("kteam@") { return 2 }
+    0
+}

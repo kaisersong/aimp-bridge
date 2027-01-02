@@ -1,0 +1,52 @@
+namespace aimp
+
+// Preserve the existing JS trim, UTF-16 prefix and D1 UTF-8 replacement
+// at a split surrogate pair. Otherwise an upgrade could start a new counter.
+@export("aimp_turn_bucket") pub fn aimp_turn_bucket(input: [u8], mut dst: [u8]) -> u32 {
+    let raw = std.text.from_utf8_slice(input) ?? return 0
+    let name = js_trim(raw)
+    if name.is_empty() { return emit_text("__default__",mut dst) }
+    let units: u32 = 0
+    let end: u64 = 0
+    for c in name.chars() {
+        if units == 256 { break }
+        if units == 255 && c > 0xffff {
+            let out = name[0..end].clone()
+            out.push("�")
+            return emit_text(out,mut dst)
+        }
+        units += if c > 0xffff { 2 } else { 1 }
+        end += if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+    }
+    emit_text(name[0..end],mut dst)
+}
+
+// No bearer, owner or device token can supply the web-session requirement.
+// Session expiry and CSRF checks still precede the command transition.
+@export("aimp_turn_principal") pub fn aimp_turn_principal(mode: u32, session: u32) -> u32 {
+    if mode == 0 || mode == 3 { return 403 }
+    if mode != 1 || session != 1 { return 401 }
+    200
+}
+
+// 0 invalid command, 1 explicit reset, 2 invalid limit, 3..10 set limit.
+// Retain both original POST spellings. Misspelled or contradictory fields
+// must never silently erase every thread counter.
+@export("aimp_turn_change") pub fn aimp_turn_change(sub: [u8], fields: [u8], action: [u8], limit: f64) -> u32 {
+    let route = std.text.from_utf8_slice(sub) ?? return 0
+    let keys = std.text.from_utf8_slice(fields) ?? return 0
+    let op = std.text.from_utf8_slice(action) ?? return 0
+    if route != "" && route != "limit" && route != "continue" { return 0 }
+    if keys == "turn_limit" || keys == "action,turn_limit" && op == "limit" {
+        if route == "continue" { return 0 }
+        let value = decide_turn_limit(limit)
+        if value == 0 { return 2 }
+        return value
+    }
+    if route == "limit" {
+        if keys.is_empty() || keys == "action" && op == "limit" { return 2 }
+        return 0
+    }
+    if keys.is_empty() || keys == "action" && op == "continue" { return 1 }
+    0
+}

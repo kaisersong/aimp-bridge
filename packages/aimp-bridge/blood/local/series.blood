@@ -1,0 +1,209 @@
+namespace aimp
+
+// A declaration can contain ordinary/fullwidth decimal digits and, only
+// for observations, one trailing percent sign. Do not accept "²", formulae,
+// repeated signs, >3 digits, non-integral numbers or internal whitespace.
+priv fn quantity(item: std.json.DocNode, measure: bool) -> u32 {
+    if item.is_number() {
+        let n = item.as_f64() ?? return 0
+        if !(n >= 1.0 && n <= 100.0) { return 0 }
+        let k = n.to_u32()
+        if k.to_f64() == n { return k }
+        return 0
+    }
+    let value = item.as_str() ?? return 0
+    let digits: u32 = 0
+    let number: u32 = 0
+    let done = false
+    for c in value.chars() {
+        if js_space(c) {
+            if digits > 0 { done = true }
+            continue
+        }
+        if done { return 0 }
+        if measure && (c == 37 || c == 0xff05) && digits > 0 {
+            done = true
+            continue
+        }
+        let d = if c >= 0xff10 && c <= 0xff19 { c-0xff10 } else if c >= 48 && c <= 57 { c-48 } else { return 0 }
+        digits += 1
+        if digits > 3 || (!measure && digits > 2) { return 0 }
+        number = 10*number+d
+    }
+    number
+}
+
+priv fn series_trend(values: [u8], trend: u32) -> bool {
+    if trend == 0 { return true }
+    if trend > 2 { return false }
+    for i in 1..values.len() {
+        if (trend == 1 && values[i] <= values[i-1]) || (trend == 2 && values[i] >= values[i-1]) { return false }
+    }
+    true
+}
+
+priv fn author_slot(c: u32) -> str {
+    if c == 97 { "a" } else if c == 98 { "b" } else if c == 107 { "k" } else { "" }
+}
+
+// Header [status, periods, peak, aligned, values[12]], then CSV for a
+// successful draft only. Every retry result has a fixed public shape.
+// Codes 1..8 mirror the bounded correction vocabulary. 9 is role conflict.
+priv fn problem(mut dst: [u8], code: u8, count: u32, peak: u32) -> u32 {
+    for i in 0..16 { dst[i] = 0 }
+    dst[0] = code
+    dst[1] = count.to_u8()
+    dst[2] = peak.to_u8()
+    16
+}
+
+@export("aimp_series") pub fn aimp_series(raw: [u8], normalized: [u8], valid: u32, source: u32, owner: u32, periods: u32, required: u32, trend: u32, repair: u32, prior: u32, previous: u32, mut dst: [u8]) -> u32 {
+    if dst.len() < 16 { return 0 }
+    let slot = author_slot(source)
+    if source != owner || slot.is_empty() || required > 12 || periods > 12 || trend > 2 {
+        return problem(mut dst,9,0,0)
+    }
+    let doc = strict(raw) ?? return problem(mut dst,1,0,0)
+    let row = doc.root()
+    let metric = std.text.from_utf8_slice(normalized) ?? return problem(mut dst,2,0,0)
+    if valid != 1 || metric.is_empty() || utf16_size(metric)>32 || field(row,"metric").is_empty() {
+        return problem(mut dst,2,0,0)
+    }
+    let data = row.get("values") ?? return problem(mut dst,3,0,0)
+    if !data.is_array() || data.len() < 2 || data.len() > 12 { return problem(mut dst,3,0,0) }
+    let count = data.len().to_u32()
+    let values = data.elems()
+    let maximum: u32 = 0
+    let winner: u32 = 0
+    let tie = false
+    for i in 0..16 { dst[i] = 0 }
+    for i in 0..data.len() {
+        let item = values.next(data) ?? return problem(mut dst,3,0,0)
+        let v = quantity(item,true)
+        if v == 0 || v > 100 { return problem(mut dst,4,0,0) }
+        dst[4+i] = v.to_u8()
+        if v == maximum { tie = true }
+        if v > maximum {
+            maximum = v
+            winner = i.to_u32()+1
+            tie = false
+        }
+    }
+    if periods > 0 && count != periods { return problem(mut dst,3,periods,required) }
+    let n = required
+    if required == 0 {
+        n = prior
+        if row.get("requiredPeak") is .Some(asked) && !asked.is_null() {
+            n = quantity(asked,false)
+            if n == 0 { n = 101 }
+        }
+    }
+    if prior != 0 && (prior != n || previous != count) { return problem(mut dst,6,0,0) }
+    if required > count { return problem(mut dst,3,0,0) }
+    if n > count { return problem(mut dst,5,0,0) }
+    if n != 0 && (tie || n != winner) {
+        if tie || repair != 1 || prior != n { return problem(mut dst,8,count,n) }
+        dst[3+winner.to_u64()] = dst[3+n.to_u64()]
+        dst[3+n.to_u64()] = maximum.to_u8()
+        dst[3] = 1
+    }
+    if !series_trend(dst[4..4+data.len()],trend) { return problem(mut dst,7,count,n) }
+    dst[1] = count.to_u8()
+    dst[2] = n.to_u8()
+    let csv = "\u{feff}source,period,metric,value\r\n"
+    for i in 0..data.len() {
+        let period = i+1
+        let value = dst[4+i].to_u32()
+        csv.push("$slot,$period,$metric,$value\r\n")
+    }
+    if csv.len()+16 > dst.len() { return 0 }
+    for i in 0..csv.len() { dst[16+i] = csv.byte(i) }
+    (16+csv.len()).to_u32()
+}
+
+priv fn peak_position(values: [u8], numeric: bool) -> str {
+    let max: u8 = 0
+    for i in 0..values.len() { if values[i] > max { max = values[i] } }
+    let at = ""
+    for i in 0..values.len() {
+        if values[i] != max { continue }
+        if !at.is_empty() { at.push(if numeric { "," } else { "、" }) }
+        let pos = i+1
+        at.push("$pos")
+    }
+    at
+}
+
+// Never pass through an untrusted metric, file name or comment in findings.
+@export("aimp_findings") pub fn aimp_findings(values: [u8], count: u32, peak: u32, trend: u32, mut dst: [u8]) -> u32 {
+    if values.len() > 12 { return 0 }
+    let out = "{\"issues\":["
+    let n = values.len()
+    let any = false
+    if count != 0 && count.to_u64() != n {
+        out.push("\"要求 $count 期，实收 $n 期\"")
+        any = true
+    }
+    if peak != 0 {
+        let at = peak_position(values,false)
+        if at != "$peak" {
+            if any { out.push(",") }
+            out.push("\"要求第 $peak 期唯一最高，实际最高在第 $at 期\"")
+            any = true
+        }
+    }
+    let matches = series_trend(values,trend)
+    if !matches {
+        if any { out.push(",") }
+        out.push(if trend == 1 { "\"未按要求逐期增长\"" } else { "\"未按要求逐期下降\"" })
+    }
+    out.push(if matches { "],\"trend\":true}" } else { "],\"trend\":false}" })
+    emit_text(out,mut dst)
+}
+
+// Only the generator's four-column schema can substantiate an agreement
+// between chart pixels and data. All rows must also name the same metric.
+priv fn read_sample(csv: str, values: [u8], slot: str) -> Option<str> {
+    if slot.is_empty() || values.len() < 2 || values.len() > 12 { return .None }
+    let metric = ""
+    let index: u64 = 0
+    let data = ""
+    let max: u32 = 0
+    for raw in js_trim(csv).split("\n") {
+        let line = if raw.ends_with("\r") { raw[0..raw.len()-1].clone() } else { raw.clone() }
+        if index == 0 {
+            if line != "source,period,metric,value" { return .None }
+            index += 1
+            continue
+        }
+        if index > values.len() { return .None }
+        let value = values[index-1].to_u32()
+        if value == 0 || value > 100 { return .None }
+        let column: u32 = 0
+        for part in line.split(",") {
+            column += 1
+            if column == 1 && part != slot { return .None }
+            if column == 2 && part != "$index" { return .None }
+            if column == 3 {
+                if part.is_empty() || utf16_size(part) > 32 { return .None }
+                if metric.is_empty() { metric = part.clone() }
+                if metric != part { return .None }
+            }
+            if column == 4 && part != "$value" { return .None }
+        }
+        if column != 4 { return .None }
+        if index > 1 { data.push(",") }
+        data.push("$value")
+        if value > max { max = value }
+        index += 1
+    }
+    if index != values.len()+1 { return .None }
+    let at = peak_position(values,true)
+    .Some("{\"matched\":true,\"values\":[$data],\"peak\":$max,\"periods\":[$at]}")
+}
+
+@export("aimp_sample_readout") pub fn aimp_sample_readout(raw: [u8], series: [u8], source: u32, mut dst: [u8]) -> u32 {
+    let csv = std.text.from_utf8_slice(raw) ?? return 0
+    let result = read_sample(csv,series,author_slot(source)) ?? "{\"matched\":false}"
+    emit_text(result,mut dst)
+}

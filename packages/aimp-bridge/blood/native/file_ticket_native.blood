@@ -1,0 +1,163 @@
+namespace aimp
+
+priv fn ticket_dir(s:Session,ref:str) -> str fails { BridgeFault } {
+    ensure(full_hash(ref),"invalid_ticket")?
+    join_path(join_path(join_path(s.dir,"files"),"mcp"),ref)
+}
+
+priv fn write_ticket(s:Session,ref:str,kind:str,data:str) needs {Platform,std.sys.Random} fails { BridgeFault } {
+    let value=obj(["type",q("aimp-local-file/1"),"ref",q(ref),"kind",q(kind),"data",data.clone()])
+    let sealed=file_sign(s,value)?
+    ensure(sealed.len()<=3145728,"invalid_ticket")?
+    let path=join_path(ticket_dir(s,ref)?,"$kind.json")
+    save_bytes(path,sealed,true) catch {
+        BridgeFault.Issue {why} => {
+            if kind=="started" && Platform.kind(path)!=0 {fail .Issue {why:"already_started"}}
+            fail .Issue {why:why.clone()}
+        }
+    }
+}
+
+priv fn read_ticket(s:Session,ref:str,kind:str) -> str needs { Platform } fails { BridgeFault } {
+    let path=join_path(ticket_dir(s,ref)?,"$kind.json")
+    let sealed=record(path,"",3145728) ?? fail .Issue {why:"invalid_ticket"}
+    if sealed.is_empty() {return ""}
+    let value=file_validate(file_self(s),sealed) ?? fail .Issue {why:"invalid_ticket"}
+    current(s)?
+    ensure(aimp_file_record(kind,bit(j(value,"type")=="aimp-local-file/1"),bit(j(value,"ref")==ref),
+        bit(j(value,"kind")==kind),1,1)==1,"invalid_ticket")?
+    raw(value,"data")
+}
+
+priv fn pinned_source(path:str,digest:str) -> str needs { Platform } fails { BridgeFault } {
+    obj(["path",q(take_text(Platform.absolute(path),"unconfigured")?),"sha256",q(digest)])
+}
+
+priv fn ticket_input(source:str) -> str needs { Platform } fails { BridgeFault } {
+    let text=read_text(j(source,"path"),"",65536)?
+    ensure(sha(text)==j(source,"sha256"),"config_changed")?
+    text
+}
+
+priv fn cloud_config(text:str) -> str fails { BridgeFault } {
+    ensure(text.len()<=65536 && strict(text) is .Some(_),"unconfigured")?
+    checked_json(text,"unconfigured")?
+}
+
+priv fn prepare_ticket(ctx:Files,cards:Vec<str>,flags:str,fetch:bool) -> str needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    let role=if fetch {"fetch"} else {"send"}
+    let card=nth(cards,0)
+    let id=j(flags,"id")
+    let stage=aimp_file_prepare(role,ctx.policy,j(raw(card,"value"),"policy"),cards.len().to_u32(),bit(decision_id(id)))
+    ensure(stage!=0,"denied")?
+    mkdirs(ctx.dir)?
+    let plan=obj(["relay",raw(ctx.s.cfg,"relayUrl"),"dir",q(take_text(Platform.absolute(ctx.dir))?),"policy",q(ctx.policy),"action",q(role)])
+    let preview=""
+    let expiry=now()+file_ttl().to_u64()
+    for rec in cards {
+        let t=num(raw(rec,"value"),"expires")
+        if t<expiry {expiry=t}
+    }
+    if stage==1 {
+        validate_recipients(ctx,cards)?
+        let source=j(flags,"file")
+        let file=read_payload(source)?
+        plan=patch(plan,["cards",arr(cards),"file",pinned_source(source,file.hash)?])
+        if has(flags,"cloud") {
+            let path=j(flags,"cloud")
+            let text=read_text(path,"",65536)?
+            let _=cloud_config(text)?
+            plan=patch(plan,["cloud",pinned_source(path,sha(text))?])
+        }
+        let to:Vec<str>=[]
+        for rec in cards {to.push(raw(raw(raw(rec,"value"),"receiver"),"address"))}
+        preview=obj(["to",arr(to),"sha256",q(file.hash),"bytes","${file.bytes.len()}"])
+    } else {
+        let c=transfer_card(ctx,card,"receiver")?
+        let path=j(flags,"key")
+        let key=read_text(path,"",16384)?
+        ensure(cert_info(j(c,"cert"))?.spki==cert_info(key,true)?.spki,"identity_mismatch")?
+        plan=patch(plan,["id",q(id),"card",card,"key",pinned_source(path,sha(key))?])
+        preview=obj(["from",raw(raw(c,"sender"),"address"),"id",q(id)])
+    }
+    let ticket=random_hex(32)?
+    let ref=sha(ticket)
+    mkdirs(ticket_dir(ctx.s,ref)?)?
+    write_ticket(ctx.s,ref,"plan",patch(plan,["expires","$expiry"]))?
+    patch(preview,["ticket",q(ticket),"action",q(role),"expires","$expiry","policy",q(ctx.policy)])
+}
+
+priv fn claim_file_batch(ctx:Files,ref:str,ids:Vec<str>) needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    let plan=read_ticket(ctx.s,ref,"plan")?
+    ensure(j(ctx.s.cfg,"relayUrl")==j(plan,"relay") && ctx.dir==j(plan,"dir") && ctx.policy==j(plan,"policy"),"invalid_ticket")?
+    file_live(ctx,num(plan,"expires"))?
+    write_ticket(ctx.s,ref,"started",std.json.encode(ids))?
+}
+
+priv fn ticket_status(ctx:Files,ref:str,plan:str) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let started=read_ticket(ctx.s,ref,"started")?
+    if started.is_empty() {return "{\"status\":\"not_started\",\"results\":[]}"}
+    let ids=items(started)
+    let cards=items(raw(plan,"cards"))
+    ensure(ids.len()==cards.len(),"invalid_ticket")?
+    let batch=read_ticket(ctx.s,ref,"finished")?
+    let rows=items(raw(batch,"results"))
+    let results:Vec<str>=[]
+    for n in 0..ids.len() {
+        let old=nth(rows,n)
+        if aimp_file_recover(j(old,"status"),0,0,0)==1 {results.push(old);continue}
+        let to=j(raw(raw(cards[n],"value"),"receiver"),"address")
+        let id=text_of(ids[n])
+        let proof=transfer_status(ctx,id) catch {
+            BridgeFault.Issue {why} => {
+                Platform.close()
+                results.push(patch(file_error(why),["id",q(id),"to",q(to),"status",q("pending")]))
+                continue
+            }
+        }
+        ensure(aimp_file_recover("",1,bit(j(proof,"to")==to),bit(j(proof,"sha256")==j(raw(plan,"file"),"sha256")))==3,"integrity_failed")?
+        results.push(proof)
+    }
+    obj(["results",arr(results)])
+}
+
+priv fn file_tool(dir:str,name:str,args:str) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let ticket=j(args,"ticket")
+    let s=session(dir)?
+    let valid=bit(keyset(args)=="ticket" && aimp_wire_id(4,ticket)==1)
+    ensure(aimp_file_tool(name,valid,0,"",0,0.0,0.0,0)==1,"invalid_file_arguments")?
+    let ref=sha(ticket)
+    let plan=must(read_ticket(s,ref,"plan")?,"invalid_ticket")?
+    let claimed=Platform.kind(join_path(ticket_dir(s,ref)?,"started.json"))!=0
+    let step=aimp_file_tool(name,valid,1,j(plan,"action"),bit(j(s.cfg,"relayUrl")==j(plan,"relay")),real_field(plan,"expires"),now().to_f64(),bit(claimed))
+    ensure(step!=3,"expired")?
+    ensure(step!=4,"already_started")?
+    ensure(step>=5 && step<=8,"invalid_ticket")?
+    let ctx=file_context(s,j(plan,"policy"),j(plan,"dir"))?
+    ctx.guard=obj(["ticket",q(ref),"until",raw(plan,"expires")])
+    if step==8 {
+        let result=fetch_transfer(ctx,raw(plan,"card"),ticket_input(raw(plan,"key"))?,j(plan,"id"))?
+        return patch(result,["path",""])
+    }
+    if has(plan,"cloud") {
+        if step==7 {ctx.cloud=cloud_config(ticket_input(raw(plan,"cloud")) ?? "") ?? ""}
+        else {ctx.cloud=cloud_config(ticket_input(raw(plan,"cloud"))?)?}
+    }
+    if step==7 {return ticket_status(ctx,ref,plan)?}
+    let file=raw(plan,"file")
+    let batch=send_batch(ctx,items(raw(plan,"cards")),j(file,"path"),step==5,j(file,"sha256"),ref)?
+    if step==6 {write_ticket(s,ref,"finished",batch)?}
+    batch
+}
+
+priv fn rpc_file(dir:str,id:str,name:str,args:str) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let result=file_tool(dir,name,args) catch {
+        BridgeFault.Issue {why} => {
+            Platform.close()
+            if why=="invalid_file_arguments" {return rpc_error(id,-32602,"expected_only_local_file_ticket")}
+            let content=obj(["type",q("text"),"text",q(file_error(why))])
+            return rpc_result(id,obj(["isError","true","content",arr([content])]))
+        }
+    }
+    rpc_text(id,result)
+}

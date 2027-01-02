@@ -1,0 +1,46 @@
+namespace aimp
+
+// Mail scopes deliberately bind to the handle rather than the session.
+// No challenge, code, cookie, CSRF secret or owner token enters this plan.
+// The host normalizes Unicode case and whitespace at the input boundary.
+@export("aimp_profile_mail") pub fn aimp_profile_mail(action: [u8], raw: [u8], mut dst: [u8]) -> u32 {
+    let route = std.text.from_utf8_slice(action) ?? return 0
+    let email = std.text.from_utf8_slice(raw) ?? return 0
+    if email.is_empty() { return emit_text("400:email_required",mut dst) }
+    if decide_mail_address(email) != 1 { return emit_text("400:invalid_email",mut dst) }
+    if route == "signup.code" { return emit_text("issue:claim",mut dst) }
+    if route == "signup.register" { return emit_text("apply:claim",mut dst) }
+    if route == "auth.email_code" { return emit_text("issue:change",mut dst) }
+    if route == "auth.update" { return emit_text("apply:change",mut dst) }
+    0
+}
+
+// Select the exact D1 predicate required at commit. Each browser write
+// must still refer to the session and provider bound at authorization.
+// The API owner path must still match the current owner key digest.
+@export("aimp_profile_guard") pub fn aimp_profile_guard(session: u32, provider: [u8], actor: u32, owner: u32) -> u32 {
+    if actor != 1 { return 0 }
+    if session == 0 && owner == 1 && provider.len() == 0 { return 1 }
+    if session != 1 || owner != 0 { return 0 }
+    let source = std.text.from_utf8_slice(provider) ?? return 0
+    if source == "owner_token" { return 2 }
+    if source == "github" { return 3 }
+    if source == "email_otp" { return 4 }
+    0
+}
+
+@export("aimp_profile_commit") pub fn aimp_profile_commit(batch: u32, returned: u32, account: u32, mailbox: u32, verified: u32) -> u32 {
+    if batch == 3 && returned == 1 && account == 1 && mailbox == 1 && verified == 1 { return 1 }
+    0
+}
+
+// The provider may change its binding after the browser's first check.
+// 1 registration, 2 GitHub identity, 3 confirmed mailbox, 0 no session.
+@export("aimp_session_insert") pub fn aimp_session_insert(provider: [u8], pending: u32, handle: u32, verified: u32) -> u32 {
+    let source = std.text.from_utf8_slice(provider) ?? return 0
+    if pending == 1 && handle == 1 && verified == 0 && source == "owner_token" { return 1 }
+    if pending != 0 || handle > 1 { return 0 }
+    if source == "github" && verified == 0 { return 2 }
+    if source == "email_otp" && handle == 1 && verified == 1 { return 3 }
+    0
+}

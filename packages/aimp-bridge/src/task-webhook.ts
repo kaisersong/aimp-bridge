@@ -1,3 +1,5 @@
+import {bloodNumber,turnLimits} from '@aimp-relay/protocol';
+import {privateRecord} from './private-record.ts';
 import {createHash,createHmac} from 'node:crypto';
 import {lookup} from 'node:dns/promises';
 import {request as https} from 'node:https';
@@ -10,39 +12,40 @@ export interface WebhookTask {
   url?:string;secret?:string;signal?:AbortSignal;
 }
 
-export function validateAimpWebhook(url:string,secret:string):void {
-  if (typeof url!=='string'||url.length>2048||/[\s\\?#]/.test(url)||
-      typeof secret!=='string'||!/^[!-~]{24,256}$/.test(secret)) throw Error('invalid_aimp_webhook');
+function endpoint(url:string,secret:string){
+  const invalid=()=>Error('invalid_aimp_webhook');
+  if(typeof url!=='string'||typeof secret!=='string')throw invalid();
   let u:URL;
-  try { u=new URL(url); } catch {throw Error('invalid_aimp_webhook');}
-  const local=/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}(?:\/|$)/.test(url)&&!!u.port;
-  const remote=url.startsWith('https://')&&u.hostname.includes('.')&&!isIP(u.hostname)&&
-    /^[a-z0-9.-]+$/.test(u.hostname)&&!/(?:^|\.)(?:local|localhost|internal)\.?$/.test(u.hostname);
-  if (u.username||u.password||url.split('/')[2]?.includes('@')||!(local||remote)) throw Error('invalid_aimp_webhook');
+  try{ u=new URL(url); }catch{throw invalid();}
+  const authority=url.split('/')[2]??'';
+  const scheme=url.startsWith('http://')&&u.port&&authority==='127.0.0.1:'+u.port?1:url.startsWith('https://')?2:0;
+  const clean=!/[\s\\?#]/.test(url)&&!/[^!-~]/.test(secret);
+  const origin=bloodNumber('webhook_origin',u.hostname,scheme,Number(clean),isIP(u.hostname),
+    Number(!!(u.username||u.password||authority.includes('@'))),url.length,secret.length);
+  if(!origin)throw invalid();
+  return {url:u,local:origin===1};
 }
 
-// Select and connect to the same IPv4 address. Avoid a second resolver lookup,
-// inherited proxies, redirects and private addresses behind public names.
+export function validateAimpWebhook(url:string,secret:string):void {
+  endpoint(url,secret);
+}
+
+// Resolve once and connect to exactly that address. Proxies and redirects
+// must not cause a second resolver lookup.
 export function publicWebhookAddress(ip:string):boolean {
-  if (isIP(ip)!==4) return false;
-  const [a,b,c]=ip.split('.').map(Number) as [number,number,number,number];
-  return !(a===0||a===10||a===127||a>=224||(a===100&&b>=64&&b<=127)||(a===169&&b===254)||
-    (a===172&&b>=16&&b<=31)||(a===192&&(b===168||(b===0&&(c===0||c===2))||(b===88&&c===99)))||
-    (a===198&&(b===18||b===19||(b===51&&c===100)))||(a===203&&b===0&&c===113));
+  return isIP(ip)===4 && bloodNumber('webhook_address',ip)===1;
 }
 
 export async function postTaskWebhook(task:WebhookTask):Promise<string> {
   const {id,thread,from,to,body,url='',secret=''}=task;
-  validateAimpWebhook(url,secret);
-  const u=new URL(url);
-  const local=u.protocol==='http:';
-  const signal=AbortSignal.any([AbortSignal.timeout(30_000),...(task.signal?[task.signal]:[])]);
+  const {url:u,local}=endpoint(url,secret);
+  const signal=AbortSignal.any([AbortSignal.timeout(turnLimits.webhook),...(task.signal?[task.signal]:[])]);
   signal.throwIfAborted();
   const ip=local?'127.0.0.1':(await lookup(u.hostname,{family:4})).address;
   if (!local&&!publicWebhookAddress(ip)) throw Error('blocked_webhook_address');
   const eventId=createHash('sha256').update(JSON.stringify([from,to,id])).digest('hex');
   const payload=Buffer.from(JSON.stringify({version:1,event:'task.proposed',event_id:eventId,id,thread,from,to,body}));
-  async function attempt():Promise<string|null> {
+  async function attempt(index:number):Promise<string|null> {
     signal.throwIfAborted();
     const at=String(Math.floor(Date.now()/1000));
     const signature=createHmac('sha256',secret).update(at+'.').update(payload).digest('hex');
@@ -57,23 +60,31 @@ export async function postTaskWebhook(task:WebhookTask):Promise<string> {
         res.once('error',fail);
         // Only retry explicit throttling before acceptance. A lost response,
         // 5xx or ambiguous acknowledgement must never replay an external action.
-        if(res.statusCode===429){res.destroy();resolve(null);return;}
-        if(res.statusCode!==200||!/^application\/json(?:;|$)/i.test(res.headers['content-type']??'')){
-          res.destroy();fail();return;
+        const mime=(res.headers['content-type']??'').split(';',1)[0]??'';
+        const decision=bloodNumber('webhook_response',res.statusCode??0,mime,index);
+        if(decision!==1){
+          res.destroy();
+          if(decision===2)resolve(null);
+          else if(decision===3)reject(Error('webhook_rate_limited'));
+          else fail();
+          return;
         }
         let size=0;
         const chunks:Buffer[]=[];
         res.on('data',(b:Buffer)=>{
           size+=b.length;
-          if(size>24576){res.destroy();fail();}else chunks.push(b);
+          if(size>turnLimits.webhookBytes){res.destroy();fail();}else chunks.push(b);
         });
         res.once('end',()=>{
           try{
-            const result=JSON.parse(Buffer.concat(chunks).toString('utf8'));
-            if(typeof result?.answer!=='string'||!result.answer.trim()||result.answer.length>4000||
-              result.answer.includes(secret)||result.answer.includes(signature)||
-              (result.event_id!==undefined&&result.event_id!==eventId)) return fail();
-            resolve(result.answer.trim());
+            const raw=new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks));
+            const result=privateRecord<{answer?:unknown;event_id?:unknown}>(raw);
+            const answer=result?.answer;
+            if(typeof answer!=='string')return fail();
+            const exposed=answer.includes(secret)||answer.includes(signature);
+            const belongs=result.event_id===undefined||result.event_id===eventId;
+            if(!bloodNumber('webhook_answer',exposed?'':answer,Number(belongs),Number(exposed)))return fail();
+            resolve(answer.trim());
           }catch{fail();}
         });
       });
@@ -81,10 +92,10 @@ export async function postTaskWebhook(task:WebhookTask):Promise<string> {
       req.end(payload);
     });
   }
-  const first=await attempt();
+  const first=await attempt(0);
   if(first!==null)return first;
-  await delay(1000,undefined,{signal});
-  const retry=await attempt();
+  await delay(turnLimits.retry,undefined,{signal});
+  const retry=await attempt(1);
   if(retry===null)throw Error('webhook_rate_limited');
   return retry;
 }

@@ -1,0 +1,32 @@
+namespace aimp
+
+struct Endpoint {
+    name: str,
+    handle: str,
+    domain: str,
+    address: str
+}
+
+priv fn parse_address(raw: str) -> Option<Endpoint> {
+    let s = std.text.ascii_lower_str(js_trim(raw))
+    if s.is_empty() || s.len() > 254 || address_status(s) != 1 { return .None }
+    let at = std.bytes.find_byte(s, 0, s.len(), 64)
+    let name = s[0..at].clone()
+    let dot = std.bytes.find_byte(s, at+1, s.len(), 46)
+    let handle = s[at+1..dot].clone()
+    let domain = s[dot+1..s.len()].clone()
+    .Some(Endpoint { name, handle, domain, address: s })
+}
+
+@export("aimp_address") pub fn aimp_address(input: [u8]) -> u32 {
+    if input.len() > 1024 { return 0 }
+    let raw = std.text.from_utf8_slice(input) ?? return 0
+    if parse_address(raw) is .Some(_) { return 1 }
+    0
+}
+
+priv fn write_output(data: str, mut dst: [u8]) -> u32 {
+    if data.len() == 0 || data.len() > dst.len() { return 0 }
+    for i in 0..data.len() { dst[i] = data.byte(i) }
+    data.len().to_u32()
+}

@@ -1,0 +1,102 @@
+namespace aimp
+
+priv fn message_status(s:Session,id:str,peer:str="",timeout:u32=30000) -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    ensure(wire_id(id),"invalid_message_id")?
+    let path=api("messageStatus",id)
+    if !peer.is_empty() {path.push("?recipient=${encode_uri(peer)}")}
+    let response=signed(s,"GET",path,"",timeout)?
+    let data=page(response)?
+    ensure(aimp_receipt_http(1,response.code,s.address,or_text(peer,s.address),id,data)!=0,"invalid_receipt")?
+    data
+}
+
+priv fn acknowledge(s:Session,ids:Vec<str>) needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    if ids.is_empty() {return}
+    let request=obj(["ids",std.json.encode(ids)])
+    let response=signed(s,"POST",api("messageAck"),request)?
+    let body=page(response)?
+    ensure(aimp_ack_count(response.code,ids.len().to_u32(),num(body,"acked",999999).to_f64())==1,"invalid_ack")?
+}
+
+priv fn reconcile(s:Session,hints:Vec<str>,mask:str) needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let wanted="{}"
+    for i in 0..hints.len() {
+        if mask.byte(i)==49 {wanted=patch(wanted,[j(hints[i],"id"),raw(hints[i],"sender_address")])}
+    }
+    if wanted=="{}" {return}
+    let pins=local_pins(s.dir)?
+    let blocked=Set.new<str>()
+    let ids:Vec<str>=[]
+    for item in inbox(s)? {
+        let id=j(item,"envelopeId")
+        if !has(wanted,id) {continue}
+        let from=j(item,"fromAddress")
+        let e=raw(item,"outer")
+        let pin=raw(pins,from)
+        if pin.is_empty() || aimp_reconfirm(bit(blocked.contains(id)),bit(j(wanted,id)==from),
+            bit(j(item,"toAddress")==s.address),bit(j(e,"id")==id),bit(j(e,"from")==from),
+            bit(j(e,"to")==s.address),bit(pin_matches(pin,from,j(e,"sender_key_id"))))!=1 {continue}
+        if verify_envelope(e,j(pin,"publicKeyB64")) {ids.push(id.clone())}
+        let _=blocked.insert(id)
+    }
+    acknowledge(s,ids)?
+}
+
+priv fn pending_page(s:Session,repair:bool,peer:str="") -> Vec<str> needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let path=api("messagePending")
+    if !peer.is_empty() {path.push("?peer=${encode_uri(peer)}")}
+    let response=signed(s,"GET",path,"",30000,33554432)?
+    let data=checked_json(response.body,"invalid_pending_page")?
+    let messages=raw(data,"messages")
+    let input=items(messages)
+    let limit=mail_limit(10).to_u64()
+    ensure(aimp_client_read(response.code,bit(messages.starts_with("[") && input.len()<=limit),bit(has(data,"error")),0,0)==1,
+        "invalid_pending_page")?
+    let hints=items(raw(data,"reconfirm"))
+    if hints.len()>limit {hints=[]}
+    let rows:Vec<str>=[]
+    for item in input {
+        let e=raw(item,"envelope")
+        rows.push(obj(["id",raw(item,"id"),"status",raw(item,"status"),"envelope",raw(e,"id"),"to",raw(e,"to")]))
+    }
+    let req=obj(["rows",arr(rows),"hints",arr(hints),"address",q(s.address),"reconcile",q(if repair {"local"} else {""})])
+    let masks=txt_mail_page(req,2+2*limit).split(":")
+    ensure(masks.len()==3 && masks[1].len()==input.len() && masks[2].len()==hints.len(),"invalid_pending_page")?
+    let out:Vec<str>=[]
+    for i in 0..input.len() {if masks[1].byte(i)==49 {out.push(input[i].clone())}}
+    if repair && !hints.is_empty() {reconcile(s,hints,masks[2])?}
+    out
+}
+
+// Catch-up during a wait must never claim unrelated work. A receipt is
+// emitted only after the verified row is durable. Reconciliation rechecks
+// the sender's key and signature and never runs a task again.
+priv fn sync_mail(s:Session,replies_only:bool=false,peer:str="") -> Vec<str> needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let ids:Vec<str>=[]
+    let added:Vec<str>=[]
+    for row in pending_page(s,!replies_only,peer)? {
+        let e=raw(row,"envelope")
+        let id=j(row,"id")
+        let status=j(row,"status")
+        let bound=j(e,"id")==id && j(e,"to")==s.address
+        if replies_only {
+            if aimp_wait_inbox(bit(bound),1,status,bit(letter(e,1)))!=1 {continue}
+            let parent=j(raw(e,"payload"),"reply_to")
+            lock_index(s.dir)?
+            let r=wait_row(s,parent,true)?
+            commit()?
+            if !matches_reply(e,r) {continue}
+        } else if aimp_sync_message(status,bit(bound))!=1 {continue}
+        let msg=accept_inbound(s,e,true) catch {
+            BridgeFault.Issue {why} => {
+                Platform.close()
+                std.sys.Stdio.eprintln("[aimp-bridge] $why")
+                continue
+            }
+        }
+        if !msg.is_empty() {added.push(msg)}
+        ids.push(id)
+    }
+    acknowledge(s,ids)?
+    added
+}

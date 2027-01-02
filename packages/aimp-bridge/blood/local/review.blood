@@ -1,0 +1,144 @@
+namespace aimp
+
+// Excerpts must come verbatim from the review attributed by a verified
+// report. Rank disagreements first, followed by risk and recommendations.
+priv fn review_break(c: u32, semis: bool) -> bool {
+    c == 0x3002 || c == 33 || c == 63 || c == 0xff01 || c == 0xff1f ||
+        (semis && (c == 59 || c == 0xff1b))
+}
+
+priv fn review_rank(raw: [u8]) -> u32 {
+    let dissent = false
+    let denied = false
+    let advice = false
+    for i in 0..(raw.len()/2) {
+        let c = unit(raw,i)
+        if c < 0x4e00 { continue }
+        if initial(c,"任提分工") {
+            let w = word_width(raw,i,"任务,提案,分派,工单")
+            if w != 0 {
+                let j = blanks16(raw,i+w)
+                if token_at(raw,j,"编号",false) || token_at(raw,j,"id",true) { return 1 }
+            }
+        }
+        if initial(c,"不错异质未偏缺反") && word_width(raw,i,"不符,不一致,错位,异议,质疑,未满足,偏差,缺失,反对,不同意") != 0 {
+            dissent = true
+        }
+        if initial(c,"没未无不") {
+            let w = word_width(raw,i,"没有,未见,无,未发现,不存在,未检测到")
+            if w != 0 {
+                let j = i+w+word_width(raw,i+w,"明显,任何,数据")
+                if word_width(raw,j,"偏差,异议,缺失,不一致") != 0 { denied = true }
+            }
+        }
+        if initial(c,"建风") && word_width(raw,i,"建议,风险") != 0 { advice = true }
+    }
+    if dissent && !denied { return 4 }
+    if advice { return 3 }
+    2
+}
+
+@export("aimp_excerpt") pub fn aimp_excerpt(raw: [u8], mut dst: [u8]) -> u32 {
+    if raw.len()%2 != 0 || dst.len() < 12 { return 0 }
+    let size = raw.len()/2
+    let rank: u32 = 0
+    let chosen: u64 = 0
+    let end: u64 = 0
+    let start: u64 = 0
+    for i in 0..(size+1) {
+        let c = unit(raw,i)
+        let cut = review_break(c,true)
+        if i < size && c != 10 && c != 13 && !cut { continue }
+        let a = start
+        let b = if cut { i+1 } else { i }
+        start = i+1
+        while a < b && js_space(unit(raw,a)) { a += 1 }
+        while b > a && js_space(unit(raw,b-1)) { b -= 1 }
+        if a == b { continue }
+        let score = review_rank(raw[2*a..2*b])
+        if score > rank {
+            rank = score
+            chosen = a
+            end = b
+            if score == 4 { break }
+        }
+    }
+    let pos = chosen
+    for _ in 0..100 {
+        if pos == end { break }
+        let c = unit(raw,pos)
+        pos += 1
+        let trail = unit(raw,pos)
+        if c >= 0xd800 && c <= 0xdbff && pos < end && trail >= 0xdc00 && trail <= 0xdfff { pos += 1 }
+    }
+    write_be(mut dst,0,chosen.to_u32())
+    write_be(mut dst,4,pos.to_u32())
+    write_be(mut dst,8,if pos < end { 1 } else { 0 })
+    12
+}
+
+// Split before ICU normalization. Return offsets into the original, never
+// normalized text. Skip CR/LF only if an attributed sentence is filtered.
+@export("aimp_advice_lines") pub fn aimp_advice_lines(raw: [u8], mut dst: [u8]) -> u32 {
+    if raw.len()%2 != 0 || dst.len() < 8+4*raw.len() { return 0 }
+    let size = raw.len()/2
+    let start: u64 = 0
+    let pos: u64 = 8
+    for i in 0..(size+1) {
+        let c = unit(raw,i)
+        let cut = review_break(c,false)
+        if i < size && c != 13 && c != 10 && !cut { continue }
+        let stop = if cut { i+1 } else { i }
+        if stop > start {
+            write_be(mut dst,pos,start.to_u32())
+            write_be(mut dst,pos+4,stop.to_u32())
+            pos += 8
+        }
+        start = i+1
+    }
+    write_be(mut dst,0,((pos-8)/8).to_u32())
+    write_be(mut dst,4,0)
+    pos.to_u32()
+}
+
+// An unverified summary cannot attribute a statement to a participant or
+// assert collective approval. A quote remains available in its own section.
+priv fn attribution(s: [u8]) -> bool {
+    for i in 0..(s.len()/2) {
+        let c = unit(s,i)
+        if marker_slot(c) > 0 && (i == 0 || !word16(unit(s,i-1))) && !word16(unit(s,i+1)) { return true }
+        if c < 0x4e00 { continue }
+        if c == 0x5c0f && fold16(unit(s,blanks16(s,i+1))) == 107 { return true }
+        if initial(c,"发收评协") && word_width(s,i,"发件,收件,评审,协作") != 0 && initial(unit(s,i+2),"方人者") { return true }
+        if initial(c,"声表指提主持") && word_width(s,i,"声称,表示,指出,提到,主张,持异议") != 0 { return true }
+        if c == 0x79f0 && initial(unit(s,i+1),"该其此这") { return true }
+        if i > 0 && !js_space(unit(s,i-1)) && (c == 0x8bf4 || token_at(s,i,"认为",false)) { return true }
+        if token_at(s,i,"一致",false) && word_width(s,i+2,"认为,同意,认可") != 0 { return true }
+        if initial(c,"一共全") && word_width(s,i,"一致,共同,全员,全部") != 0 &&
+            word_width(s,i+2,"签收,验收,签字,通过") != 0 { return true }
+        if c == 0x8fbe && word_width(s,i,"达成共识,达成了共识") != 0 { return true }
+        if initial(c,"各双三两大") && word_width(s,i,"各方,双方,三方,两方,大家") != 0 &&
+            word_width(s,i+2,"均,都,一致,同意,认同,确认,建议") != 0 { return true }
+    }
+    false
+}
+
+@export("aimp_advice_filter") pub fn aimp_advice_filter(raw: [u8], lengths: [u8], mut dst: [u8]) -> u32 {
+    if lengths.len()%4 != 0 || dst.len() != 8+lengths.len()/4 { return 0 }
+    let pos: u64 = 0
+    let count: u32 = 0
+    for i in 0..(lengths.len()/4) {
+        let n = std.bytes.load_u32_be(lengths,i*4).to_u64()
+        if n%2 != 0 || pos+n > raw.len() { return 0 }
+        dst[8+i] = 0
+        if attribution(raw[pos..pos+n]) {
+            dst[8+i] = 1
+            count += 1
+        }
+        pos += n
+    }
+    if pos != raw.len() { return 0 }
+    write_be(mut dst,0,count)
+    write_be(mut dst,4,0)
+    dst.len().to_u32()
+}

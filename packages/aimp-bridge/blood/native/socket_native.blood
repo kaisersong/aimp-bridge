@@ -1,0 +1,247 @@
+namespace aimp
+
+// One connection per client process. Frames are bounded before allocation.
+// The operating system adapter has no access to credentials, JSON or dispatch.
+priv struct Channel {
+    input:std.bytes.Bytes,
+    partial:std.bytes.Bytes,
+    fragment:bool,
+    up:bool,
+    connecting:bool,
+    retry:u32,
+    next:u64,
+    last:u64,
+    sent:u64,
+    code:u32,
+    reason:str,
+    error:str,
+    check:u64
+}
+
+priv fn channel() -> Channel {
+    Channel {input:std.bytes.Bytes.new(),partial:std.bytes.Bytes.new(),fragment:false,
+        up:false,connecting:false,retry:0,next:0,last:0,sent:0,code:0,reason:"",error:"",check:0}
+}
+
+priv fn stream_get(mut bytes:std.bytes.Bytes,ms:u32) -> bool needs { Platform } fails { BridgeFault } {
+    let n=Platform.receive(ms)
+    ensure(n>=0,"socket_closed")?
+    if n==0 {return false}
+    let chunk=take_bytes(n,"socket_io")?
+    bytes.push_bytes(chunk.view_of())
+    true
+}
+
+priv fn frame_bytes(op:u8,payload:[u8],mask:[u8]) -> std.bytes.Bytes fails { BridgeFault } {
+    ensure(mask.len()==4 && payload.len()<65536,"invalid_outbound_frame")?
+    let frame=std.bytes.Bytes.new()
+    frame.push_byte(op+128)
+    if payload.len()<126 {
+        frame.push_byte(128+payload.len().to_u8())
+    } else {
+        frame.push_byte(254)
+        frame.push_u16_be(payload.len().to_u16())
+    }
+    frame.push_bytes(mask)
+    for i in 0..payload.len() {frame.push_byte(payload[i]^mask[i%4])}
+    frame
+}
+
+priv fn write_frame(op:u8,payload:[u8]) needs {Platform,std.sys.Random} fails { BridgeFault } {
+    let mask=std.sys.Random.bytes(4) ?? fail .Issue {why:"random_unavailable"}
+    let frame=frame_bytes(op,payload,mask)?
+    ensure(Platform.transmit(frame.view_of(),4000)==1,"socket_send_failed")?
+}
+
+priv fn socket_upgrade(headers:str,key:str) -> bool {
+    let tokens=std.text.ascii_lower_str(header(headers,"connection")).split(",")
+    let upgrade=false
+    for t in tokens {if t.trim()=="upgrade" {upgrade=true}}
+    upgrade && headers.starts_with("HTTP/1.1 101 ") &&
+        std.text.ascii_lower_str(header(headers,"upgrade"))=="websocket" &&
+        header(headers,"sec-websocket-accept")==b64(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")) &&
+        header(headers,"sec-websocket-extensions").is_empty() && header(headers,"sec-websocket-protocol").is_empty()
+}
+
+priv fn connect_stream(base:str,proxy:str,path:str,mut ch:Channel) needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let host=must(relay_host(base),"invalid_relay_url")?
+    let rnd=std.sys.Random.bytes(16) ?? fail .Issue {why:"random_unavailable"}
+    let key=b64(rnd)
+    let request="GET $path HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    ensure(Platform.dial(base,proxy,4000)==1,"socket_dial_failed")?
+    ensure(Platform.transmit(request,4000)==1,"socket_upgrade_failed")?
+    ch.input.clear()
+    ch.partial.clear()
+    ch.fragment=false
+    let until=now()+5000
+    loop {
+        ensure(now()<until && ch.input.len()<=32768,"socket_upgrade_timeout")?
+        if !stream_get(mut ch.input,250)? {continue}
+        let n=ch.input.len()
+        if n<4 {continue}
+        let end:u64=0
+        for i in 0..n-3 {
+            if ch.input.byte(i)==13 && ch.input.byte(i+1)==10 && ch.input.byte(i+2)==13 && ch.input.byte(i+3)==10 {
+                end=i+4
+                break
+            }
+        }
+        if end==0 {continue}
+        let h=std.text.from_utf8_slice(ch.input.view_range(0,end)) ?? fail .Issue {why:"invalid_socket_headers"}
+        ensure(socket_upgrade(h,key),"invalid_socket_upgrade")?
+        ch.input.consume(end)
+        break
+    }
+}
+
+priv fn connect_socket(s:Session,mut ch:Channel) needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    current(s)?
+    connect_stream(s.base,s.proxy,api("inboxConnect",s.address),mut ch)?
+    let ts=now()
+    let nonce=random_hex(12)?
+    let sig=sign_data(s.key,txt_signing_data(5,s.address,s.device,"$ts",nonce,"",8192))?
+    let auth=obj(["type",q("auth"),"address",q(s.address),"device_id",q(s.device),"timestamp_ms","$ts","nonce",q(nonce),"sig",q(sig)])
+    current(s)?
+    write_frame(1,auth)?
+    ch.last=ts
+    ch.sent=ts
+    ch.connecting=true
+}
+
+// Returns zero for a partial frame, otherwise the end offset. Reject
+// extensions, unexpected continuation/control frames and overlong sizes.
+priv fn frame_end(bytes:std.bytes.Bytes,mut first:u64) -> u64 fails { BridgeFault } {
+    if bytes.len()<2 {return 0}
+    let a=bytes.byte(0)
+    let b=bytes.byte(1)
+    ensure(a%128<=10 && b<128,"invalid_socket_flags")?
+    let n=b.to_u64()
+    first=2
+    if b>=126 {
+        first=if b==126 {4} else {10}
+        if bytes.len()<first {return 0}
+        n=0
+        for i in 2..first {
+            n=n*256+bytes.byte(i).to_u64()
+            ensure(n<=2097152,"socket_frame_too_large")?
+        }
+        ensure(n>=126 && (b==126 || n>=65536),"invalid_socket_length")?
+    }
+    if a%128>=8 {ensure(a>=128 && n<=125,"invalid_control_frame")?}
+    if bytes.len()<first+n {return 0}
+    first+n
+}
+
+priv fn socket_text(mut ch:Channel,timeout:u32,host:bool=false) -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let first:u64=0
+    let end=frame_end(ch.input,mut first)?
+    if end==0 {
+        if !stream_get(mut ch.input,timeout)? {return ""}
+        end=frame_end(ch.input,mut first)?
+        if end==0 {return ""}
+    }
+    let a=ch.input.byte(0)
+    let op=a%128
+    let done=a>=128
+    if !host || (op==10 && ch.up) {ch.last=now()}
+    if host {ensure(ch.partial.len()+end-first<=2048,"host_wake_unauthorized_or_invalid")?}
+    if op==8 {
+        if end>=first+2 {
+            ch.code=ch.input.byte(first).to_u32()*256+ch.input.byte(first+1).to_u32()
+            ch.reason=std.text.from_utf8_slice(ch.input.view_range(first+2,end)) ?? ""
+        }
+        fail .Issue {why:"socket_closed"}
+    }
+    if op==9 {write_frame(10,ch.input.view_range(first,end))?}
+    if op>=8 {ch.input.consume(end);return ""}
+    ensure((op==0 && ch.fragment) || (op==1 && !ch.fragment),"invalid_socket_continuation")?
+    ensure(ch.partial.len()+end-first<=2097152,"socket_frame_too_large")?
+    ch.partial.push_bytes(ch.input.view_range(first,end))
+    ch.input.consume(end)
+    ch.fragment=!done
+    if !done {return ""}
+    let text=ch.partial.to_str() ?? fail .Issue {why:"invalid_socket_payload"}
+    ch.partial.clear()
+    text
+}
+
+priv fn socket_step(s:Session,mut ch:Channel,timeout:u32) -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let at=now()
+    if !ch.up && !ch.connecting {
+        if at<ch.next {
+            if timeout>0 {std.time.sleep(std.time.millis(timeout.to_i64()))}
+            return ""
+        }
+        connect_socket(s,mut ch)?
+        return ""
+    }
+    if at>=ch.check {
+        current(s)?
+        ch.check=at+2000
+    }
+    ensure(at<=ch.last+if ch.up {75000} else {8000},"socket_timed_out")?
+    if ch.up && at>ch.sent+25000 {
+        write_frame(9,"")?
+        ch.sent=at
+    }
+    let text=socket_text(mut ch,timeout)?
+    if text.is_empty() {return ""}
+    current(s)?
+    let event=aimp_socket_event(text,s.address,s.device,bit(ch.up))
+    ensure(event!=4 && event!=5,"invalid_inbox_frame")?
+    if event==1 {
+        ch.connecting=false
+        ch.up=true
+        ch.retry=0
+        ch.error=""
+        return text
+    }
+    if event==2 {
+        let replay=raw(text,"replay")=="true"
+        let msg=accept_inbound(s,raw(text,"envelope"),replay)?
+        current(s)?
+        write_frame(1,obj(["type",q("message.ack"),"id",raw(text,"id")]))?
+        if !msg.is_empty() {return obj(["type",q("inbound"),"msg",msg,"replay",js(replay)])}
+    }
+    if event==3 {group_push(s,text)?;return text}
+    ""
+}
+
+priv fn socket_read(s:Session,mut ch:Channel,timeout:u32) -> str needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    socket_step(s,mut ch,timeout) catch {
+        BridgeFault.Issue {why} => {
+            Platform.close()
+            Platform.disconnect()
+            ch.up=false
+            ch.connecting=false
+            ch.retry=aimp_socket_retry(ch.code,ch.reason,ch.retry)
+            ch.next=if ch.retry==0 {9223372036854775807} else {now()+ch.retry.to_u64()}
+            ch.error=why.clone()
+            ch.code=0
+            ch.reason=""
+            std.sys.Stdio.eprintln("[aimp-bridge] $why")
+            ""
+        }
+    }
+}
+
+priv fn listen_record(msg:str,replay:bool) needs {std.sys.Stdio} {
+    let entry=display_entry(msg)
+    print_line(patch(entry,["replay",js(replay),"body",raw(entry,"untrusted_peer_body")]))
+}
+
+priv fn listen(s:Session) -> u8 needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let ch=channel()
+    let pull:u64=0
+    loop {
+        let frame=socket_read(s,mut ch,500)
+        if j(frame,"type")=="inbound" {listen_record(raw(frame,"msg"),raw(frame,"replay")=="true")}
+        if !ch.up && !ch.connecting && now()>=pull {
+            current(s)?
+            let rows=sync_mail(s) ?? []
+            for row in rows {listen_record(row,true)}
+            pull=now()+15000
+        }
+        if ch.retry==0 && !ch.error.is_empty() {fail .Issue {why:ch.error.clone()}}
+    }
+}

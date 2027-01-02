@@ -1,14 +1,16 @@
-import { existsSync,readFileSync,watchFile,unwatchFile } from "node:fs";
+import {authorizedReceiver} from "./service-identity.ts";
+import {readPrivateText,privateRecord} from "./private-record.ts";
+import { existsSync,watchFile,unwatchFile } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { bloodReceipt, bloodTask, downgradeInboundMessage, isSameOwner, verifyRelayEnvelope,
+import { bloodNumber, bloodReal, waitLimits, bloodReceipt, bloodTask, downgradeInboundMessage, isSameOwner, verifyRelayEnvelope,
   type RelayEnvelope, type DeliveryStatus, type DowngradedInboundMessage } from "@aimp-relay/protocol";
 import type { AimpBridgeClient } from "./client.ts";
 import { formatInboxEntry } from "./inbox-format.ts";
-import { access, checkWait, NoAccess, trackingScope, type Scope } from "./reply-access.ts";
-import type { WaitRecord } from "./reply-store.ts";
+import { samePeer, access, checkWait, NoAccess, trackingScope, type Scope } from "./reply-access.ts";
+import { canMatch, type WaitRecord } from "./reply-store.ts";
 import type { DatabaseSync } from "node:sqlite";
-import { plainLetter, responseAct } from "./reply-wire.ts";
+import { plainLetter } from "./reply-wire.ts";
 import { readFailure } from "./task-failure.ts";
 
 export type WaitOptions = {
@@ -18,11 +20,15 @@ export type WaitOptions = {
 type Outcome = "not_waited" | "timeout" | "cancelled" | "stopped" | "matched";
 
 function matches(e: RelayEnvelope, r: WaitRecord) {
-  return e.from === r.peer && e.to === r.self && e.sender_key_id === r.pin &&
-    e.payload.reply_to === r.request && e.payload.thread_id === r.thread &&
-    responseAct(r.act,e.payload.act) && plainLetter(e,true) &&
-    Date.parse(e.sent_at) >= r.created - 60_000 &&
-    Date.parse(e.sent_at) < r.expires && !!e.id;
+  // Use the request index as a cheap prefilter. The guest checks every
+  // binding again, including the exact pin and half-open timestamp window.
+  if (e.payload?.reply_to !== r.request) return false;
+  const acts = ["chat", "inform", "propose", "deliver"];
+  return bloodNumber("match_reply", Number(e.from === r.peer), Number(e.to === r.self),
+    Number(e.sender_key_id === r.pin), Number(e.payload.reply_to === r.request),
+    Number(e.payload.thread_id === r.thread), acts.indexOf(r.act) + 1, acts.indexOf(e.payload.act) + 1,
+    Number(!!e.id), bloodReal(Date.parse(e.sent_at)), bloodReal(r.created), bloodReal(r.expires)) === 1 &&
+    plainLetter(e,true);
 }
 
 // The inbox writer still holds the device lock. A crash can leave an earlier
@@ -54,7 +60,9 @@ function view(r: WaitRecord, outcome: Outcome, reply?: ReturnType<typeof formatI
   };
 }
 
-async function resolveMatch(ctx: Scope, r: WaitRecord, signal: AbortSignal) {
+type Observer=Scope & {read:ReturnType<Scope["db"]["watch"]>};
+
+async function resolveMatch(ctx: Observer, r: WaitRecord, signal: AbortSignal) {
   const inbox = ctx.client.store.loadInbox();
   const item = inbox.find(({outer:e}) => matches(e,r) && (!r.match ||
     (e.id===r.match.envelope && e.sig===r.match.sig && e.payload_hash===r.match.hash)));
@@ -67,23 +75,24 @@ async function resolveMatch(ctx: Scope, r: WaitRecord, signal: AbortSignal) {
   if (!pin || pin.keyFingerprint !== r.pin) throw new NoAccess("reply_key_changed");
   // Rebuild the display copy from signed data. Do not trust cached body or trust labels.
   const received = Date.parse(item.receivedAt);
-  if (!Number.isFinite(received) || received < r.created || received > r.expires ||
+  if (!canMatch(r,1,received) ||
     !(await verifyRelayEnvelope(e,pin.publicKeyB64,{isRelayReplay:true,nowMs:received})).ok)
     throw Error("reply_record_invalid");
   if (r.state === "pending") {
     await access(ctx,r.peer,r.act==="propose",r,signal);
     signal.throwIfAborted();
     ctx.current();
-    const updated = ctx.db.read(r.wait, active => {
-      if (active.state !== "pending" || (active.match && active.match.sig !== e.sig)) return;
+    const updated = ctx.read(active => {
+      if (!canMatch(active,2,Date.now(),e.sig)) return;
       active.match = {sig:e.sig,hash:e.payload_hash,envelope:e.id!};
       active.state = "replied";
       active.failure = readFailure(e.payload.id,e.payload.body);
     });
-    if (updated.state !== "replied" || updated.match?.sig !== e.sig) return;
+    if (!canMatch(updated,3,Date.now(),e.sig)) return;
     r = updated;
   }
   ctx.current();
+  if(!samePeer(ctx,r.peer,r.pin,pin.publicKeyB64))throw new NoAccess("reply_key_changed");
   const verified = downgradeInboundMessage(e,{
     recipientAddress:r.self,signatureVerified:true,keyPinned:true,
     isFriend:!isSameOwner(r.self,r.peer),receivedAt:item.receivedAt,
@@ -101,8 +110,9 @@ async function catchUp(ctx: Scope,signal:AbortSignal) {
     const {messages} = await ctx.client.getPendingMessages(undefined,ctx.relay,{signal,checkEnrollment:ctx.check});
     const ids:string[]=[];
     for (const {id,status,envelope:e} of messages) {
-      if (e.id !== id || e.to !== ctx.self || !["waiting","delivered"].includes(status) ||
-          !e.payload?.reply_to || !plainLetter(e,true)) continue;
+      if (!e?.payload?.reply_to || typeof status!=="string" ||
+          !bloodNumber("wait_inbox",Number(e.id===id),Number(e.to===ctx.self),status.slice(0,32),
+            Number(plainLetter(e,true)))) continue;
       const r=ctx.db.byRequest(e.payload.reply_to);
       if (!r || !matches(e,r)) continue;
       signal.throwIfAborted();
@@ -117,21 +127,22 @@ async function catchUp(ctx: Scope,signal:AbortSignal) {
   return work;
 }
 
-const receiptStates = ["waiting","delivered","expired","held_for_review"];
+const receiptCode=(status:unknown)=>bloodNumber("receipt_code",typeof status==="string"?status.slice(0,32):"");
 export function deliveryStatus(status: string): status is DeliveryStatus {
-  return receiptStates.includes(status);
+  return receiptCode(status)!==0;
 }
 
-async function receipt(ctx: Scope, r: WaitRecord, signal:AbortSignal) {
+async function receipt(ctx: Observer, r: WaitRecord, signal:AbortSignal) {
   if (!r.id || r.delivery === "delivered" || r.delivery === "expired") return r.delivery;
   const receipt = await ctx.client.getMessageStatus(r.id,r.peer,ctx.relay,signal,ctx.check);
-  if (receipt.id !== r.id || receipt.sender_address !== r.self ||
-      ("recipient" in receipt && receipt.recipient!==r.peer) || !deliveryStatus(receipt.status))
+  if (!bloodNumber("receipt_binding", Number(receipt.id === r.id), Number(receipt.sender_address === r.self),
+      Number("recipient" in receipt), Number("recipient" in receipt && receipt.recipient === r.peer),
+      receiptCode(receipt.status)))
     throw Error("receipt_mismatch");
   ctx.current();
-  return ctx.db.read(r.wait, active => {
-    const transition = bloodReceipt(receiptStates.indexOf(active.delivery ?? "") + 1,
-      receiptStates.indexOf(receipt.status) + 1, Number(active.state === "pending"), Number(!!active.match));
+  return ctx.read(active => {
+    const transition = bloodReceipt(receiptCode(active.delivery),
+      receiptCode(receipt.status), Number(active.state === "pending"), Number(!!active.match));
     if (transition === 0) return;
     active.observed=Date.now();
     active.delivery=receipt.status;
@@ -142,40 +153,40 @@ async function receipt(ctx: Scope, r: WaitRecord, signal:AbortSignal) {
 // The receiver can send a signed answer before its ACK reaches the Relay.
 // Only a waiting receipt after a match warrants retries. A reply timeout
 // still needs one fresh observation, since the peer may have ACKed silently.
-async function finalReceipt(ctx:Scope,id:string,outcome:"matched"|"stopped",cancel?:AbortSignal) {
-  let row=ctx.db.read(id);
-  if(!row.id || row.delivery==="delivered" || row.delivery==="expired")return;
-  const matched=outcome==="matched";
-  if(!matched && row.state!=="pending" && !(row.state==="closed" && row.reason==="expired"))return;
+async function finalReceipt(ctx:Observer,outcome:"matched"|"stopped",cancel?:AbortSignal) {
+  let row=ctx.read();
+  const plan=bloodNumber("check_receipt",Number(!!row.id),row.delivery ?? "",
+    Number(outcome==="matched"),row.state,row.reason ?? "");
+  if(!plan)return;
   // A silent ACK needs the same network allowance as a matched response.
   // One bounded GET on timeout, never another POST or another inbox scan.
-  const limit=AbortSignal.timeout(2500);
+  const limit=AbortSignal.timeout(waitLimits.receipt);
   const signal=cancel?AbortSignal.any([cancel,limit]):limit;
   try {
     signal.throwIfAborted();
     let status=await receipt(ctx,row,signal);
-    if(!matched)return;
-    for(const pause of [200,500,1000]){
-      if(status!=="waiting")return;
+    for(let attempt=0;;attempt++){
+      const pause=bloodNumber("receipt_pause",plan,status ?? "",attempt);
+      if(!pause) return plan===2 && status==="waiting" ? "receipt_pending" : undefined;
       await delay(pause,undefined,{signal});
       ctx.current();
-      row=ctx.db.read(id);
+      row=ctx.read();
       if(row.delivery!=="waiting")return;
       status=await receipt(ctx,row,signal);
     }
-    if(status==="waiting")return "receipt_pending";
   }catch{
     // Never manufacture delivery from a reply or lose the verified result
     // when a receipt is unavailable. A later observation may reconcile it.
-    const delivery=ctx.db.read(id).delivery;
+    const delivery=ctx.read().delivery;
     if(delivery!=="delivered" && delivery!=="expired")return "receipt_unavailable";
   }
 }
 
 function hasService(ctx:Scope){
   try {
-    const policy=JSON.parse(readFileSync(join(ctx.db.dir,"service.json"),"utf8"));
-    return !policy.disabled && policy.address===ctx.self && Date.parse(policy.until)>Date.now();
+    const policy=privateRecord<import("./service.ts").ServicePolicy>(readPrivateText(join(ctx.db.dir,"service.json"),"invalid_service_policy"));
+    return bloodNumber("wait_receiver",0,Number(!policy.disabled),Number(policy.address===ctx.self && authorizedReceiver(ctx.client,policy)),
+      bloodReal(Date.now()),bloodReal(Date.parse(policy.until)))===1;
   } catch { return false; }
 }
 
@@ -213,59 +224,66 @@ export async function reconcileMatch(client:AimpBridgeClient) {
 export async function readReply(client: AimpBridgeClient, id: string, opts: WaitOptions = {}) {
   checkWait(id);
   const timeout=opts.timeoutMs ?? 0;
-  if (!Number.isSafeInteger(timeout) || timeout<0 || timeout>600_000) throw Error("invalid_wait_timeout");
-  const ctx=trackingScope(client,opts.relayUrl);
+  if (!Number.isSafeInteger(timeout) || timeout<0 || timeout>waitLimits.maximum) throw Error("invalid_wait_timeout");
+  const owner=trackingScope(client,opts.relayUrl);
+  const read=owner.db.watch(id);
+  const ctx:Observer={...owner,read:change=>{owner.current();return read(change);}};
   const limit=new AbortController();
   // Even a one-shot reconciliation should not hang on an offline directory.
-  const timer=setTimeout(()=>limit.abort(),timeout || 5000);
+  const timer=setTimeout(()=>limit.abort(),timeout || waitLimits.readOnce);
   const signal=opts.signal?AbortSignal.any([opts.signal,limit.signal]):limit.signal;
   const changes=observe(join(ctx.db.dir,"reply-index.sqlite"),signal,timeout>0);
   const activeReceiver=opts.connected||hasService(ctx);
   let issue:string|undefined,pullAt=0,first=true,nextScan=0;
+  const planFor=(r:WaitRecord)=>bloodNumber("wait_plan",r.state,r.reason??"",r.delivery??"",Number(first),
+    Number(!!opts.initial),Number(!!r.match),Number(activeReceiver),Number(timeout>0),
+    bloodReal(nextScan),bloodReal(pullAt),bloodReal(Date.now()));
   const finishWait=async(outcome: "stopped" | "timeout" | "not_waited" = timeout ? "timeout" : "not_waited")=>{
     if(outcome!=="not_waited" && !opts.signal?.aborted){
-      const problem=await finalReceipt(ctx,id,"stopped",opts.signal);
+      const problem=await finalReceipt(ctx,"stopped",opts.signal);
       ctx.current();
       if(!issue || issue==="receipt_unavailable")issue=problem;
     }
-    return view(ctx.db.read(id),opts.signal?.aborted?"cancelled":outcome,
+    return view(ctx.read(),opts.signal?.aborted?"cancelled":outcome,
       undefined,issue??(outcome==="not_waited"?"reconciliation_pending":undefined));
   };
   try {
     for (;;) {
       ctx.current();
-      let r=ctx.db.read(id);
+      let r=ctx.read();
       if(signal.aborted)return finishWait();
       // Local expiry closes the reply window, not the sender's receipt.
-      if(r.state==="closed" && r.reason==="expired")return finishWait("stopped");
-      if(r.state==="closed" || r.state==="blocked")return view(r,"stopped");
-      if(first&&!opts.initial&&!r.match&&r.delivery!=="delivered"){
+      let plan=planFor(r);
+      if(plan&1)return finishWait("stopped");
+      if(plan&2)return view(r,"stopped");
+      if(plan&4){
         await receipt(ctx,r,signal).catch(()=>{issue="receipt_unavailable";});
         if(signal.aborted)return finishWait();
-        r=ctx.db.read(id);
-        if(r.state==="closed"||r.state==="blocked")return view(r,"stopped");
+        r=ctx.read();
+        plan=planFor(r);
+        if(plan&3)return view(r,"stopped");
       }
-      if(r.match||Date.now()>=nextScan){
-        nextScan=Date.now()+4000;
+      if(plan&8){
+        nextScan=Date.now()+waitLimits.scan;
         try{
           const answer=await resolveMatch(ctx,r,signal);
           if(opts.signal?.aborted || (!answer && signal.aborted))return finishWait();
           if(answer){
             // A crash between inbox fsync and index commit left an unacknowledged
             // copy. Reconcile the verified original, never issue an ACK by ID alone.
-            if(!activeReceiver&&!r.match){
+            if(plan&32){
               try{await catchUp(ctx,signal);}catch{/* The next receiver scan can repair the ACK. */}
             }
-            const problem=await finalReceipt(ctx,id,"matched",opts.signal);
+            const problem=await finalReceipt(ctx,"matched",opts.signal);
             ctx.current();
             if(opts.signal?.aborted)return finishWait();
-            return view(ctx.db.read(id),"matched",answer,problem);
+            return view(ctx.read(),"matched",answer,problem);
           }
-          if(first&&!opts.initial&&r.state==="pending")await access(ctx,r.peer,r.act==="propose",r,signal);
+          if(plan&16)await access(ctx,r.peer,r.act==="propose",r,signal);
         }catch(e){
           if(signal.aborted)return finishWait();
           if(e instanceof NoAccess){
-            const blocked=ctx.db.read(id,row=>{
+            const blocked=ctx.read(row=>{
               if(row.state==="pending"){row.state="blocked";row.reason=e.message;}
             });
             return view(blocked,"stopped",undefined,e.message);
@@ -274,8 +292,8 @@ export async function readReply(client: AimpBridgeClient, id: string, opts: Wait
           issue="reply_verification_pending";
         }
       }
-      if(!activeReceiver&&(!opts.initial||timeout)&&!r.match&&Date.now()>=pullAt){
-        pullAt=Date.now()+4000;
+      if(planFor(r)&64){
+        pullAt=Date.now()+waitLimits.scan;
         try{
           await catchUp(ctx,signal);
           if(issue==="receiver_unavailable")issue=undefined;
@@ -284,11 +302,11 @@ export async function readReply(client: AimpBridgeClient, id: string, opts: Wait
           if(!signal.aborted)issue="receiver_unavailable";
         }
         if(signal.aborted)return finishWait();
-        if(ctx.db.read(id).match){first=false;continue;}
+        if(ctx.read().match){first=false;continue;}
       }
-      if(!timeout)return view(ctx.db.read(id),"not_waited",undefined,issue);
+      if(!(plan&128))return view(ctx.read(),"not_waited",undefined,issue);
       first=false;
-      await changes.next(2000);
+      await changes.next(waitLimits.notify);
     }
   } finally {
     clearTimeout(timer);

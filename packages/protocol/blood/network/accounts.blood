@@ -1,0 +1,249 @@
+namespace aimp
+
+// The host compares secrets and validates cryptographic evidence. The guest
+// never receives a session cookie, an owner token or a private key.
+// Scope 0 owner or browser, 1 also permits devices, 2 browser only.
+// An unsupported explicit header (owner=2) cannot be treated as absent.
+// A browser-only action must not act on an ambient account after /auth/me
+// selected an explicit owner. Secret material stays in the host.
+// 0 device on an owner route, 1 session, 2 owner token, 3 device, 4 invalid.
+@export("aimp_credentials") pub fn aimp_credentials(scope: u32, owner: u32, session: u32, device: u32, signature: u32) -> u32 {
+    if scope > 2 || owner > 2 || session > 1 || device > 1 || signature > 1 { return 4 }
+    if scope == 1 && owner == 0 && (session == 0 || device == 1) { return 3 }
+    if device != 0 || signature != 0 { return 0 }
+    if owner == 2 || (scope == 2 && owner != 0) { return 4 }
+    if owner == 1 { return 2 }
+    1
+}
+
+// Bits: live, compare verified mailbox, require CSRF. A session remains
+// valid through the original inclusive millisecond boundary.
+@export("aimp_session") pub fn aimp_session(method: [u8], mail: u32, csrf: u32, expires: u64, now: u64) -> u32 {
+    if now > expires || mail > 1 || csrf > 1 { return 0 }
+    let verb = std.text.from_utf8_slice(method) ?? return 0
+    let result = 1+mail*2
+    if csrf == 1 && verb != "GET" && verb != "HEAD" && verb != "OPTIONS" { result += 4 }
+    result
+}
+
+// Storage must verify the exact current device key after this first frame.
+@export("aimp_socket_frame") pub fn aimp_socket_frame(now: f64, connected: f64, sent: f64, auth: u32, address: u32, device: u32, nonce: u32, signature: u32) -> u32 {
+    if !(connected >= 0.0 && now >= connected && now-connected <= 10000.0) { return 2 }
+    if auth != 1 { return 3 }
+    if address != 1 || device != 1 || nonce != 1 || signature != 1 { return 4 }
+    if socket_ttl(sent,now) == 0 { return 5 }
+    1
+}
+
+@export("aimp_mail_address") pub fn aimp_mail_address(input: [u8]) -> u32 {
+    let value = std.text.from_utf8_slice(input) ?? return 0
+    decide_mail_address(value)
+}
+
+priv fn decide_mail_address(value: str) -> u32 {
+    if value.is_empty() || utf16_size(value) > 254 { return 0 }
+    let left = true
+    let count: u32 = 0
+    let separator = false
+    for c in value.chars() {
+        if js_space(c) || c < 32 || c == 127 || c == 60 || c == 62 || c == 44 || c == 59 ||
+            c == 58 || c == 34 || c == 92 || c == 40 || c == 41 || c == 91 || c == 93 { return 0 }
+        if c == 64 {
+            if !left || count == 0 { return 0 }
+            left = false
+            count = 0
+        } else if !left && !separator && c == 46 && count > 0 {
+            separator = true
+            count = 0
+        } else if c > 0xffff { count += 2 }
+        else { count += 1 }
+    }
+    if separator && count >= 2 { return 1 }
+    0
+}
+
+// Context 0 is the email sign-in page. Context 1 is a stricter no-query,
+// same-origin, existing-account confirmation. Never mix their credentials.
+@export("aimp_mail_context") pub fn aimp_mail_context(kind: u32, media: [u8], origin: u32, credentials: u32, query: u32, same_site: u32) -> u32 {
+    if origin != 1 { return 0 }
+    let mime = std.text.ascii_lower_str(std.text.from_utf8_slice(media) ?? return 0)
+    if !mime.starts_with("application/json") { return 0 }
+    if mime.len() != 16 {
+        let semi = std.bytes.find_byte(mime,16,mime.len(),59)
+        if semi == mime.len() { return 0 }
+        for c in mime[16..semi].chars() { if !js_space(c) { return 0 } }
+    }
+    if kind == 0 && credentials == 0 { return 1 }
+    if kind == 1 && query == 0 && same_site == 1 { return 1 }
+    0
+}
+
+priv fn mail_token(value: str) -> bool {
+    let first = form_size(2)
+    let end = first+1+form_size(3)
+    value.len() == end && value.byte(first) == 46 && lower_hex(value[0..first]) && lower_hex(value[first+1..end])
+}
+
+@export("aimp_mail_proof") pub fn aimp_mail_proof(kind: u32, first: [u8], second: [u8], fields: u32) -> u32 {
+    let a = std.text.from_utf8_slice(first) ?? return 0
+    let b = std.text.from_utf8_slice(second) ?? return 0
+    if kind == 0 {
+        if a.len() != form_size(2) || !lower_hex(a) || b.len() != form_size(4) { return 0 }
+        for i in 0..b.len() { if !form_byte(6,b.byte(i).to_u32()) { return 0 } }
+        return 1
+    }
+    if kind == 1 && a.len() == 48 && lower_hex(a) { return 1 }
+    if kind != 2 || fields != 2 || !mail_token(b) { return 0 }
+    if a == "preview" { return 1 }
+    if a == "confirm" { return 2 }
+    0
+}
+
+@export("aimp_device_claim") pub fn aimp_device_claim(pending: u32, expires: u64, now: u64, fingerprint: u32, owner: u32, agent: [u8]) -> u32 {
+    if pending != 1 { return 2 }
+    if now > expires { return 3 }
+    if fingerprint != 1 { return 4 }
+    if owner != 1 { return 5 }
+    if wire_label(agent,1,0) != 1 { return 6 }
+    1
+}
+
+@export("aimp_delete_agent") pub fn aimp_delete_agent(expected: [u8], input: [u8]) -> u32 {
+    let address = std.text.from_utf8_slice(expected) ?? return 0
+    let doc = strict(input) ?? return 0
+    let data = doc.root()
+    if address.is_empty() || field(data,"address") != address { return 0 }
+    let ids = data.get("device_ids") ?? return 0
+    if !ids.is_array() { return 0 }
+    let seen = Set.new<str>()
+    let values = ids.elems()
+    let found = false
+    loop {
+        let .Some(row) = values.next(ids) else { break }
+        let id = row.as_str() ?? return 0
+        if !enrolled_device(id) || !seen.insert(id.clone()) { return 0 }
+        found = true
+    }
+    if found { return 1 }
+    0
+}
+
+// Registration reserves product and route names in addition to protocol names.
+// Do not retroactively reject an address already valid on the network.
+@export("aimp_registration") pub fn aimp_registration(input: [u8]) -> u32 {
+    let name = std.text.from_utf8_slice(input) ?? return 0
+    if !label(name,false) { return 0 }
+    if reserved(name) { return 2 }
+    for item in "aimp,kteam,xiaok,root,official,mail,noreply,help,billing,status,docs,auth,login,signup,register,contacts,invite,link,well-known".split(",") {
+        if name == item { return 2 }
+    }
+    1
+}
+
+// The account shown by /auth/me must use the same authority as its actions.
+// An explicit credential never falls back to a different browser session.
+@export("aimp_profile_source") pub fn aimp_profile_source(mode: u32, explicit: u32) -> u32 {
+    if mode == 1 && explicit == 0 { return 1 }
+    if mode == 2 && explicit == 1 { return 2 }
+    0
+}
+
+// An optional expectation can only narrow a verified principal. It is not
+// an authentication factor and contains no cookie, token or CSRF material.
+@export("aimp_account_match") pub fn aimp_account_match(expected: u32, same: u32) -> u32 {
+    if expected == 0 || expected == 1 && same == 1 { return 1 }
+    0
+}
+
+// The host supplies comparisons and database observations, never a cookie,
+// provider secret, mailbox, CSRF token or session identifier. A provider
+// account may acquire a handle in another tab between login and signup.
+@export("aimp_session_principal") pub fn aimp_session_principal(provider: [u8], attached: u32, same: u32, csrf: u32, expected: u32) -> u32 {
+    let kind = std.text.from_utf8_slice(provider) ?? return 401
+    if kind == "github" {
+        if same != 1 { return 409 }
+    } else {
+        if kind != "email_otp" && kind != "owner_token" { return 401 }
+        if attached != 1 || same != 1 { return 401 }
+    }
+    if csrf != 1 { return 403 }
+    if expected != 1 { return 409 }
+    200
+}
+
+// These routes allow a guest only when there was no explicit attempt to act
+// within a session. A changed account must never become an anonymous signup
+// or trigger an unrelated Set-Cookie on logout.
+@export("aimp_session_action") pub fn aimp_session_action(action: [u8], status: u32, bound: u32, ambiguous: u32, mixed: u32) -> u32 {
+    let op = std.text.from_utf8_slice(action) ?? return 401
+    if op != "signup.code" && op != "signup.register" && op != "auth.logout" { return 401 }
+    if mixed != 0 { return 403 }
+    if ambiguous != 0 { return 401 }
+    if status == 200 { return 1 }
+    if status == 409 || status == 403 { return status }
+    if status == 401 && bound == 0 { return 2 }
+    401
+}
+
+// One winning handle, one matching identity and precisely the requested
+// session effect. No owner token may leave the host until all three agree.
+@export("aimp_registration_applied") pub fn aimp_registration_applied(plan: u32, handle: u32, principal: u32, session: u32) -> u32 {
+    if handle != 1 || principal != 1 { return 0 }
+    if plan == 2 && session == 0 { return 1 }
+    if (plan == 1 || plan == 3) && session == 1 { return 1 }
+    0
+}
+
+// Device-level revocation is scoped by both owner and mailbox. The second
+// check uses the active count in the same D1 batch as the transition.
+// 0 not visible, 1 proceed, 2 close this receiver, 3 close and expire.
+@export("aimp_device_revoke") pub fn aimp_device_revoke(stage: u32, bound: u32, state: [u8], live: f64) -> u32 {
+    if bound != 1 { return 0 }
+    let status = std.text.from_utf8_slice(state) ?? return 0
+    if stage == 0 && (status == "active" || status == "revoked") { return 1 }
+    if stage != 1 || status != "revoked" { return 0 }
+    if live == 0.0 { return 3 }
+    if live >= 1.0 && live <= 9_007_199_254_740_991.0 && live.to_u64().to_f64() == live { return 2 }
+    0
+}
+
+// Device HTTP authentication is checked in three stages: before lookup,
+// after reading the current device, then after host signature verification.
+// No authorization header, signature, token, nonce or key enters the guest.
+@export("aimp_device_auth") pub fn aimp_device_auth(stage: u32, complete: u32, stamp: f64, now: f64, status: [u8], verified: u32, replay: u32) -> u32 {
+    if stage == 0 {
+        if complete != 1 { return 2 }
+        if decide_http_current(stamp,now) != 1 || !(stamp > 0.0) || stamp.to_u64().to_f64() != stamp { return 3 }
+        return 1
+    }
+    if stage == 1 {
+        if complete != 1 { return 4 }
+        if (std.text.from_utf8_slice(status) ?? return 5) != "active" { return 5 }
+        return 1
+    }
+    if stage == 2 {
+        if verified != 1 { return 6 }
+        if replay != 0 { return 7 }
+        if decide_http_current(stamp,now) != 1 { return 3 }
+        return 1
+    }
+    0
+}
+
+priv fn enrolled_device(id: str) -> bool {
+    id.len() == 4+form_size(10) && id.starts_with("dev_") && lower_hex(id[4..])
+}
+
+priv fn removal_status() -> str { "deleted" }
+
+// Do not confirm a partial or stale mailbox transition. The host performs
+// D1 and Durable Object operations. The guest owns the exact public receipt.
+@export("aimp_agent_deleted") pub fn aimp_agent_deleted(raw: [u8], expected: u32, count: u32, closed: u32, purged: u32, mut dst: [u8]) -> u32 {
+    let address = std.text.from_utf8_slice(raw) ?? return 0
+    if address.is_empty() || count == 0 || count != expected || purged != 1 { return 0 }
+    let subject = json_fragment(address)
+    let state = removal_status()
+    let out = "{\"status\":\"$state\",\"address\":\"$subject\",\"revoked_devices\":$count,"
+    out.push("\"closed_ws_sessions\":$closed,\"queue_purged\":true}")
+    emit_text(out,mut dst)
+}

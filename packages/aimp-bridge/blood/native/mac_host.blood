@@ -1,0 +1,170 @@
+namespace aimp
+
+// Narrow platform adapter for an existing, signed macOS application.
+// A driver session belongs to only one invocation. No title or user text is
+// recorded. Neither opening a new app nor navigating to another chat is allowed.
+priv const DRIVER_PATH:str="/Applications/CuaDriver.app/Contents/MacOS/cua-driver"
+priv const NO_SLOT:u64=9007199254740991
+
+@derive(Copy) priv struct Rect { x:f64, y:f64, w:f64, h:f64 }
+priv struct Ax {
+    role:str, label:str, value:str, hint:str, text:str, token:str, enabled:bool, selected:bool,
+    number:u64, parent:u64, valid:bool, plain:bool, box:Rect
+}
+priv struct Window {
+    app:str, name:str, bundle:str, binary:str, identity:str, team:str, session_id:str, target:str
+}
+priv struct AxFrame {
+    head:str,
+    rows:Vec<Ax>
+}
+
+priv fn real_field(data:str,key:str,fallback:f64=0.0) -> f64 {
+    let doc=std.json.Doc.parse(data) ?? return fallback
+    let node=doc.root().get(key) ?? return fallback
+    node.as_f64() ?? fallback
+}
+
+priv fn rect_of(row:str) -> Rect {
+    let f=raw(row,"frame")
+    Rect {x:real_field(f,"x",-1000000.0),y:real_field(f,"y",-1000000.0),w:real_field(f,"w",-1.0),h:real_field(f,"h",-1.0)}
+}
+
+priv fn ax_parse(data:str) -> Ax {
+    let label=j(data,"label")
+    let value=j(data,"value")
+    let slot=num(data,"element_index",NO_SLOT)
+    let parent=num(data,"parent_index",NO_SLOT)
+    let plain=!has(data,"value") || raw(data,"value")=="null" || raw(data,"value").starts_with("\"")
+    let valid=data.starts_with("{") && (!has(data,"element_index") || slot<65535) && (!has(data,"parent_index") || parent<65535)
+    Ax {role:j(data,"role"),label:label.clone(),value:value.clone(),hint:j(data,"placeholder"),
+        text:if !has(data,"value") || raw(data,"value")=="null" {label} else {value},
+        token:j(data,"element_token"),enabled:raw(data,"enabled")=="true",selected:raw(data,"selected")=="true",
+        number:slot,parent,valid,plain,box:rect_of(data)}
+}
+
+priv fn ax_frame(data:str) -> AxFrame fails { BridgeFault } {
+    let elements=raw(data,"elements")
+    ensure(elements.starts_with("["),"host_window_unavailable")?
+    let rows:Vec<Ax>=[]
+    for row in items(elements) {
+        ensure(rows.len()<6000,"host_window_unavailable")?
+        rows.push(ax_parse(row))
+    }
+    let head=patch(data,["elements","","screenshot","","screenshot_base64","","image","","screenshot_data",""])
+    AxFrame {head,rows}
+}
+
+priv fn mac_command(path:str,args:Vec<str>,time:u64=10000) -> str needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    ensure(TARGET.starts_with("macos") && std.path.is_abs(path),"host_macos_required")?
+    let cmd=std.sys.command(path)
+    cmd.args=args.clone()
+    cmd.timeout_ns=time*1000000
+    cmd.env=.Some(["HOME=${home_dir()}","USER=${env("USER")}","TMPDIR=${env("TMPDIR")}","LC_ALL=en_US.UTF-8",
+        "PATH=/usr/bin:/bin","TAILSCALE_BE_CLI=1"])
+    let res=std.sys.run_bytes(cmd,8388608) ?? fail .Issue {why:"host_tool_unavailable"}
+    ensure(!res.timed_out && !res.truncated,"host_tool_unavailable")?
+    let text=std.text.from_utf8_slice(res.stdout) ?? fail .Issue {why:"host_tool_unavailable"}
+    if res.status!=(.Code {code:0}) {
+        if path==DRIVER_PATH && text.len()<=4096 && j(text,"code")=="screen_locked" {fail .Issue {why:"host_screen_locked"}}
+        fail .Issue {why:"host_tool_unavailable"}
+    }
+    text
+}
+
+priv fn signed_app(bundle:str,identity:str,team:str) needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    let requirement="-R=identifier \"$identity\" and anchor apple generic and certificate leaf[subject.OU] = \"$team\""
+    let _=mac_command("/usr/bin/codesign",["--verify","--strict",requirement,bundle.clone()],20000)?
+}
+
+priv fn host_application(app:str) -> Window needs { Platform, std.sys.Env, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    ensure(TARGET.starts_with("macos"),"host_macos_required")?
+    let spec:Vec<str>=if app=="workbuddy" {["WorkBuddy","com.tencent.workbuddy.mac","FN2V63AD2J","Electron"]}
+        else if app=="grokbot" {["Grok Bot","com.anysphere.sand","DCNK4UB866","Grok Bot"]}
+        else if app=="lingeebuild" {["金蝶灵基","com.Kingdee.lingee","8M8Y7973D3","金蝶灵基"]}
+        else if app=="muse" {["Muse","com.meta.endo","V9WTTPBFK9","Muse"]}
+        else {fail .Issue {why:"desktop_unknown_app"}}
+    let bundle="/Applications/${spec[0]}.app"
+    let binary="$bundle/Contents/MacOS/${spec[3]}"
+    signed_app("/Applications/CuaDriver.app","com.trycua.driver","YCK386LBJ7")?
+    let host=Window {app:app.clone(),name:spec[0].clone(),bundle,binary,identity:spec[1].clone(),team:spec[2].clone(),
+        session_id:"aimp-host-${random_hex(6)?}",target:""}
+    host
+}
+
+priv fn driver_call(host:Window,action:str,args:str) -> str needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    let input=patch(args,["session",q(host.session_id)])
+    let text=mac_command(DRIVER_PATH,["call",action.clone(),input],if action=="end_session" {2000} else {15000})?
+    let data=checked_json(text,"host_tool_unavailable")?
+    or_text(raw(data,"structuredContent"),or_text(raw(data,"structured_content"),data))
+}
+
+priv fn driver_end(host:Window) needs { Platform, std.sys.Env, std.sys.Process } {
+    let _=driver_call(host,"end_session","{}") ?? ""
+}
+
+priv fn window_check(mut host:Window) needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    let list=driver_call(host,"list_windows",obj(["app",q(host.identity)]))?
+    let eligible:Vec<str>=[]
+    for w in items(raw(list,"windows")) {
+        if j(w,"app_name")==host.name && j(w,"title")==host.name && raw(w,"layer")=="0" && raw(w,"is_on_screen")=="true" {
+            eligible.push(w.clone())
+        }
+    }
+    ensure(eligible.len()==1,"host_window_unavailable")?
+    let win=eligible[0]
+    let pid=num(win,"pid")
+    let ident=num(win,"window_id")
+    ensure(pid>0 && pid<2147483648 && ident>0 && ident<NO_SLOT,"host_wrong_application")?
+    let executable=js_trim(mac_command("/bin/ps",["-p","$pid","-o","comm="])?)
+    let target=obj(["pid","$pid","window_id","$ident"])
+    if host.target.is_empty() {
+        if host.app=="workbuddy" && executable==join_path(home_dir(),"Applications/WorkBuddy.app/Contents/MacOS/Electron") {
+            host.bundle=join_path(home_dir(),"Applications/WorkBuddy.app")
+            host.binary=executable.clone()
+        }
+        ensure(host.binary==executable,"host_wrong_application")?
+        signed_app(host.bundle,host.identity,host.team)?
+        host.target=target.clone()
+    }
+    ensure(host.target==target && executable==host.binary,"host_window_changed")?
+}
+
+priv fn monitor_options(measure:bool) -> str {
+    obj(["tree_format",q("elements"),"max_elements","6000","include_screenshot",js(measure),"since","null"])
+}
+
+priv fn host_capture(host:Window,measure:bool=false) -> AxFrame needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    let data=driver_call(host,"get_window_state",merge_json(host.target,monitor_options(measure)))?
+    ax_frame(data)?
+}
+
+priv fn host_gesture(host:Window,steps:Vec<str>,foreground:bool=false) -> AxFrame needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    let opts=patch(host.target,["delivery_mode",q(if foreground {"foreground"} else {"background"}),"foreground_fallback","false",
+        "steps",arr(steps),"observe",monitor_options(false)])
+    let batch=driver_call(host,"run_steps",opts)?
+    if raw(batch,"ok")!="true" {
+        for action in items(raw(batch,"steps")) {if j(action,"code")=="target_focus_unconfirmed" {fail .Issue {why:"host_focus_unconfirmed"}}}
+        fail .Issue {why:"host_action_unconfirmed"}
+    }
+    let observation=raw(batch,"observation")
+    ensure(raw(observation,"ok")=="true","host_action_unconfirmed")?
+    ax_frame(raw(observation,"state"))?
+}
+
+priv fn console_idle(after:u64=0) -> bool needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let current=std.sys.Clock.now()
+    if after>current {return false}
+    let output=mac_command("/usr/sbin/ioreg",["-r","-c","IOHIDSystem","-d","1"],2000) ?? return false
+    let count:u32=0
+    let ns:u64=0
+    for row in output.split("\n") {
+        let line=js_trim(row)
+        if !line.starts_with("\"HIDIdleTime\"") {continue}
+        let parts=line.split("=")
+        if parts.len()!=2 || js_trim(parts[0])!="\"HIDIdleTime\"" {return false}
+        ns=std.num.parse_u64(js_trim(parts[1])) ?? return false
+        count+=1
+    }
+    aimp_host_console(count,ns.to_f64(),bit(after==0),(current-after).to_f64())==1
+}

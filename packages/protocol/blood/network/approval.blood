@@ -1,0 +1,76 @@
+namespace aimp
+
+// The actual TTY observation stays in the local host. A peer message can
+// never supply the authority to consume a local card.
+@export("aimp_approval_operator") pub fn aimp_approval_operator(tty: u32, confirmed: u32) -> u32 {
+    if tty != 1 { return 1 }
+    if confirmed != 1 { return 2 }
+    0
+}
+
+// Run first against the displayed snapshot, then against the row reloaded
+// under the writer lock. Only the second pass can authorize consumption.
+// 1 verify, 2 consume, 3 missing, 4 spent or ambiguous, 5 expired or invalid,
+// 6 stale confirmation, 7 invalid hash. Unknown states fail closed.
+@export("aimp_approval_use") pub fn aimp_approval_use(count: u32, status: [u8], unspent: u32, created: f64, expires: f64, now: f64, same: u32, phase: u32, verified: u32) -> u32 {
+    if count == 0 { return 3 }
+    let state = std.text.from_utf8_slice(status) ?? return 4
+    if count != 1 || state != "pending" || unspent != 1 { return 4 }
+    if !(created >= 0.0 && created <= now && now < expires && expires <= 8640000000000000.0 &&
+        now.to_u64().to_f64() == now) { return 5 }
+    if same != 1 { return 6 }
+    if phase == 0 && verified == 0 { return 1 }
+    if phase == 1 && verified == 1 { return 2 }
+    7
+}
+
+// The host describes the enumerable JS properties which JCS can sign.
+// Projections are limited to types, named enum literals and structural facts.
+// No task, target, constraints, artifact, currency or payload text is needed.
+@export("aimp_approval_schema") pub fn aimp_approval_schema(mut dst: [u8]) -> u32 {
+    let out = "{\"defaultSeconds\":300,\"confirmationDigits\":8,\"fields\":["
+    out.push("[\"schema_version\",\"type\",\"schema_version must be a non-empty string\"],")
+    out.push("[\"task_ref\",\"type\",\"task_ref must be a non-empty string\"],")
+    out.push("[\"action_type\",\"literal\",\"action_type must be one of read|write|execute|send|pay\"],")
+    out.push("[\"target\",\"strings\",\"target must be a non-empty array of non-empty strings\"],")
+    out.push("[\"amount\",\"budget\",\"amount must be \\\"none\\\" or { amount: string, currency: string }\"],")
+    out.push("[\"irreversibility\",\"literal\",\"irreversibility must be reversible|costly-reversible|irreversible\"],")
+    out.push("[\"artifacts\",\"type\",\"artifacts must be an array\"],")
+    out.push("[\"payload\",\"type\",\"payload must be an object\"],")
+    out.push("[\"constraints\",\"type\",\"constraints must be an object\"]],")
+    out.push("\"budget\":[\"amount\",\"currency\"],\"invalid\":\"approval_object must be a non-null object\"}")
+    emit_text(out,mut dst)
+}
+
+// 0 absent, 1 other, 2 empty string, 3 nonempty string, 4 array,
+// 5 nonempty string list, 6 object. Bits 0..8 represent invalid values,
+// bits 9..17 absent properties. Unknown states cannot authorize a card.
+@export("aimp_approval_shape") pub fn aimp_approval_shape(shape: [u8], action: [u8], amount: [u8], undo: [u8]) -> u32 {
+    if shape.len() != 11 { return 262143 }
+    let mask: u32 = 0
+    let missing: u32 = 0
+    for i in 0..9 {
+        if shape[i] == 0 { missing = missing | (1u32 << i.to_u32()) }
+    }
+    if shape[0] == 3 { mask += 1 }
+    if shape[1] == 3 { mask += 2 }
+    if shape[3] == 5 { mask += 8 }
+    let amt = std.text.from_utf8_slice(amount) ?? ""
+    if (shape[4] == 3 && amt == "none") ||
+        (shape[4] == 6 && (shape[9] == 2 || shape[9] == 3) && (shape[10] == 2 || shape[10] == 3)) { mask += 16 }
+    if shape[6] == 4 { mask += 64 }
+    if shape[7] == 6 { mask += 128 }
+    if shape[8] == 6 { mask += 256 }
+    let a = if shape[2] == 3 { std.text.from_utf8_slice(action) ?? "" } else { "" }
+    let u = if shape[5] == 3 { std.text.from_utf8_slice(undo) ?? "" } else { "" }
+    approval_mask(mask,a,u) | (missing << 9)
+}
+
+// A card needs a representable half-open millisecond interval. The host
+// supplies only time observations. Precision below 1 ms cannot be persisted.
+@export("aimp_approval_lifetime") pub fn aimp_approval_lifetime(now: f64, ttl: f64) -> u32 {
+    let last = 8640000000000000.0
+    if !(now >= 0.0 && now < last && ttl >= 1.0 && ttl <= last-now) { return 0 }
+    if now.to_u64().to_f64() != now || ttl.to_u64().to_f64() != ttl { return 0 }
+    1
+}

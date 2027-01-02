@@ -1,0 +1,54 @@
+namespace aimp
+
+// The host extracts a bounded candidate. Emit only a known public reason,
+// never the platform exception, WebSocket detail, address or user payload.
+priv fn public_validation(key: str) -> bool {
+    cli_in(key,"invalid_wait_timeout,invalid_wait_id,invalid_reply_reference,invalid_reply_parameters,invalid_task_failure,invalid_file_notice,invalid_send_parameters,invalid_group_selector") ||
+    cli_in(key,"invalid_act,invalid_attachments,cross_user_approval_forbidden,invalid_duplicate_request_id,invalid_request_id,invalid_address,invalid_recipient_address") ||
+    cli_in(key,"reply_unsupported,wait_conflict,mention_all_forbidden,mention_not_member,invalid_mentions,invalid_mention,group_text_only,use_desktop_task_id")
+}
+
+priv fn public_fault(key: str) -> bool {
+    cli_in(key,"enrollment_changed,invalid_enrollment,not_enrolled,no_device_key,invalid_local_record,invalid_group_profile,invalid_directory_snapshot,invalid_friend_snapshot") ||
+    cli_in(key,"invalid_group_list,invalid_group_delivery,invalid_group_page,invalid_group_response,group_purged_generation,stale_membership_generation,unknown_group_membership") ||
+    cli_in(key,"group_store_replaced,invalid_group_index,invalid_group_meta,invalid_group_proof,group_sequence_conflict,group_membership_version_mismatch,relay_key_unpinned") ||
+    cli_in(key,"receipt_verify_failed,receipt_envelope_hash_mismatch,envelope_verify_failed,roster_verify_failed,pins_json_fingerprint_conflict,key_fingerprint_conflict") ||
+    cli_in(key,"invalid_receipt,receipt_mismatch,invalid_pending_page,invalid_inbox_frame,inbox_envelope_mismatch,integrity_failed,inbox_recipient_mismatch,inbox_pin_changed") ||
+    cli_in(key,"reply_access_changed,reply_record_invalid,reply_record_missing,reply_tracking_unavailable,reply_unauthorized,reply_scope_changed,reply_peer_missing") ||
+    cli_in(key,"contact_directory_unavailable,unsupported_reply_index,invalid_reply_state,invalid_message_status,invalid_inbox_journal,socket_unavailable")
+}
+
+priv fn public_joint(key: str) -> bool {
+    cli_in(key,"invalid_joint_brief,invalid_joint_id,invalid_joint_material,invalid_joint_receipt,invalid_wait_seconds,joint_already_dispatched,joint_authorization_changed") ||
+    cli_in(key,"joint_brief_too_long_or_sensitive,joint_closed,joint_conflicting_results,joint_direct_evidence_mismatch,joint_evidence_unavailable,joint_expired") ||
+    cli_in(key,"joint_identity_or_scope_changed,joint_payload_invalid,unknown_joint_host,unsupported_joint_arguments,joint_requires_linked_l3_devices")
+}
+
+// First field identifies the JSON-RPC error family, the second is public.
+// A missing confirmation on a send must not encourage automatic retries.
+@export("aimp_mcp_diagnostic") pub fn aimp_mcp_diagnostic(stage: [u8], candidate: [u8], status: u32, mut dst: [u8]) -> u32 {
+    let op = std.text.from_utf8_slice(stage) ?? return 0
+    let key = std.text.from_utf8_slice(candidate) ?? return 0
+    if op == "subscriber" { return emit_text("0:subscriber_error",mut dst) }
+    if op == "joint" {
+        if public_joint(key) { return emit_text("1:$key",mut dst) }
+        return emit_text("1:joint_check_failed",mut dst)
+    }
+    if !cli_in(op,"inbox,send,contacts,status,socket,request") { return emit_text("0:bridge_unavailable",mut dst) }
+    if public_validation(key) && (op == "send" || op == "status") { return emit_text("1:$key",mut dst) }
+    if public_fault(key) || public_group_code(key) || decide_client_error(status,candidate) == 1 {
+        if status >= 400 && status < 600 { return emit_text("0:$key HTTP $status",mut dst) }
+        return emit_text("0:$key",mut dst)
+    }
+    if op == "socket" { return emit_text("0:socket_unavailable",mut dst) }
+    if op == "contacts" { return emit_text("0:contact_directory_unavailable",mut dst) }
+    if op == "inbox" { return emit_text("0:inbox_unavailable",mut dst) }
+    if op == "status" { return emit_text("0:status_unavailable",mut dst) }
+    if op == "send" {
+        if cli_in(key,"silent,global_budget,agent_send_rate,no_wake_grant,brake,purged") {
+            return emit_text("0:group_send_blocked:$key",mut dst)
+        }
+        return emit_text("0:send_unconfirmed_check_status_do_not_resend",mut dst)
+    }
+    emit_text("0:bridge_unavailable",mut dst)
+}

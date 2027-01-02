@@ -1,0 +1,156 @@
+namespace aimp
+
+priv fn x_next(r:Receiver,rule:str,grant:str,parent:u32,mut invalid:u64) -> str needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let broken:u64=0
+    for id in x_job_ids(r.s.dir)? {
+        let dir=join_path(x_jobs(r.s.dir),id)
+        let state=x_load(dir,id) catch {
+            BridgeFault.Issue {why} => {broken+=1;continue}
+        }
+        if aimp_exchange_phase(j(state,"phase"))<7 {return state}
+    }
+    if broken!=0 && broken!=invalid {limited_log(r.log,"attachment_journal_invalid",obj(["count","$broken"]))}
+    invalid=broken
+    for row in inbox(r.s)? {
+        let e=raw(row,"outer")
+        if j(e,"from")!=j(rule,"coordinator") || millis(j(e,"expires_at"))<=now() {continue}
+        let tid=j(raw(e,"payload"),"thread_id")
+        if !tid.starts_with("attach_") || !tid.ends_with("_open") {continue}
+        let state=x_invitation(r.s,rule,e) ?? continue
+        let x=x_resume(r,rule,grant,state,parent)?
+        if Platform.kind(x.dir)!=0 {continue}
+        x_allowed(x)?
+        mkdirs(x.dir)?
+        x_persist(mut x,[],true)?
+        return x.state
+    }
+    ""
+}
+
+priv fn x_authorize_tick(mut x:Exchange) -> bool needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    x_allowed(x)?
+    if !has(raw(x.state,"certs"),x.me) {return true}
+    for slot in x_other(x.me) {
+        let failure=x_take(mut x,slot,if slot=="k" {"stop"} else {"failure"})?
+        if failure.is_empty() {continue}
+        let code=j(failure,"code")
+        ensure(x_reason(code,52),"invalid_control")?
+        if slot=="k" {
+            x_stop(mut x,if code=="cancelled" {"cancelled"} else {"failed"},code)?
+            return false
+        }
+        fail .Issue {why:"peer_${slot}_$code"}
+    }
+    true
+}
+priv fn x_reason(code:str,limit:u64=64) -> bool {
+    if code.is_empty() || code.len()>limit {return false}
+    for c in code.chars() {if !(c==95 || c>=97 && c<=122) {return false}}
+    true
+}
+priv fn x_advance(mut x:Exchange,mut child:Option<std.sys.IoChild>) needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let allowed=false
+    let listening=false
+    let restored=false
+    let g=x.g
+    let me=x.me
+    let member=party(me)
+    loop {
+        let phase=j(x.state,"phase")
+        let plan=has(x.state,"paths") && !x_permits(g,me,raw(x.state,"paths")).is_empty()
+        let restore=if restored {0u32} else {aimp_exchange_restore(phase,member,bit(has(g,"mode")),keys(x.leases).len().to_u32(),
+            bit(x_has(raw(g,"routes"),"r2")),bit(!x_formats(g,me).is_empty()),bit(plan))}
+        let reported=has(raw(raw(x.state,"evidence"),"reports"),me)
+        let effect=aimp_exchange_effect(phase,member,now().to_f64(),real_field(g,"until"),real_field(x.state,"retryAfter"),0,
+            bit(allowed),restore,bit(listening),bit(reported))
+        if effect==1 {return}
+        if effect==2 {x_stop(mut x,"failed","expired")?;return}
+        if effect==3 {
+            if !x_authorize_tick(mut x)? {return}
+            allowed=true
+        } else if effect==4 {
+            if !x_hello(mut x)? {return}
+        } else if effect==5 || effect==6 {
+            x_recover(mut x,effect-4)?
+            restored=true
+        } else if effect==7 {
+            if x_cards(mut x)? && !child_active(mut child) {
+                let handle=bridge_child(x.r,"--attachment-ports",j(g,"id"),true)?
+                child_finish(std.mem.replace(mut child,.Some(handle)))
+            }
+            listening=true
+        } else if effect==8 {
+            if !x_prepare(mut x)? {return}
+        } else if effect==9 {
+            if !x_exchange(mut x)? {return}
+        } else if effect==10 {
+            x_analyze(mut x)?
+        } else if effect==11 {
+            x_confirm(mut x)?
+            return
+        } else {fail .Issue {why:"invalid_exchange_transition"}}
+    }
+}
+priv fn x_failed(mut x:Exchange,why:str) needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    if aimp_exchange_phase(j(x.state,"phase"))>=7 {return}
+    let retryable=why.starts_with("network_") || cli_in(why,"xiaok_turn_failed,xiaok_turn_timeout,unavailable,listener_unavailable,network_error,rate_limited")
+    let attempts=num(x.state,"retries").to_u32()
+    let delay=aimp_exchange_retry(why,bit(!retryable),bit(x_current(x)),attempts)
+    if delay!=0 {
+        x_persist(mut x,["retries","${attempts+1}","retryAfter","${now()+delay.to_u64()}"])?
+        return
+    }
+    let code=if x_reason(why,52) {why.clone()} else {"attachment_failed"}
+    if why!="turn_limit_reached" && x_current(x) && has(raw(x.state,"certs"),"k") {
+        x_send(mut x,"k","failure",obj(["code",q(code)])) ?? ()
+    }
+    x_stop(mut x,"failed",code)?
+}
+
+priv fn x_run(mut x:Exchange) needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let child:Option<std.sys.IoChild>=.None
+    while still_enabled(x.r) && Platform.alive(x.parent)==1 && aimp_exchange_phase(j(x.state,"phase"))<7 {
+        x_advance(mut x,mut child) catch {
+            BridgeFault.Issue {why} => {
+                Platform.close()
+                x_failed(mut x,why) catch {
+                    BridgeFault.Issue {why} => {Platform.close();limited_log(x.r.log,"attachment_check_failed");break}
+                }
+            }
+        }
+        if aimp_exchange_phase(j(x.state,"phase"))>=7 {break}
+        std.time.sleep(std.time.millis(1200))
+    }
+    child_finish(child)
+}
+
+priv fn x_worker(listen:bool) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let r=child_receiver()?
+    let parent=std.num.parse_u32(std.sys.Env.arg(2) ?? "") ?? 0
+    let id=std.sys.Env.arg(4) ?? ""
+    let rule=record(x_rule_path(r.s.dir))?
+    let grant=x_active(r.s,rule)?
+    if listen {
+        ensure(decision_id(id),"invalid_journal")?
+        let dir=join_path(x_jobs(r.s.dir),id)
+        let state=x_load(dir,id)?
+        let x=x_resume(r,rule,grant,state,parent)?
+        ensure(x.dir==dir && aimp_exchange_phase(j(state,"phase"))<7,"invalid_journal")?
+        x_listen(x)?
+        return 0
+    }
+    ensure(sha(rule)==id,"authorization_changed")?
+    exclusive_window(x_root(r.s.dir),"participant.lock","attachment_worker_running")?
+    let invalid:u64=0
+    while Platform.alive(parent)==1 && still_enabled(r) && record(x_rule_path(r.s.dir))?==rule && x_active(r.s,rule)?==grant {
+        let state=x_next(r,rule,grant,parent,mut invalid) catch {
+            BridgeFault.Issue {why} => {Platform.close();limited_log(r.log,"attachment_check_failed");""}
+        }
+        if !state.is_empty() {
+            let x=x_resume(r,rule,grant,state,parent)?
+            x_run(mut x)
+        }
+        std.time.sleep(std.time.millis(1200))
+    }
+    0
+}

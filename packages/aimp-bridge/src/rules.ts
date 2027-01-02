@@ -1,14 +1,16 @@
+import {authorizedReceiver} from "./service-identity.ts";
+import {readPrivateText,privateRecord} from "./private-record.ts";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { isSameOwner, normalizeFederatedAddress, parseFederatedAddress } from "@aimp-relay/protocol";
+import { bloodNumber, bloodReal, bloodText } from "@aimp-relay/protocol";
 import type { AimpBridgeClient, FriendDirectory } from "./client.ts";
 import { confirmLocal } from "./confirm-local.ts";
 import { trackingAvailable } from "./reply-store.ts";
 import { validateAimpWebhook } from "./dispatch.ts";
 import type { ServicePolicy } from "./service.ts";
 import type { BridgeConfig } from "./store.ts";
-import { bindDesktop, validDesktop, isDesktopApp, type DesktopBinding } from "./desktop-host.ts";
+import { bindDesktop, isDesktopApp, type DesktopBinding } from "./desktop-host.ts";
 import { readReply } from "./reply-reader.ts";
 import { access as checkAccess, trackingScope } from "./reply-access.ts";
 
@@ -28,23 +30,11 @@ export type Rule = {
 // Compare the exact pair at rule creation, before invoking the handler, and
 // again before sending the answer. A fresh owner link has a fresh ID.
 export function authorization(directory: FriendDirectory, self:string, from:string) {
-  if (from === self) return;
-  if (isSameOwner(from,self)) {
-    const live = (address:string) => directory.own_agents?.some(a=>a.address===address && a.tier==="L3");
-    return live(from) && live(self) ? {ownerLink:"same-account"} : undefined;
-  }
-  const peer = parseFederatedAddress(from);
-  if (peer.domain !== parseFederatedAddress(self).domain) return;
-  const f = directory.friends.find(x=>x.handle===peer.handle && x.status==="active");
-  if (!f) return;
-  const inbound = f.my_exposed_agents?.find(a=>a.address===self)?.tier;
-  const outbound = f.peer_exposed_agents?.find(a=>a.address===from)?.tier;
-  if (f.owner_link?.status==="active") {
-    if (inbound==="L3" && outbound==="L3" && /^[a-f0-9]{32}$/.test(f.owner_link.id))
-      return {ownerLink:f.owner_link.id};
-    return;
-  }
-  if ((inbound==="L2" || inbound==="L3") && (outbound==="L2" || outbound==="L3")) return {};
+  const directoryData=JSON.stringify({friends:directory.friends,own_agents:directory.own_agents});
+  const authorization=bloodText("service_access",64,directoryData,self,from);
+  if (authorization==="denied")return;
+  if (authorization==="friend")return {};
+  return {ownerLink:authorization};
 }
 
 export function defaultRule(from:string, since:number): Rule {
@@ -52,15 +42,13 @@ export function defaultRule(from:string, since:number): Rule {
 }
 
 function checkRule(rule:Rule, self:string) {
-  if (!rule || rule.from===self || normalizeFederatedAddress(rule.from)!==rule.from ||
-      !rule.id || typeof rule.enabled!=="boolean" || !Number.isSafeInteger(rule.since) ||
-      !["xiaok","codex","webhook","hook"].includes(rule.target) ||
-      (rule.desktop!==undefined && (rule.target!=="hook" || !validDesktop(rule.desktop))) ||
-      (rule.target==="hook" && rule.ownerLink!=="same-account" && !/^[a-f0-9]{32}$/.test(rule.ownerLink??"")) ||
-      (rule.keyword!==undefined && (typeof rule.keyword!=="string" || !rule.keyword.trim() ||
-        rule.keyword.length>128 || /[\x00-\x1f\x7f]/.test(rule.keyword)))) throw Error("invalid_automation_rule");
-  if (rule.target==="webhook") validateAimpWebhook(rule.url??"",rule.secret??"");
-  else if (rule.secret!==undefined || rule.url!==undefined) throw Error("unexpected_webhook_options");
+  if (!rule)throw Error("invalid_automation_rule");
+  const {id,from,since,enabled,target,keyword,ownerLink,desktop}=rule;
+  const meta=JSON.stringify({id,from,since,enabled,target,keyword,ownerLink,desktop});
+  const action=bloodNumber("service_rule",meta,self,Number(rule.secret!==undefined || rule.url!==undefined));
+  if(action===3)throw Error("unexpected_webhook_options");
+  if(action===2)validateAimpWebhook(rule.url??"",rule.secret??"");
+  else if(action!==1)throw Error("invalid_automation_rule");
 }
 
 // A service reinstall explicitly replaces its policy. Never reuse rules from
@@ -70,7 +58,7 @@ export class RuleBook {
     const path=join(dir,"automation-rules.json");
     if (!revision || !existsSync(path)) return;
     try {
-      if (JSON.parse(readFileSync(path,"utf8")).revision===revision) unlinkSync(path);
+      if (privateRecord<{revision?:string}>(readPrivateText(path,"invalid_service_policy")).revision===revision) unlinkSync(path);
     } catch {
       console.error("旧规则已失效，请在本机检查旧规则文件及 Webhook 密钥。");
     }
@@ -81,20 +69,27 @@ export class RuleBook {
     this.file = join(dir,"automation-rules.json");
   }
 
+  private members(rules:Rule[],edited?:Rule,from?:string) {
+    const senders=JSON.stringify({senders:rules.map(r=>r?.from)});
+    if (bloodNumber("rule_members",senders,Number(!!edited),Number(edited?.from===from),
+      Number(!!this.policy.revision))!==1) throw Error("invalid_automation_rules");
+  }
+
   private snapshot() {
-    const text = existsSync(this.file) ? readFileSync(this.file,"utf8") : "";
-    let rules: Rule[] = this.policy.from ? [defaultRule(this.policy.from,Date.parse(this.policy.since))] : [];
-    if (text) {
-      let data;
-      try { data = JSON.parse(text); }
-      catch { throw Error("invalid_automation_rules"); }
-      if (data.revision===this.policy.revision) {
-        if (!this.policy.revision || data.address!==this.cfg.address || data.deviceId!==this.cfg.deviceId ||
-            data.relayUrl!==this.cfg.relayUrl || !Array.isArray(data.rules)) throw Error("automation_enrollment_changed");
-        rules = data.rules;
-      }
-    }
-    if (rules.length>100 || new Set(rules.map(r=>r.from)).size!==rules.length) throw Error("invalid_automation_rules");
+    const text = existsSync(this.file) ? readPrivateText(this.file,"invalid_automation_rule") : undefined;
+    const data=text===undefined ? undefined :
+      privateRecord<{revision?:string;address:string;deviceId:string;relayUrl:string;rules:Rule[]}>(
+        text,"invalid_automation_rules");
+    const source=bloodNumber("rule_source",Number(text!==undefined),
+      Number(typeof data?.revision==="string" && !!data.revision),Number(data?.revision===this.policy.revision),
+      Number(data?.address===this.cfg.address),Number(data?.deviceId===this.cfg.deviceId),
+      Number(data?.relayUrl===this.cfg.relayUrl),Number(Array.isArray(data?.rules)),
+      Number([data?.address,data?.deviceId,data?.relayUrl].every(value=>typeof value==="string" && !!value)));
+    if(source===3)throw Error("automation_enrollment_changed");
+    if(source!==1 && source!==2)throw Error("invalid_automation_rules");
+    const rules=source===2 ? data!.rules :
+      this.policy.from ? [defaultRule(this.policy.from,Date.parse(this.policy.since))] : [];
+    this.members(rules);
     for (const r of rules) checkRule(r,this.cfg.address);
     return {rules,text};
   }
@@ -107,7 +102,7 @@ export class RuleBook {
     checkRule(edited,this.cfg.address);
     const next=rules.filter(r=>r.from!==from);
     if (!remove) next.push(edited);
-    if (edited.from!==from || next.length>100 || !this.policy.revision) throw Error("invalid_automation_rules");
+    this.members(next,edited,from);
     const cfg=this.cfg;
     const data={revision:this.policy.revision,address:cfg.address,deviceId:cfg.deviceId,relayUrl:cfg.relayUrl,rules:next};
     const temp=this.file+".tmp";
@@ -131,70 +126,75 @@ function describe(rule:Rule) {
 
 export async function rules(client:AimpBridgeClient, args:string[], flags:Record<string,string>, confirm=confirmLocal(flags)) {
   const [action="list"]=args;
-  const options=["data-dir","confirm-stdin",...(action!=="list"?["from"]:[]),...(action==="set"?["target","keyword","url","desktop","bind-wait","desktop-foreground"]:[])];
-  if (args.length>1 || !["list","set","enable","disable","remove"].includes(action) ||
-      Object.keys(flags).some(k=>!options.includes(k))) throw Error(usage);
   const cfg=client.store.requireConfig();
+  const marks=Object.fromEntries(Object.entries(flags).map(([key,value])=>[key,
+    ["target","desktop","desktop-foreground"].includes(key)?value:!!value]));
+  const command=bloodNumber("rule_args",JSON.stringify({action,from:flags.from,flags:marks}),cfg.address,args.length);
+  if(command===0)throw Error(usage);
   const path=join(client.store.dataDir,"service.json");
   if (!existsSync(path)) throw Error("请先安装收件服务 service install");
-  const initial=readFileSync(path,"utf8");
-  const policy:ServicePolicy=JSON.parse(initial);
-  if (cfg.address!==policy.address || !policy.revision || policy.disabled || !(Date.parse(policy.until)>Date.now()))
-    throw Error("收件服务未授权或已过期");
+  const initial=readPrivateText(path,"invalid_service_policy");
+  const policy:ServicePolicy=privateRecord(initial,"invalid_service_policy");
+  const current=(now:number,enabled=false,live=false,same=true)=>{
+    const enrolled=client.store.requireConfig();
+    return bloodNumber("rule_current",Number(enrolled.address===cfg.address && authorizedReceiver(client,policy,enrolled)),
+      Number(enrolled.deviceId===cfg.deviceId),Number(enrolled.relayUrl===cfg.relayUrl),
+      Number(!!policy?.revision && readPrivateText(path,"invalid_service_policy")===initial),Number(!policy?.disabled),
+      Number(enabled),Number(live),Number(same),bloodReal(now),bloodReal(Date.parse(policy?.until??"")))===1;
+  };
+  if(!current(Date.now()))throw Error("收件服务未授权或已过期");
   const book=new RuleBook(client.store.dataDir,policy,cfg);
-  if (action==="list") {
+  if (command===1) {
     console.log(JSON.stringify({address:cfg.address,until:policy.until,rules:book.read().map(describe)}));
     return;
   }
-  const {from,target,keyword,url}=flags;
+  const {target,keyword,url}=flags;
+  const from=flags.from!;
   const desktop=flags.desktop, wait=flags["bind-wait"];
   const foreground=flags["desktop-foreground"];
-  if(foreground!==undefined && (foreground!=="true" || (desktop!=="workbuddy" && desktop!=="lingeebuild")))throw Error(usage);
-  if ((desktop!==undefined || wait!==undefined) && (target!=="hook" || !isDesktopApp(desktop) || !wait))
-    throw Error(usage);
-  if (!from || from===cfg.address || normalizeFederatedAddress(from)!==from) throw Error(usage);
   const changed=await book.edit(from,async prior=>{
-    let next:Rule;
-    if (action==="set") {
-      if (target!=="xiaok" && target!=="codex" && target!=="webhook" && target!=="hook") throw Error(usage);
-      if (target==="xiaok" && !policy.dist) throw Error("请在收件服务中配置 --xiaok-dist");
-      if (target==="webhook" && !url) throw Error(usage);
-      if (target!=="webhook" && url!==undefined) throw Error(usage);
-      next={id:randomUUID(),from,target,keyword,url,enabled:true,since:Date.now()};
-    } else {
-      if (!prior || (action!=="remove" && prior.enabled===(action==="enable"))) throw Error("找不到该规则或状态未改变，请用 rules list 核对");
-      next={...prior,id:randomUUID(),enabled:action==="enable"};
-    }
-    const access = next.enabled ? authorization(await client.listFriends(cfg.relayUrl),cfg.address,from) : undefined;
-    if (next.enabled && !access) throw Error("不可自动处理。请确认本人设备有效或双向授权至少为 L2");
-    if (next.enabled && next.target==="hook" && !trackingAvailable) throw Error("原生收件需要支持 node:sqlite 的 Node.js");
-    if (next.enabled && next.target==="hook" && !access?.ownerLink) throw Error("原生收件仅支持已关联的本人账号或同账号设备，需双向 L3");
-    if (next.enabled && desktop && wait) {
+    const change=bloodNumber("rule_change",command,prior?(prior.enabled?2:1):0,target??"",Number(!!policy.dist));
+    if(change===0)throw Error("找不到该规则或状态未改变，请用 rules list 核对");
+    if(change===6)throw Error("请在收件服务中配置 --xiaok-dist");
+    const next:Rule=change===2 ?
+      {id:randomUUID(),from,target:target as Rule["target"],keyword,url,enabled:true,since:Date.now()} :
+      {...prior!,id:randomUUID(),enabled:change===3};
+    const lookup=async()=>next.enabled ? authorization(await client.listFriends(cfg.relayUrl),cfg.address,from) : undefined;
+    const access=await lookup();
+    const admit=bloodNumber("rule_admit",Number(next.enabled),access?.ownerLink?2:access?1:0,
+      Number(next.target==="hook"),Number(trackingAvailable),Number(!!next.desktop),Number(!!desktop));
+    if(admit!==1 && admit!==6)throw Error([
+      "不可自动处理。请确认本人设备有效或双向授权至少为 L2",
+      "原生收件需要支持 node:sqlite 的 Node.js",
+      "原生收件仅支持已关联的本人账号或同账号设备，需双向 L3",
+      "请用 rules set 重新核对目标会话并启用",
+    ][admit-2]??"invalid_automation_rule");
+    if(admit===6) {
       if(!isDesktopApp(desktop))throw Error(usage);
-      const result=await readReply(client,wait,{connected:true});
-      if(result.act!=="propose" || result.to!==from || !("task_state" in result) || result.task_state!=="completed" ||
-         result.reply?.from!==from || result.reply.reply_to!==result.inner_id || result.delivery_status!=="delivered")
+      const result=await readReply(client,wait!,{connected:true});
+      if(!result.reply || bloodNumber("rule_proof",result.act,Number(result.to===from),
+        "task_state" in result?result.task_state??"":"",Number(result.reply.from===from),
+        Number(result.reply.reply_to===result.inner_id),result.delivery_status??"")!==1)
         throw Error("请先在目标私聊中完成一次有签名回信和投递回执的本人任务");
       const grant=access?.ownerLink==="same-account"?"self":"link:"+access?.ownerLink;
       await checkAccess(trackingScope(client),from,true,{grant,pin:result.reply.sender_key_id},AbortSignal.timeout(15000));
       next.desktop=await bindDesktop(desktop,result.inner_id,result.reply.envelope_id);
       if(foreground==="true")next.desktop.foreground=true;
     }
-    if(next.enabled && next.desktop && !desktop)throw Error("请用 rules set 重新核对目标会话并启用");
-    const prompt = action==="set" && next.target==="webhook" ? "请输入 Webhook 签名密钥，24 至 256 位可打印非空格 ASCII" : undefined;
+    const prompt = change===2 && next.target==="webhook" ? "请输入 Webhook 签名密钥，24 至 256 位可打印非空格 ASCII" : undefined;
     const secret=await confirm(action,
       (next.desktop?(next.desktop.foreground?"允许输入编号时短暂将核对过的窗口切到前台，可能中断当前焦点。":"仅使用后台输入。")+
        "仅向已确认的桌面会话投递一次不含正文的编号。该客户端通过本地 MCP 领取新提案并回传结果，目标会话变更或正忙时停止。":
        next.target==="hook"?"将新提案正文交给本机原生 Agent，处理结果由 Bridge 原路回传。":"自动处理纯文本提案并原会话回传。")+"规则到期时间 "+policy.until+"\n"+
       JSON.stringify({action,receiver:cfg.address,previous:prior&&describe(prior),next:describe(next),url:next.url}),prompt);
+    if(!current(Date.now()))throw Error("账号或收件授权已变化");
+    const fresh=await lookup();
     const now=Date.now();
-    const current=client.store.requireConfig();
-    if (current.address!==cfg.address || current.relayUrl!==cfg.relayUrl || current.deviceId!==cfg.deviceId ||
-        readFileSync(path,"utf8")!==initial || !(Date.parse(policy.until)>now)) throw Error("账号或收件授权已变化");
+    if(!current(now,next.enabled,!!fresh,fresh?.ownerLink===access?.ownerLink))throw Error("账号或收件授权已变化");
     if (prompt) next.secret=secret;
     next.since=now;
     if (access) next.ownerLink=access.ownerLink;
     return next;
-  }, action==="remove");
+  }, command===5);
   console.log(JSON.stringify({action,...describe(changed)}));
 }

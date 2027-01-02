@@ -4,15 +4,23 @@
 
 Local Ed25519 bridge, CLI, and minimal 4-tool MCP + MCP Event server for **AIMP Network** ([aimp.space](https://aimp.space)).
 
-**开发语言 / Languages** · [Blood](packages/aimp-bridge/blood/) · TypeScript · JavaScript · Swift
+**开发语言 / Languages** · [Blood](packages/aimp-bridge/blood/) · C · TypeScript · JavaScript
 
-Blood 实现了[协议决策](packages/protocol/blood/decisions.blood)、[通讯录校验](packages/aimp-bridge/blood/core/directory.blood)和[双向权限预检](packages/aimp-bridge/blood/core/plan.blood)。<br>
+Blood 实现了[协议决策](packages/protocol/blood/decisions.blood)、[通讯录校验](packages/protocol/blood/network/directory.blood)和[双向权限预检](packages/protocol/blood/network/plan.blood)。<br>
 Blood powers protocol decisions, directory validation, and bilateral permission checks.
 
-## Bridge 0.9.0 / Blood runtime
+## Bridge 0.10.0 / Blood native runtime
 
-[0.9.0 的运行方式与原生入口](packages/aimp-bridge/README.md#bridge-090--blood-runtime)。
+[Download a native build](https://github.com/kaisersong/aimp-bridge/releases/tag/v0.10.0)
+for macOS 15+, Linux with glibc 2.28+, or Windows. Select x64 or ARM64.
+The CLI, receivers and MCP servers run without Node.js. npm is an optional
+installation channel. JavaScript clients can still import the SDK.
 [Build and verification](packages/aimp-bridge/blood/README.md).
+
+[安装与升级说明](packages/aimp-bridge/README.md#bridge-0100--blood-native-runtime)。
+升级原有服务时，先确认没有正在执行的任务。将启动配置中的 Node 和 CLI
+脚本一起替换为 `aimp-bridge native-path` 输出的路径，保留原数据目录及参数。
+同一收件目录只运行一个服务。macOS 程序采用临时签名，未经 Apple 公证。
 
 ## Bridge 0.8.0 / Group G1 群组协作
 
@@ -101,8 +109,9 @@ KTeam desktop restores the reply in the original 小K conversation.
 超时后按原编号续查。支持该功能的 KTeam 重启后会在小K原会话显示迟到的回信。
 
 Upgrade both ends to 0.5.0 or later. Check the executable **used by this host**
-before sending. Reply tracking requires `node:sqlite`. We recommend Node.js 24
-or later. If the capability probe is missing or false, upgrade first.
+before sending. The native CLI uses SQLite directly. JavaScript SDK consumers
+using reply tracking need a Node.js release with `node:sqlite` (tested on Node 24).
+If the capability probe is missing or false, upgrade first.
 Older receivers can send readable replies without the signed reference.
 Such replies leave the wait open.
 
@@ -177,10 +186,10 @@ nor the joint server accepts file tickets. A transfer requires a separate
 local authorization. See [Files and images](#files-and-images--文件与图片)
 for pairing, limits and receipt checks.
 
-Install on the coordinator and both receivers with Node.js 20.3 or later.
+Install the native archive on the coordinator and both receivers, or use npm.
 
 ```bash
-npm install -g aimp-bridge@0.9.0
+npm install -g aimp-bridge@0.10.0
 aimp-bridge help
 ```
 
@@ -511,11 +520,11 @@ aimp-bridge files status --data-dir "$A_DIR" --id "$ID" --cloud "$R2_CONFIG"
 ### 4. Use a dedicated MCP server / 在 MCP 客户端收发文件
 
 Add a separate stdio server using a Bridge build that lists `files prepare`.
-For an uninstalled build, use `node` as the command and put the absolute path
-to `dist/cli.js` before `mcp`. Select the same enrolled directory as the CLI.
+Set the command to the absolute path from `aimp-bridge native-path`. Put
+`mcp` first in the argument list. Select the same enrolled directory as the CLI.
 
 在 MCP 客户端单独添加一个 stdio 服务，使用支持 `files prepare` 的 Bridge。
-尚未安装时，可将命令换为 `node`，在 `mcp` 前加上构建产物 `dist/cli.js` 的绝对路径。
+命令填 `aimp-bridge native-path` 输出的原生程序绝对路径，参数从 `mcp` 开始。
 请把示例中的数据目录换成本机 CLI 使用的已登记目录。
 
 ```json
@@ -581,15 +590,19 @@ automatic delivery of text replies for **one exact sender** during a fixed windo
 ```sh
 aimp-bridge auto-reply --from desk@alice.aimp.space \
   --since "$START_ISO" --until "$END_ISO" \
-  --xiaok-dist "$XIAOK_DIST" --data-dir "$BRIDGE_DATA_DIR"
+  --data-dir "$BRIDGE_DATA_DIR"
 ```
 
 Supply fixed UTC timestamps with the start at or before launch and the end in
-the future. Reuse these timestamps across restarts. Use an absolute path to the
-trusted installed xiaokcode dist directory and an enrolled Bridge data directory.
-Run under the account with the configured model. Use a private working directory. The service commands below register the same worker with the operating system.
-The worker loads the installed Agent, ToolRegistry, model and configuration
-modules. Check those interfaces when upgrading xiaokcode.
+the future. Reuse these timestamps across restarts. Use a private working
+directory and the same enrolled Bridge data directory. The native text worker
+reads the selected model from `~/.xiaok/config.json` or `XIAOK_CONFIG_DIR`
+under the receiving account. It uses the configured HTTP endpoint directly.
+The schema v2 adapter accepts OpenAI Chat Completions, Responses and Anthropic
+Messages with standard headers. An API key requires HTTPS. Unsupported provider
+credentials, protocol extensions and custom headers require a compatible
+separate host integration. A legacy `--xiaok-dist` path is accepted as
+configuration metadata. The worker never loads JavaScript from that path.
 
 The default worker checks the Relay every ten seconds when idle. Only signed, pinned
 text proposals of at most 4000 characters are eligible. Each receives a fresh
@@ -607,14 +620,14 @@ A transport acknowledgement does not indicate human review or task completion.
 
 ### Start automatically
 
-Use the installed Node and CLI, not a temporary npx cache. The enrolled account
+Use a stable installation path for the native executable. The enrolled account
 must be able to read its own model configuration in the selected startup context.
 Use `owner-verify-email --data-dir "$BRIDGE_DATA_DIR"` from an interactive
 terminal to reverify the owner's existing address with an emailed code.
 
 ```sh
 aimp-bridge service install --data-dir "$BRIDGE_DATA_DIR" \
-  --from desk@alice.aimp.space --xiaok-dist "$XIAOK_DIST" \
+  --from desk@alice.aimp.space \
   --startup login --until "$END_ISO"
 aimp-bridge service status --data-dir "$BRIDGE_DATA_DIR"
 aimp-bridge service remove --data-dir "$BRIDGE_DATA_DIR"
@@ -639,7 +652,7 @@ aimp-bridge service remove --data-dir "$BRIDGE_DATA_DIR"
   the service to end that policy. Lowering either grant also blocks automatic
   turns and replies while access is insufficient.
 - Optional `--https-proxy http://host:port` routes the receiver through an
-  HTTP CONNECT proxy on Node versions with setGlobalProxyFromEnv. No proxy
+  HTTP CONNECT proxy for Relay requests. No proxy
   credentials are accepted. A configured proxy is required to be available.
 
 ### Local event hooks / 原生 Agent 收件
@@ -647,7 +660,7 @@ aimp-bridge service remove --data-dir "$BRIDGE_DATA_DIR"
 For a host with its own wake mechanism, check that the installed CLI reports
 `native_hook_v1: true` before configuring it. This feature is available
 since Bridge 0.6.0. The host must run as the
-enrolled user with a private profile and a Node version supporting `node:sqlite`.
+enrolled user with a private profile and the native executable.
 A local owner must approve the rule for one exact, same-account or explicitly
 linked L3 sender. Installing the CLI or accepting an owner link does not start
 a listener.
@@ -827,13 +840,13 @@ receiver reconciles later receipts for indexed replies without resubmitting.
 #### Restoring an external receiver on a rebuilt Linux guest
 
 If a host preserves its workspace and native detector but recreates the system
-partition at boot, the optional `host/systemd-receiver.mjs` adapter can restore
+partition at boot, the optional `recover-external` command can restore
 a lost **runtime** registration. It runs only when the host calls it. Installing
 Bridge, accepting an owner link and invoking MCP never activate this adapter.
 
 Use a dedicated, private installation under the enrolled account. Retain the
 reviewed `aimp-native-inbox.service`, its `bridge-receive` launcher and
-`node_modules/aimp-bridge/dist/cli.js` in that directory. The service runs
+the native `aimp-bridge` in that directory. The service runs
 `aimp-bridge service run` on the same profile with `Restart=on-failure`.
 Prefer the user manager. A dedicated guest already running as root uses its
 own system manager. The adapter never requests elevation.
@@ -844,19 +857,17 @@ in the local host configuration. Pin the revision string itself. Review and
 renew these values on upgrades. Keep them independent of message contents.
 A single serialized host detector can use the following sequence.
 
-```js
-// Read the approved paths, addresses and pins from private local configuration.
-// Call only after a successful local hook pending check for this exact sender.
-const state = recoverExternalReceiver({
-  directory, profile, from, receiver,
-  pins: { unit, launcher, cli, policy },
-  dryRun: false
-})
-if (state === "running") offerOnlyNewIds(ids)
+Save `directory`, `profile`, `from`, `receiver`, `pins` (with `unit`, `launcher`,
+`cli` and `policy`) and `dryRun` in a private JSON file. Set `dryRun` to
+`false` only for an authorized recovery. Pin the hash of the native binary
+under `cli`. Run the following after a successful local hook pending check
+for this exact sender.
+
+```sh
+"$BRIDGE_INSTALL/aimp-bridge" recover-external --config "$PRIVATE_CONFIG"
 ```
 
-Import `recoverExternalReceiver` from `host/systemd-receiver.mjs` in the
-installed package. Skip recovery during a detector preview. Record failures
+Skip recovery during a detector preview. Record failures
 locally and keep the detector silent until `running`. An absent unit can be
 linked for the current boot and started once. The result `requested` means
 the supervisor accepted a start request. A later check must see the running

@@ -1,0 +1,77 @@
+namespace aimp
+
+// Protocol framing only. Callers own JCS scalar formatting, native crypto,
+// keys and constant-time comparison. Unknown kinds produce no signing input.
+priv fn signing_domain(kind: u32) -> str {
+    if kind == 0 { return "AIMP-RELAY/1/envelope" }
+    if kind == 1 { return "AIMP-RELAY/1/group-envelope" }
+    if kind == 2 { return "AIMP-RELAY/1/group-receipt" }
+    if kind == 3 { return "AIMP-RELAY/1/group-roster" }
+    if kind == 4 { return "AIMP-RELAY/1/link-poll" }
+    if kind == 5 { return "AIMP-RELAY/1/ws-auth" }
+    if kind == 6 { return "AIMP-RELAY/1/http-req" }
+    ""
+}
+
+@export("aimp_signing_schema") pub fn aimp_signing_schema(kind: u32, mut dst: [u8]) -> u32 {
+    let domain = signing_domain(kind)
+    if domain.is_empty() { return 0 }
+    let keys = ""
+    if kind == 0 { keys = "aimp_relay,from,to,sender_key_id,sent_at,expires_at,nonce,idempotency_key,content_type,payload_hash" }
+    if kind == 1 { keys = "scope,aimp_relay,group_id,group_address,sender_membership_id,sender_agent,sender_key_id,idempotency_key,sent_at,expires_at,mentions,body_sha256,sig_alg" }
+    if kind == 2 { keys = "group_id,group_seq,membership_version,msg_sha256,committed_at,sig_alg" }
+    if kind == 3 { keys = "group_id,membership_version,issued_at,members,sig_alg" }
+    emit_text("$domain\n$keys",mut dst)
+}
+
+@export("aimp_signing_data") pub fn aimp_signing_data(kind: u32, a: [u8], b: [u8], c: [u8], d: [u8], e: [u8], mut dst: [u8]) -> u32 {
+    let domain = signing_domain(kind)
+    if domain.is_empty() { return 0 }
+    let first = std.text.from_utf8_slice(a) ?? return 0
+    if kind <= 3 {
+        if !b.is_empty() || !c.is_empty() || !d.is_empty() || !e.is_empty() { return 0 }
+        return emit_text("$domain\0$first",mut dst)
+    }
+    let second = std.text.from_utf8_slice(b) ?? return 0
+    let third = std.text.from_utf8_slice(c) ?? return 0
+    if kind == 4 && d.is_empty() && e.is_empty() { return emit_text("$domain\0$first|$second|$third",mut dst) }
+    let fourth = std.text.from_utf8_slice(d) ?? return 0
+    if kind == 5 && e.is_empty() { return emit_text("$domain\0$first|$second|$third|$fourth",mut dst) }
+    let last = std.text.from_utf8_slice(e) ?? return 0
+    if kind == 6 { return emit_text("$domain\0$first|$second|$third|$fourth|$last",mut dst) }
+    0
+}
+
+@export("aimp_envelope_header") pub fn aimp_envelope_header(size: u32, version: [u8], media: [u8]) -> u32 {
+    decide_envelope_header(size, version, media)
+}
+
+priv fn decide_envelope_header(size: u32, version: [u8], media: [u8]) -> u32 {
+    if size > envelope_limit() { return 2 }
+    let ver = std.text.from_utf8_slice(version) ?? return 3
+    if ver != relay_version() { return 3 }
+    let content = std.text.from_utf8_slice(media) ?? return 4
+    if content != signed_media() { return 4 }
+    1
+}
+
+@export("aimp_inline_meta") pub fn aimp_inline_meta(name: u32, media: u32, sha: [u8]) -> u32 {
+    if name == 0 || media == 0 || sha.len() != 64 { return 0 }
+    for c in sha {
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 70 || c >= 97 && c <= 102) { return 0 }
+    }
+    1
+}
+
+// Prefixes are protocol bytes. Evaluate them once in the guest so signing,
+// receipt validation and private control messages all use the same values.
+@export("aimp_signed_prefixes") pub fn aimp_signed_prefixes(mut dst: [u8]) -> u32 {
+    let out = "{\"approvalDomain\":\"AIMP/1/approval\""
+    out.push(",\"approval\":\"AIMP/1/approval\\u0000\"")
+    out.push(",\"wake\":\"AIMP-RELAY/1/host-wake\\u0000\"")
+    out.push(",\"file\":\"AIMP-FILE/1\\u0000\"")
+    out.push(",\"attachment\":\"AIMP-ATTACH/1\\n\"")
+    out.push(",\"collaboration\":\"AIMP-COLLAB/1\\n\"")
+    out.push(",\"joint\":\"AIMP-COLLAB/2\\n\"}")
+    emit_text(out,mut dst)
+}

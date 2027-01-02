@@ -164,7 +164,7 @@ it.for(["success","timeout","revoked","lost response"])("reclaims only a definit
   if (mode==="lost response") expect(a.client.signedFetch).toHaveBeenCalledTimes(1);
 });
 
-it.for(["complete","short","foreign","ambiguous"])("restores an older pre-send revision timeout only with matching evidence: %s",async(mode,{onTestFinished})=>{
+it.for(["complete","short","foreign","ambiguous","duplicate"])("restores an older pre-send revision timeout only with matching evidence: %s",async(mode,{onTestFinished})=>{
   const {a,b,assign,sent,events}=await setup(onTestFinished);
   await assign("a");
   await assign("b");
@@ -188,7 +188,10 @@ it.for(["complete","short","foreign","ambiguous"])("restores an older pre-send r
   end.at=new Date(Date.parse(start.at)+turnTimeoutMs-(mode==="short"?1:0)).toISOString();
   if (mode==="foreign") end.source="another";
   if (mode==="ambiguous") trace.push({...end,event:"collab_sent"});
-  writeFileSync(join(a.client.store.dataDir,"service.jsonl"),trace.map(e=>JSON.stringify(e)).join("\n"));
+  writeFileSync(join(a.client.store.dataDir,"service.jsonl"),trace.map(e=>{
+    const raw=JSON.stringify(e);
+    return mode==="duplicate" && e===end?'{"stage":"send",'+raw.slice(1):raw;
+  }).join("\n"));
   await Promise.all([a.worker().scan(),a.worker().scan()]);
   await a.worker().scan();
   expect(a.turn).toHaveBeenCalledTimes(mode==="complete"?4:3);
@@ -265,4 +268,32 @@ it.for(["revoked","expired","invalid signature","lost failure receipt"])("never 
   } finally {
     if(mode==="expired")vi.mocked(Date.now).mockRestore();
   }
+});
+
+it.for(["missing-reply","bad-attempt","duplicate-field","empty-source","broken-answer"])(
+  "never reviews against a damaged sent draft after restart (%s)",async(mode,{onTestFinished})=>{
+    const {a,b,assign,sent}=await setup(onTestFinished);
+    await assign("a");
+    await assign("b");
+    await a.worker().scan();
+    await b.worker().scan();
+    const file=a.path("draft"), saved=JSON.parse(readFileSync(file,"utf8"));
+    if(mode==="missing-reply")delete saved.reply;
+    if(mode==="bad-attempt")saved.attempt=3;
+    if(mode==="empty-source")saved.source="";
+    if(mode==="broken-answer")saved.answer="ok\u0000";
+    const fields=JSON.stringify(saved);
+    writeFileSync(file,mode==="duplicate-field"?'{"state":"running",'+fields.slice(1):fields);
+    await a.worker().scan();
+    await a.worker().scan();
+    expect(a.turn).toHaveBeenCalledTimes(1);
+    expect(sent.filter(m=>m.from===alice).map(m=>body(m).kind)).toEqual(["draft"]);
+  });
+
+it("sends no assignment data with control characters in a peer-facing draft",async({onTestFinished})=>{
+  const {a,assign,sent}=await setup(onTestFinished);
+  a.turn.mockResolvedValueOnce("draft\u0000body");
+  await assign("a");
+  await a.worker().scan();
+  expect(sent.filter(m=>m.from===alice).map(m=>body(m).kind)).toEqual(["failure"]);
 });

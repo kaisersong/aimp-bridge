@@ -1,14 +1,15 @@
+import {protocolSpec as spec} from "./outcomes.generated.ts";
 /**
  * Shared protocol types for AIMP Cloud Relay (Phase 0)
  * Strictly aligned with AIMP v3.3 (spec/aimp/v3.3) and AMP-inspired transport security.
  */
 
-export const AIMP_RELAY_VERSION = "0.1-draft" as const;
-export const AIMP_VERSION = "1.0" as const;
-export const AIMP_CONTENT_TYPE = "application/aimp+json" as const;
-export const MAX_ENVELOPE_BYTES = 256 * 1024; // 256 KiB hard limit in Phase 1
-export const MAX_OFFLINE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-export const MAX_MAILBOX_MESSAGES = 1000;
+export const AIMP_RELAY_VERSION = spec.relay;
+export const AIMP_VERSION = spec.inner;
+export const AIMP_CONTENT_TYPE = spec.content;
+export const MAX_ENVELOPE_BYTES = spec.envelope;
+export const MAX_OFFLINE_TTL_MS = spec.offline;
+export const MAX_MAILBOX_MESSAGES = spec.mailbox;
 
 export type SourceLevel = "principal" | "peer" | "environment";
 export type Irreversibility = "reversible" | "costly-reversible" | "irreversible";
@@ -20,12 +21,8 @@ export type PermissionTierName =
   | "collaborative_proposal"
   | "approval_gated_exec";
 
-export const DEFAULT_FRIEND_PERMISSION_TIER: PermissionTier = "L1";
-export const PERMISSION_TIER_NAMES: Record<PermissionTier, PermissionTierName> = {
-  L1: "read_only_qa",
-  L2: "collaborative_proposal",
-  L3: "approval_gated_exec",
-};
+export const DEFAULT_FRIEND_PERMISSION_TIER: PermissionTier = spec.defaultTier;
+export const PERMISSION_TIER_NAMES: Record<PermissionTier, PermissionTierName> = {...spec.tiers};
 
 export type DeliveryStatus = "delivered" | "waiting" | "held_for_review" | "expired";
 export type MessageIntentCategory =

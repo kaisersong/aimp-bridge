@@ -1,0 +1,32 @@
+namespace aimp
+
+test "R2 signatures agree with independent aws4fetch vectors and bind the operation and expiration" {
+    let c=obj(["kind",q("s3"),"account",q("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),"bucket",q("fixture-001"),
+        "accessKeyId",q("TESTKEY123"),"secretAccessKey",q("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")])
+    let key="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    let at:u64=1798761600000
+    let head=object_signature(c,key,"HEAD",3600,at)?
+    let get=object_signature(c,key,"GET",3600,at)?
+    let put=object_signature(c,key,"PUT",3600,at)?
+    assert head.ends_with("834f6a0a4780bccd18a251fde043aafea7bfdcddb89447942d7a628671cba3e2")
+    assert get.ends_with("0422cfafc1ccc89e51de38997365aa3581733a8435e605acb812a56d45461315")
+    assert put.ends_with("f5bc2e53b15783430b704fe895982b4a2a539aa6af618a6311a3ef32b5c60d37")
+    assert object_resource(get,"GET",at)?==object_resource(put,"PUT",at)?
+    assert (object_resource(get,"PUT",at) ?? "").is_empty()
+    assert (object_resource(get,"GET",at+3600001) ?? "").is_empty()
+    assert (object_resource(get.replace(".com/",".com.invalid/"),"GET",at) ?? "").is_empty()
+    assert (object_resource(put.replace("host%3Bif-none-match","host"),"PUT",at) ?? "").is_empty()
+    assert (object_resource("$get&X-Amz-Expires=7200","GET",at) ?? "").is_empty()
+}
+
+test "Authenticated file payloads keep binary data intact and reject truncated objects" {
+    let key="0123456789abcdef0123456789abcdef"
+    let nonce="0123456789ab"
+    let bytes="原生收件\0UTF-8"
+    let sealed=gcm(false,key,nonce,"test",bytes)?
+    assert gcm(true,key,nonce,"test",sealed.view_of())?.to_str()?==bytes
+    let altered=gcm(true,key,nonce,"wrong",sealed.view_of()) ?? std.bytes.Bytes.new()
+    assert altered.len()==0
+    let short=open_blob(nonce,key) ?? std.bytes.Bytes.new()
+    assert short.len()==0
+}

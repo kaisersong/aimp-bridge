@@ -1,0 +1,171 @@
+namespace aimp
+
+// Empty string denotes an absent field. The four bytes "null" are a value.
+// Inputs cross a strict (UTF-8, duplicate keys, depth) boundary before use.
+priv enum BridgeFault { Issue { why: str } }
+
+priv fn bit(x:bool) -> u32 { if x {1} else {0} }
+
+priv fn q(s:str) -> str { std.json.encode(s) }
+priv fn js(b:bool) -> str { if b {"true"} else {"false"} }
+priv fn or_text(s:str, other:str) -> str { if s.is_empty() {other.clone()} else {s.clone()} }
+priv fn maybe_text(s:str) -> str { if s.is_empty() {""} else {q(s)} }
+
+priv fn document(s:str) -> Option<std.json.Doc> {
+    let d=std.json.Doc.parse_with(s,std.json.ParseOptions {max_depth:48,surrogates:.Reject}) ?? return .None
+    if !unique(d.root()) { return .None }
+    .Some(d)
+}
+
+priv fn checked_json(s:str,why:str="invalid_local_record") -> str fails { BridgeFault } {
+    let d=document(s) ?? fail .Issue {why:why.clone()}
+    d.root().encode()
+}
+
+priv fn raw(s:str,k:str) -> str {
+    let d=std.json.Doc.parse(s) ?? return ""
+    let v=d.root().get(k) ?? return ""
+    std.text.from_utf8_slice(v.raw_bytes()) ?? ""
+}
+
+priv fn text_of(s:str) -> str {
+    let d=std.json.Doc.parse(s) ?? return ""
+    d.root().as_str() ?? ""
+}
+
+priv fn j(s:str,k:str) -> str {
+    let d=std.json.Doc.parse(s) ?? return ""
+    field(d.root(),k)
+}
+
+priv fn has(s:str,k:str) -> bool {
+    let d=std.json.Doc.parse(s) ?? return false
+    d.root().get(k) is .Some(_)
+}
+
+priv fn num(s:str,k:str,absent:u64=0) -> u64 {
+    let d=std.json.Doc.parse(s) ?? return absent
+    let v=d.root().get(k) ?? return absent
+    v.as_u64() ?? absent
+}
+
+priv fn items(s:str) -> Vec<str> {
+    let out:Vec<str>=[]
+    let d=std.json.Doc.parse(s) ?? return out
+    if !d.root().is_array() {return out}
+    let it=d.root().elems()
+    loop {
+        let .Some(v)=it.next(d.root()) else {break}
+        out.push(std.text.from_utf8_slice(v.raw_bytes()) ?? "")
+    }
+    out
+}
+
+priv fn keys(s:str) -> Vec<str> {
+    let out:Vec<str>=[]
+    let d=std.json.Doc.parse(s) ?? return out
+    if !d.root().is_object() {return out}
+    let it=d.root().fields()
+    loop {
+        let .Some(f)=it.next(d.root()) else {break}
+        out.push(f.key_str())
+    }
+    out
+}
+
+priv fn arr(values:Vec<str>) -> str {
+    let body=std.text.join(values,",")
+    "[$body]"
+}
+
+// Pairs contain a plain field name and an already encoded JSON value. Empty
+// values are omitted, including when a patch explicitly removes a property.
+priv fn obj(pairs:Vec<str>) -> str {
+    let out="{"
+    for i in 0..pairs.len()/2 {
+        let val=pairs[i*2+1]
+        if val.is_empty() {continue}
+        if out.len()>1 {out.push(",")}
+        out.push(q(pairs[i*2]))
+        out.push(":")
+        out.push(val)
+    }
+    out.push("}")
+    out
+}
+
+priv fn patch(s:str,changes:Vec<str>) -> str {
+    let pairs:Vec<str>=[]
+    let used=Set.new<str>()
+    for key in keys(s) {
+        let v=raw(s,key)
+        for i in 0..changes.len()/2 {
+            if changes[i*2]==key {v=changes[i*2+1].clone()}
+        }
+        pairs.push(key.clone())
+        pairs.push(v)
+        used.insert(key.clone())
+    }
+    for i in 0..changes.len()/2 {
+        if used.insert(changes[i*2].clone()) {
+            pairs.push(changes[i*2].clone())
+            pairs.push(changes[i*2+1].clone())
+        }
+    }
+    obj(pairs)
+}
+
+priv fn merge_json(a:str,b:str) -> str {
+    let pairs:Vec<str>=[]
+    for k in keys(b) {pairs.push(k.clone()); pairs.push(raw(b,k))}
+    patch(a,pairs)
+}
+
+priv fn nth(rows:Vec<str>,idx:u64) -> str {
+    if idx<rows.len() {rows[idx].clone()} else {""}
+}
+
+priv fn must(s:str,why:str) -> str fails { BridgeFault } {
+    if s.is_empty() {fail .Issue {why:why.clone()}}
+    s.clone()
+}
+
+priv fn ensure(ok:bool,why:str) fails { BridgeFault } {
+    if !ok {fail .Issue {why:why.clone()}}
+}
+
+priv fn now() -> u64 needs {std.sys.Clock} { (std.time.wall_ns()/1000000).to_u64() }
+
+priv fn stamp(ms:u64) -> str {
+    if ms==253402300799000 {return "9999-12-31T23:59:59.000Z"}
+    if ms>9223372036854 {return ""}
+    let dt=std.time.Timestamp {ns:(ms*1000000).to_i64()}
+    let text=std.time.format_rfc3339(dt)
+    let digits=1000+ms%1000
+    let frac="$digits"
+    let start=text[0..19].clone()
+    let sub=frac[1..4].clone()
+    "$start.${sub}Z"
+}
+
+priv fn iso() -> str needs {std.sys.Clock} {stamp(now())}
+
+priv fn millis(s:str) -> u64 {
+    if s=="9999-12-31T23:59:59.000Z" {return 253402300799000}
+    let ts=std.time.parse_rfc3339(s) ?? return 0
+    if ts.ns<0 {return 0}
+    (ts.ns/1000000).to_u64()
+}
+
+priv fn norm(s:str) -> str {
+    let t=std.text.ascii_lower_str(js_trim(s))
+    if address_status(t)!=1 {return ""}
+    t
+}
+
+priv fn owner_of(s:str) -> str {
+    let at=std.bytes.find_byte(s,0,s.len(),64)
+    if at==s.len() {return ""}
+    let dot=std.bytes.find_byte(s,at+1,s.len(),46)
+    s[at+1..dot].clone()
+}

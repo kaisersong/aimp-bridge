@@ -1,0 +1,33 @@
+namespace aimp
+
+// Never authorize on a path selected by a CLI override or by a changed
+// environment. The host compares resolved URLs and never gives us the key.
+@export("aimp_preflight_binding") pub fn aimp_preflight_binding(key: u32, device: u32, relay: u32, owner: u32, explicit: u32, implicit: u32) -> u32 {
+    if key == 1 && device == 1 && relay == 1 && owner == 1 && explicit == 1 && implicit == 1 { return 1 }
+    0
+}
+
+@export("aimp_preflight_options") pub fn aimp_preflight_options(peers: u32, flows: u32, value: [u8], dirs: u32, dir: u32) -> u32 {
+    let flow = std.text.from_utf8_slice(value) ?? return 0
+    if peers != 1 || flows != 1 || flow != "proposal-return" { return 0 }
+    if dirs == 0 || dirs == 1 && dir == 1 { return 1 }
+    0
+}
+
+// A successful grant projection still says nothing about device presence,
+// consent to this particular job, or automated delivery.
+@export("aimp_preflight_frame") pub fn aimp_preflight_frame(status: u32, mut dst: [u8]) -> u32 {
+    let out = "{\"flow\":\"proposal-return\",\"device\":\"unchecked\",\"acceptance\":\"unknown\",\"automation\":\"unknown\",\"proposal_round_trip\":false"
+    if status == 1 { out.push(",\"outbound\":\"unknown\",\"next\":\"check_enrollment\"") }
+    else if status == 2 { out.push(",\"outbound\":\"unsupported\",\"next\":\"check_usage\"") }
+    else if status != 0 { return 0 }
+    out.push("}")
+    emit_text(out,mut dst)
+}
+
+@export("aimp_preflight_exit") pub fn aimp_preflight_exit(value: [u8]) -> u32 {
+    let outcome = std.text.from_utf8_slice(value) ?? return 1
+    if outcome == "unsupported" { return 2 }
+    if cli_in(outcome,"tier_matched,tier_insufficient,unavailable") { return 0 }
+    1
+}

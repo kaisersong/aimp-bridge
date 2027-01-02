@@ -1,3 +1,4 @@
+import {bloodNumber,bloodReal} from "@aimp-relay/protocol";
 import {it,expect,vi} from "vitest";
 import {once} from "node:events";
 import {WebSocketServer,type WebSocket} from "ws";
@@ -81,14 +82,11 @@ it("requires the bound conversation and an idle composer, never overwrites a dra
 it("sends only the constant notice, without executing, fetching or replaying a task",async()=>{
   const e=event(),body=notice(e.event);
   const calls:object[][]=[],states:string[]=[];
-  const host={verify:async()=>{},presence:async()=>presence,window:async()=>target,read:async()=>view(calls.length===1?body:""),
+  const host={verify:async()=>{},presence:async()=>presence,window:async()=>target,read:async()=>calls.length===2?published(view(),body):view(calls.length===1?body:""),
     steps:async(_t:typeof target,steps:object[])=>{
       calls.push(steps);
       if(calls.length===1)return view(body);
-      const result=view();
-      result.elements.push({role:"AXStaticText",value:body});
-      result.total_element_count++;result.returned_element_count++;
-      return result;
+      return published(view(),body);
     }};
   await notifyMuse(binding,e,s=>states.push(s),host);
   expect(states).toEqual(["offline","committing","visible"]);
@@ -241,10 +239,10 @@ it("rechecks the two notices and the local proof before the one irreversible cli
   for(const fault of ["lostRow","revoked","none"]){
     const calls:object[][]=[];
     const host={verify:async()=>{},presence:async()=>presence,window:async()=>target,
-      read:async()=>!calls.length?recent():fault==="lostRow"?view(body):recent(body),
+      read:async()=>!calls.length?recent():calls.length===2?published(recent(),body):fault==="lostRow"?view(body):recent(body),
       steps:async(_t:typeof target,actions:object[])=>{
         calls.push(actions);
-        return calls.length===1?recent(body):addRow(recent(),{role:"AXStaticText",value:"用户消息："+body});
+        return calls.length===1?recent(body):published(recent(),body);
       }};
     let checked=0;
     const operation=notifyMuse(binding,e,()=>{},host,undefined,false,()=>{
@@ -253,7 +251,7 @@ it("rechecks the two notices and the local proof before the one irreversible cli
     });
     if(fault==="none"){await operation;expect(calls[1]).toEqual([{click:{element_token:"submit"}}]);}
     else{await expect(operation).rejects.toThrow();expect(calls).toHaveLength(1);}
-    expect(checked).toBe(3);
+    expect(checked).toBe(fault==="none"?4:3);
   }
 });
 
@@ -280,6 +278,18 @@ it("pins the same two successful and reserved events across restarts, never rota
     const pair=noticePair(log(),file,lease,"host");
     expect(pair.events).toEqual(pinned.events);
     const original=log();
+    const records=original.trimEnd().split("\n").map(line=>JSON.parse(line));
+    const navigation=records.flatMap(row=>row.state==="offline"
+      ? [row,{...row,state:"locating_main"},{...row,state:"main_verified"}] : [row]);
+    const encode=(history:object[])=>history.map(row=>JSON.stringify(row)).join("\n")+"\n";
+    // Only two real, ordered transitions can document navigation.
+    expect(noticePair(encode(navigation),file,lease,"host",pair.pin)).toEqual(pair);
+    const joined=original.replace('"offline"','"offline,locating_main,main_verified"');
+    const duplicate=original.replace('"state":"offline"','"st\\u0061te":"stopped","state":"offline"');
+    const swapped=encode(navigation.map(r=>r.state==="locating_main"?{...r,state:"main_verified"}:r));
+    for(const invalid of [joined,duplicate,swapped]) {
+      expect(()=>noticePair(invalid,file,lease,"host",pair.pin)).toThrow(/proof_unavailable/);
+    }
     add(2);
     expect(noticePair(log(),file,lease,"host",pair.pin)).toEqual(pair);
     expect(noticePair(log(),file,lease,"host").pin).not.toBe(pair.pin);
@@ -301,6 +311,15 @@ function topic(text=""):WindowView{
   return {...view(),elements,total_element_count:elements.length,returned_element_count:elements.length};
 }
 
+function published(s:WindowView,body:string):WindowView{
+  const input=s.elements.find(r=>r.role==="AXTextArea")!;
+  const n=input.element_index!;
+  s.elements.splice(n,0,{role:"AXStaticText",parent_index:input.parent_index,element_index:n,value:"用户消息："+body});
+  input.element_index=n+1;
+  s.total_element_count++;s.returned_element_count++;
+  return s;
+}
+
 function addRow(s:WindowView,row:WindowView["elements"][number]):WindowView{
   const elements=s.elements.concat(row);
   return {...s,elements,total_element_count:elements.length,returned_element_count:elements.length};
@@ -317,7 +336,7 @@ function uiFlow(first:WindowView,after:WindowView=view()){
     steps:async(_t:typeof target,steps:object[])=>{
       calls.push(steps);
       if(JSON.stringify(steps)===JSON.stringify([{click:{element_token:"main"}}]))current=after;
-      else current=steps.length===2?view(body):addRow(view(),{role:"AXStaticText",value:body});
+      else current=steps.length===2?view(body):published(view(),body);
       return current;
     }};
   return {host,calls,states,e,log:(s:string)=>{states.push(s);}};
@@ -485,7 +504,7 @@ function pinnedTopic(){
       calls.push(steps);
       if(calls.length===1)screen=recent();
       else if(calls.length===2)screen=recent(body);
-      else screen=addRow(recent(),{role:"AXStaticText",value:"用户消息："+body});
+      else screen=published(recent(),body);
       return screen;
     }};
   return {e,calls,states,host,log:(state:string)=>{states.push(state);}};
@@ -500,7 +519,7 @@ it("only reports needs_main on check and submits once after navigating with a pi
   expect(calls).toEqual([[{click:{element_token:"main"}}],
     [{click:{element_token:"composer"}},{type_text:{element_token:"composer",text:notice(e.event)}}],
     [{click:{element_token:"submit"}}]]);
-  expect(proof).toHaveBeenCalledTimes(5);
+  expect(proof).toHaveBeenCalledTimes(6); // includes final observation
   expect(states).toEqual(["offline","locating_main","main_verified","committing","visible"]);
 });
 
@@ -511,7 +530,7 @@ it("does not navigate from an already verified main chat when navigation is perm
   host.steps=async(_target,steps)=>{
     calls.push(steps);
     screen=calls.length===1?recent(notice(e.event)):
-      addRow(recent(),{role:"AXStaticText",value:"用户消息："+notice(e.event)});
+      published(recent(),notice(e.event));
     return screen;
   };
   expect((await probeMuse(binding,host,true,pinned)).needsMain).toBe(false);
@@ -606,4 +625,116 @@ it("accepts the exact Muse unread badge only in the unique sidebar slot",async()
   await notifyMuse(binding,e,log,host,undefined,true,()=>pinned);
   expect(calls).toHaveLength(3);
   expect(calls[0]).toEqual([{click:{element_token:"main"}}]);
+});
+
+it("retains only the two pinned receipts past deduplication, bounded by the maximum lease",()=>{
+  const dir=mkdtempSync(join(tmpdir(),"aimp-wake-window-"));
+  try{
+    const day=86400000;
+    const pair=["wake_"+"3".repeat(32),"wake_"+"4".repeat(32)] as const;
+    locked(dir,db=>{
+      db.exec("CREATE TABLE wake_log(event TEXT PRIMARY KEY,message TEXT UNIQUE,at INTEGER NOT NULL)");
+      [pair[0],pair[1],"expired","recent"].forEach((id,i)=>{
+        db.prepare("INSERT INTO wake_log VALUES (?,?,?)").run(id,"msg"+i,Date.now()-[29,8,8,6][i]!*day);
+      });
+    });
+    const e=event();
+    expect(reserveNotification(dir,e,pair)).toBe(true);
+    const kept=()=>locked(dir,db=>db.prepare("SELECT event FROM wake_log").all().map(r=>r.event).sort());
+    expect(kept()).toEqual([...pair,"recent",e.event].sort());
+    locked(dir,db=>db.prepare("UPDATE wake_log SET at=? WHERE event=?").run(Date.now()-31*day,pair[0]));
+    expect(reserveNotification(dir,e,pair)).toBe(false);
+    expect(kept()).toEqual([pair[1],"recent",e.event].sort());
+    expect(reserveNotification(dir,e)).toBe(false);
+    expect(kept()).toEqual(["recent",e.event].sort());
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});
+
+it.each(["duplicate","payload","wrong_phase","duplicate_event","outlives_grant"])(
+  "does not expose a wake callback on an invalid %s control frame",async variant=>{
+    const pin=lease();
+    if(variant==="outlives_grant")pin.expires=Date.now()+20_000;
+    let callbacks=0;
+    const server=await localHost(ws=>{
+      const ready=JSON.stringify({type:"host.ready",revision:pin.revision,expires:pin.expires});
+      if(variant==="duplicate")ws.send(ready.replace("{",'{\"revision\":\"stale\",'));
+      else if(variant==="payload")ws.send(ready.replace("{",'{\"body\":\"not a control field\",'));
+      else if(variant==="wrong_phase")ws.send(JSON.stringify(event()));
+      else ws.send(ready);
+      const frame=JSON.stringify(event());
+      ws.send(variant==="duplicate_event"?frame.replace("{",'{\"type\":\"other\",'):frame);
+      ws.close(4003);
+    });
+    try{
+      await expect(watchHostEvents(server.cfg,{signal:server.ac.signal,lease:pin,event:async()=>{callbacks++;}}))
+        .rejects.toThrow("host_wake_unauthorized");
+      expect(callbacks).toBe(0);
+      expect(server.attempts()).toBe(1);
+    }finally{await server.close()}
+  });
+
+it("validates the exact wake reply, revision, route and deadline before recording authority",()=>{
+  const receipt={state:"authorized",sender,recipient,expires:5000,revision:"a".repeat(32)};
+  const check=(raw:string,verb="authorize")=>bloodNumber("wake_receipt",raw,verb,sender,recipient,5000n);
+  const valid=JSON.stringify(receipt);
+  expect(check(valid)).toBe(1);
+  expect(check(valid.replace('"sender"', '"sen\\u0064er":"other","sender"'))).toBe(0);
+  for(const override of [{state:"revoked"},{sender:recipient},{expires:5001},{revision:"other"},{message:"extra"}]){
+    expect(check(JSON.stringify({...receipt,...override}))).toBe(0);
+  }
+  expect(check('{"state":"revoked"}',"revoke")).toBe(2);
+  expect(check('{"state":"revoked","other":true}',"revoke")).toBe(0);
+  expect(bloodNumber("wake_grant","same-account","self",1)).toBe(1);
+  expect(bloodNumber("wake_grant",receipt.revision,"link:"+receipt.revision,1)).toBe(1);
+  expect(bloodNumber("wake_grant",receipt.revision,"link:"+receipt.revision,0)).toBe(0);
+  expect(bloodNumber("wake_grant","bad","link:bad",1)).toBe(0);
+});
+
+it("keeps long leases within the timer range and caps reconnect delay",()=>{
+  const delay=(mode:number,t:number)=>bloodNumber("wake_timer",mode,bloodReal(t));
+  expect([-1,0,1,500,86400000,30*86400000].map(t=>delay(0,t))).toEqual([0,0,1,500,86400000,86400000]);
+  expect([0,1000,2000,4000,8000,16000,32000,60000].map(t=>delay(1,t))).toEqual([1000,2000,4000,8000,16000,32000,60000,60000]);
+});
+
+it("requires a typed live local identity and two distinct remote node identities",()=>{
+  for(const local of [{Online:"false"},{ID:33},{UserID:"1"},{ID:" "},{UserID:-1},{UserID:0.1}]){
+    const bad={...mesh,Self:{...mesh.Self,...local},Peer:{
+      a:{...mesh.Peer.a,UserID:local.UserID??1},b:{...mesh.Peer.b,UserID:local.UserID??1},
+    }};
+    expect(()=>probeNodes(bad as any,names)).toThrow("host_presence_unavailable");
+  }
+  for(const part of [{ID:"host"},{ID:35},{ID:" "},{DNSName:7},{LastSeen:2024}]){
+    const bad={...mesh,Peer:{...mesh.Peer,a:{...mesh.Peer.a,...part}}};
+    expect(()=>probeNodes(bad as any,names)).toThrow("host_presence_unavailable");
+  }
+  expect(()=>probeNodes({...mesh,Peer:{...mesh.Peer,b:{...mesh.Peer.b,ID:"a"}}},names)).toThrow("invalid_node_pair");
+});
+
+it("does not infer continuous idleness across a wall-clock jump while observing the VM",async()=>{
+  vi.useFakeTimers();
+  try{
+    const skewed={...mesh,Peer:{...mesh.Peer,a:{...mesh.Peer.a,LastSeen:new Date(Date.now()+240_000).toISOString()}}};
+    const flow=uiFlow(view());
+    flow.host.presence=async()=>probeNodes(skewed,names);
+    const work=notifyMuse(binding,flow.e,flow.log,flow.host);
+    await vi.advanceTimersByTimeAsync(3000);
+    vi.setSystemTime(Date.now()+15000);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await work;
+    expect(flow.host.read).not.toHaveBeenCalled();
+    expect(flow.calls).toHaveLength(0);
+  }finally{vi.useRealTimers();}
+});
+
+it("keeps the original host event fixed through the offline probes",async()=>{
+  const flow=uiFlow(view());
+  flow.host.presence=async()=>{flow.e.event="wake_"+"c".repeat(32);return presence;};
+  await expect(notifyMuse(binding,flow.e,flow.log,flow.host)).rejects.toThrow("host_state_changed");
+  expect(flow.calls).toHaveLength(0);
+});
+
+it("only interpolates a canonical wake ID into the authorized text",()=>{
+  const id="wake_"+"d".repeat(32);
+  expect(notice(id)).toBe("AIMP 唤醒通知 "+id+"。请确认云虚拟机已就绪，仅回显通知编号和本次系统 boot_id 前 8 位。不要手动收件、启动服务、处理或转发任务。");
+  for(const bad of [id+" ",id+"\n",id.slice(0,-1),id.toUpperCase(),id+"a","",id.replace("d","某")])expect(()=>notice(bad)).toThrow("invalid_host_event");
 });

@@ -1,4 +1,5 @@
-import { expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
+import { expect, it, vi, onTestFinished } from "vitest";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -13,16 +14,20 @@ function setup(cleanup:(fn:()=>void)=>void) {
   cleanup(()=>rmSync(dataDir,{recursive:true,force:true}));
   const now=Date.now();
   const policy={from,since:now-1000,until:now+60000};
-  const e={from,to,sender_key_id:"device-key",sig:"signed",payload_hash:"hash",sent_at:new Date(now).toISOString(),
+  const key=Buffer.alloc(32,7);
+  const fingerprint="SHA256:"+createHash("sha256").update(key).digest("base64");
+  const e={from,to,sender_key_id:fingerprint,sig:"signed",payload_hash:"hash",sent_at:new Date(now).toISOString(),
     expires_at:new Date(now+60000).toISOString(),payload:{act:"propose",id:"evt",thread_id:"thr",aimp:"1.0",source_level:"peer",ts:new Date(now).toISOString(),
       from:"agent://alice.aimp.space/desk",to:["agent://bob.aimp.space/bot"],body:"sum"}} as RelayEnvelope;
   const friend={status:"active",handle:"alice",my_exposed_agents:[{address:to,tier:"L2"}],
     peer_exposed_agents:[{address:from,tier:"L2"}]};
   const cfg={address:to, deviceId:"device",relayUrl:"https://relay.invalid"};
   const inbox:{outer:RelayEnvelope}[]=[];
-  const mock={store:{dataDir,requireConfig:()=>cfg,loadInbox:()=>inbox,
-      loadPins:()=>({[from]:{keyFingerprint:"device-key",publicKeyB64:"pinned"}})},
-    resolveAddress:vi.fn(async()=>({address:from,devices:[{key_fingerprint:"device-key",public_key_b64:"pinned"}]})),
+  const keyPair={keyFingerprint:"local-key"};
+  const mock={pinEnrollment:AimpBridgeClient.prototype.pinEnrollment,
+    store:{dataDir,loadKeyPair:()=>keyPair,requireConfig:()=>cfg,loadInbox:()=>inbox,
+      loadPins:()=>({[from]:{address:from,keyFingerprint:fingerprint,publicKeyB64:key.toString("base64")}})},
+    resolveAddress:vi.fn(async()=>({address:from,devices:[{device_id:"device",key_fingerprint:fingerprint,public_key_b64:key.toString("base64")}]})),
     processInboundEnvelope:vi.fn(),listFriends:vi.fn(async()=>({friends:[friend]})),
     sendMessage:vi.fn(async()=>({id:"reply",status:"waiting"})),
     getPendingMessages:vi.fn(async()=>({messages:[{id:"1",envelope:e,status:"waiting"}]})),
@@ -32,7 +37,15 @@ function setup(cleanup:(fn:()=>void)=>void) {
   const dir=join(dataDir,"auto-reply");
   const file=()=>join(dir,readdirSync(dir).find(n=>n.endsWith(".json"))!);
   const claim=()=>JSON.parse(readFileSync(file(),"utf8"));
-  return {service,turn,mock,e,friend,inbox,cfg,file,claim,policy};
+  return {service,turn,mock,e,friend,inbox,cfg,file,claim,policy,keyPair};
+}
+
+function wireAttempt(call:unknown){
+  // The signed inputs survive restart. Each process must supply its own
+  // live authority callback, which is deliberately not serialized.
+  const [to,text,{checkEnrollment,...wire}]=call as [string,string,{checkEnrollment:()=>boolean}];
+  expect(checkEnrollment()).toBe(true);
+  return [to,text,wire];
 }
 
 function clock(cleanup:(fn:()=>void)=>void) {
@@ -52,7 +65,7 @@ it("only delivers once across polling, parallel claims and restart; preserves th
   expect(turn).toHaveBeenCalledTimes(1);
   expect(mock.sendMessage).toHaveBeenCalledTimes(1);
   expect(mock.sendMessage).toHaveBeenCalledWith(from,"result",expect.objectContaining({threadId:"thr",act:"deliver"}));
-  expect(mock.ackPendingMessages).toHaveBeenCalledWith(["1"]);
+  expect(mock.ackPendingMessages).toHaveBeenCalledWith(["1"],undefined,undefined,expect.any(Function));
 });
 it("never wakes on history, other senders, chats, execution requests, unsigned or L1 proposals",async({onTestFinished})=>{
   const {service,e,mock,turn,friend}=setup(onTestFinished);
@@ -106,7 +119,7 @@ it("resumes a lost receipt from the signed local inbox after restart without rer
   await Promise.all([service().scan(),service().scan()]);
   expect(turn).toHaveBeenCalledTimes(1);
   expect(mock.sendMessage).toHaveBeenCalledTimes(2);
-  expect(mock.sendMessage.mock.calls[1]).toEqual(mock.sendMessage.mock.calls[0]);
+  expect(wireAttempt(mock.sendMessage.mock.calls[1])).toEqual(wireAttempt(mock.sendMessage.mock.calls[0]));
   expect(mock.processInboundEnvelope).toHaveBeenCalledTimes(2);
   expect(claim()).toMatchObject({state:"sent",attempt:2,reply:"reply"});
   expect(claim().delivery).toBeUndefined();
@@ -125,7 +138,7 @@ it("keeps a finished result if connectivity drops before the second permission c
   await service().scan();
   expect(mock.sendMessage).toHaveBeenCalledTimes(1);
   expect(turn).toHaveBeenCalledTimes(1);
-  expect(mock.ackPendingMessages).toHaveBeenCalledWith(["1"]);
+  expect(mock.ackPendingMessages).toHaveBeenCalledWith(["1"],undefined,undefined,expect.any(Function));
 });
 
 it.for(["L1","device","signature","expired","pin"])("rejects an unsafe delivery retry (%s)",async(reason,{onTestFinished})=>{
@@ -182,7 +195,7 @@ it("recovers an interrupted send only when it has a stable delivery identity",as
   writeFileSync(file(),sending);
   await service().scan();
   expect(mock.sendMessage).toHaveBeenCalledTimes(2);
-  expect(mock.sendMessage.mock.calls[1]).toEqual(mock.sendMessage.mock.calls[0]);
+  expect(wireAttempt(mock.sendMessage.mock.calls[1])).toEqual(wireAttempt(mock.sendMessage.mock.calls[0]));
   expect(turn).toHaveBeenCalledTimes(1);
 });
 
@@ -241,7 +254,7 @@ it("archives a full page of verified chat without waking or acknowledging held m
   await service().scan();
   expect(turn).not.toHaveBeenCalled();
   expect(mock.processInboundEnvelope).toHaveBeenCalledTimes(99);
-  expect(mock.ackPendingMessages).toHaveBeenCalledWith(Array.from({length:99},(_,i)=>String(i+1)));
+  expect(mock.ackPendingMessages).toHaveBeenCalledWith(Array.from({length:99},(_,i)=>String(i+1)),undefined,undefined,expect.any(Function));
 });
 
 it("stores an authorized result before ACK without a model turn, including a lost ACK",async({onTestFinished})=>{
@@ -254,7 +267,7 @@ it("stores an authorized result before ACK without a model turn, including a los
   await expect(service().scan()).rejects.toThrow("lost ACK");
   await service().scan();
   expect(mock.ackPendingMessages).toHaveBeenCalledTimes(2);
-  expect(mock.ackPendingMessages).toHaveBeenLastCalledWith(["1"]);
+  expect(mock.ackPendingMessages).toHaveBeenLastCalledWith(["1"],undefined,undefined,expect.any(Function));
   expect(mock.sendMessage).not.toHaveBeenCalled();
   expect(turn).not.toHaveBeenCalled();
 });
@@ -306,4 +319,92 @@ it("isolates two tracked questions on one thread, but preserves the legacy deliv
   expect(mock.sendMessage).toHaveBeenLastCalledWith(from,"answer a",expect.objectContaining({replyTo:first.payload.id,threadId:"thr"}));
   expect(mock.sendMessage).toHaveBeenCalledTimes(2);
   expect(turn).toHaveBeenCalledTimes(2);
+});
+
+it.each(["answer","nonce","legacy"])("checks stable retry data after restart (%s)",async(change)=>{
+  const {advance}=clock(onTestFinished);
+  const {service,mock,turn,file,claim}=setup(onTestFinished);
+  mock.sendMessage.mockRejectedValueOnce(new Error("timeout"));
+  await service().scan();
+  const retry=claim();
+  expect(retry.deliveryCheck).toMatch(/^[a-f0-9]{64}$/);
+  if(change==="answer")retry.delivery.answer="changed on disk";
+  if(change==="nonce")retry.delivery.identity.nonce="f".repeat(32);
+  if(change==="legacy")delete retry.deliveryCheck;
+  writeFileSync(file(),JSON.stringify(retry));
+  advance(10000);
+  await service().scan();
+  expect(turn).toHaveBeenCalledTimes(1);
+  expect(mock.sendMessage).toHaveBeenCalledTimes(change==="legacy"?2:1);
+  expect(claim().state).toBe(change==="legacy"?"sent":"blocked");
+});
+
+it.each(["duplicate","wrong reference","future identity","unrecognized failure"])(
+  "does not resubmit an ambiguous or unrelated legacy claim (%s)",async(change)=>{
+    const {advance}=clock(onTestFinished);
+    const {service,mock,turn,file,claim,e}=setup(onTestFinished);
+    e.payload.id="evt_r1_"+"1".repeat(32);
+    mock.sendMessage.mockRejectedValueOnce(new Error("timeout"));
+    await service().scan();
+    const retry=claim();
+    expect(retry.delivery.replyTo).toBe(e.payload.id);
+    delete retry.deliveryCheck;
+    if(change==="wrong reference")retry.delivery.replyTo="evt_r1_"+"2".repeat(32);
+    if(change==="future identity")retry.delivery.identity.timestamp=new Date(Date.now()+30000).toISOString();
+    if(change==="unrecognized failure")retry.delivery.failure="success";
+    const raw=JSON.stringify(retry);
+    writeFileSync(file(),change==="duplicate"?raw.replace("{",'{"st\\u0061te":"blocked",'):raw);
+    advance(10000);
+    await service().scan();
+    expect(turn).toHaveBeenCalledTimes(1);
+    expect(mock.sendMessage).toHaveBeenCalledTimes(1);
+    expect(mock.ackPendingMessages).not.toHaveBeenCalled();
+  });
+
+it.for(["disabled","device","key","expiry"])("does not ACK a batch after losing its receiver (%s)",async(change,{onTestFinished})=>{
+  const {advance}=clock(onTestFinished);
+  const {service,mock,e,cfg,keyPair,inbox,turn}=setup(onTestFinished);
+  let active=true;
+  const worker=service(()=>active);
+  const reply={...e,id:"1",payload:{...e.payload,act:"deliver" as const,reply_to:"evt_r1_"+"c".repeat(32)}};
+  mock.getPendingMessages.mockResolvedValueOnce({messages:[{id:"1",status:"waiting",envelope:reply}]});
+  mock.processInboundEnvelope.mockImplementationOnce(async()=>{
+    inbox.push({outer:reply});
+    if(change==="disabled")active=false;
+    if(change==="device")cfg.deviceId="other";
+    if(change==="key")keyPair.keyFingerprint="other";
+    if(change==="expiry")advance(60000);
+  });
+  await worker.scan();
+  expect(mock.processInboundEnvelope).toHaveBeenCalledTimes(1);
+  expect(mock.ackPendingMessages).not.toHaveBeenCalled();
+  expect(turn).not.toHaveBeenCalled();
+});
+
+it.for(["timeout","unavailable","invalid_result"])("classifies signed task failures before sending (%s)",async(code,{onTestFinished})=>{
+  const {service,mock,e,turn}=setup(onTestFinished);
+  e.payload.id="evt_r1_"+"d".repeat(32);
+  if(code==="invalid_result")turn.mockResolvedValueOnce("bad\u0000result");
+  else turn.mockRejectedValueOnce(new Error(code==="timeout"?"xiaok_turn_timeout":"provider"));
+  await service().scan();
+  expect(mock.sendMessage).toHaveBeenCalledTimes(1);
+  expect(mock.sendMessage).toHaveBeenCalledWith(from,expect.any(String),expect.objectContaining({
+    replyTo:e.payload.id,failure:code,checkEnrollment:expect.any(Function),
+  }));
+});
+
+it("carries the service grant up to both signed POST boundaries",async({onTestFinished})=>{
+  const {service,mock,cfg}=setup(onTestFinished);
+  let running=true;
+  await service(()=>running).scan();
+  const delivery=vi.mocked(mock.sendMessage).mock.calls[0] as unknown as [string,string,{checkEnrollment:()=>boolean}];
+  const ack=vi.mocked(mock.ackPendingMessages).mock.calls[0] as unknown as [string[],unknown,unknown,()=>boolean];
+  expect(delivery[2].checkEnrollment()).toBe(true);
+  expect(ack[3]()).toBe(true);
+  running=false;
+  expect(delivery[2].checkEnrollment()).toBe(false);
+  expect(ack[3]()).toBe(false);
+  running=true;cfg.deviceId="replaced";
+  expect(delivery[2].checkEnrollment()).toBe(false);
+  expect(ack[3]()).toBe(false);
 });

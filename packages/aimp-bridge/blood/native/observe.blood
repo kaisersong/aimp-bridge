@@ -1,0 +1,216 @@
+namespace aimp
+
+priv fn receiver_stamp(s:Session) -> str {
+    sha(arr([q(s.address),q(s.device),raw(s.cfg,"relayUrl"),q(s.base),q(s.fp)]))
+}
+
+priv fn authorized(s:Session,policy:str) -> bool {
+    aimp_receiver_policy(bit(s.address==j(policy,"address")),bit(j(policy,"revision").starts_with("receiver_")),
+        bit(has(policy,"receiver")),bit(receiver_stamp(s)==j(policy,"receiver")))==1
+}
+
+priv fn has_receiver(s:Session) -> bool needs {Platform,std.sys.Clock} {
+    let policy=record(join_path(s.dir,"service.json")) ?? return false
+    aimp_wait_receiver(0,bit(raw(policy,"disabled")!="true"),bit(authorized(s,policy)),now().to_f64(),
+        millis(j(policy,"until")).to_f64())==1
+}
+
+priv fn nullable(value:str) -> str {or_text(value,"null")}
+
+priv fn wait_view(r:str,outcome:str,answer:str="",issue:str="") -> str {
+    let task=aimp_task(bit(j(r,"act")=="propose"),bit(j(r,"state")=="replied"),bit(!answer.is_empty()),bit(has(answer,"failure_code")))
+    let label=if task==2 {q("failed")} else if task==1 {q("completed")} else {""}
+    obj(["id",nullable(raw(r,"id")),"status",nullable(or_text(raw(r,"delivery"),raw(r,"status"))),
+        "to",raw(r,"peer"),"act",raw(r,"act"),"inner_id",raw(r,"request"),"thread_id",raw(r,"thread"),
+        "reply_to","null","wait_id",raw(r,"wait"),"submission",raw(r,"submission"),
+        "delivery_status",nullable(raw(r,"delivery")),"observed_at",nullable(raw(r,"observed")),
+        "reply_state",raw(r,"state"),"wait_outcome",q(outcome),"resent","false",
+        "task_state",label,"failure_code",if task==2 {raw(answer,"failure_code")} else {""},
+        "reason",maybe_text(or_text(j(r,"reason"),issue)),"reply",answer.clone()])
+}
+
+priv fn checked_row(s:Session,prior:str) -> str needs { Platform } fails { BridgeFault } {
+    current(s)?
+    let r=wait_row(s,j(prior,"wait"))?
+    ensure(!r.is_empty(),"wait_not_found")?
+    guard_wait(prior,r)?
+    r
+}
+
+priv fn live_match(s:Session,r:str,e:str,received:u64) -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let peer=j(r,"peer")
+    let fp=j(r,"pin")
+    let pin=get_pin(s,peer)?
+    ensure(pin_matches(pin,peer,fp),"reply_key_changed")?
+    ensure(can_match(r,1,received) && verify_envelope(e,j(pin,"publicKeyB64"),true,received),"reply_record_invalid")?
+    if j(r,"state")=="pending" {
+        let _=peer_access(s,peer,j(r,"act")=="propose",fp,j(r,"grant"))?
+        lock_index(s.dir)?
+        let active=checked_row(s,r)?
+        if can_match(active,2,now(),j(e,"sig")) {
+            active=patch(active,["match",match_pointer(e),"state",q("replied"),"failure",maybe_text(failure_code(raw(e,"payload")))])
+            save_wait(active)?
+        }
+        commit()?
+        if !can_match(active,3,now(),j(e,"sig")) {return ""}
+    }
+    current(s)?
+    ensure(get_pin(s,peer)?==pin,"reply_key_changed")?
+    display_entry(downgrade(e,stamp(received)))
+}
+
+priv fn resolve_match(s:Session,r:str,check_access:bool) -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let found=raw(r,"match")
+    for row in inbox(s)? {
+        let e=raw(row,"outer")
+        if !matches_reply(e,r) {continue}
+        if !found.is_empty() && (j(e,"id")!=j(found,"envelope") || j(e,"sig")!=j(found,"sig") ||
+            j(e,"payload_hash")!=j(found,"hash")) {continue}
+        return live_match(s,r,e,millis(j(row,"receivedAt")))?
+    }
+    ensure(found.is_empty(),"reply_record_missing")?
+    if check_access {let _=peer_access(s,j(r,"peer"),j(r,"act")=="propose",j(r,"pin"),j(r,"grant"))?}
+    ""
+}
+
+priv fn observe_receipt(s:Session,r:str,budget:u32) -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let id=j(r,"id")
+    let peer=j(r,"peer")
+    if id.is_empty() || cli_in(j(r,"delivery"),"delivered,expired") {return r.clone()}
+    let observed=message_status(s,id,peer,budget)?
+    let status=j(observed,"status")
+    let code=aimp_receipt_code(status)
+    ensure(aimp_receipt_binding(bit(id==j(observed,"id")),bit(j(observed,"sender_address")==s.address),
+        bit(has(observed,"recipient")),bit(j(observed,"recipient")==peer),code)==1,"receipt_mismatch")?
+    lock_index(s.dir)?
+    let active=checked_row(s,r)?
+    let effect=aimp_receipt(aimp_receipt_code(j(active,"delivery")),code,bit(j(active,"state")=="pending"),bit(has(active,"match")))
+    if effect!=0 {
+        active=patch(active,["observed","${now()}","delivery",q(status)])
+        if effect==2 {active=patch(active,["state",q("closed"),"reason",q("expired")])}
+        save_wait(active)?
+    }
+    commit()?
+    active
+}
+
+priv fn finish_wait(s:Session,r:str,outcome:str,answer:str,issue:str) -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let id=j(r,"wait")
+    let row=read_wait(s,id,r)?
+    let problem=issue.clone()
+    let plan=aimp_check_receipt(bit(has(row,"id")),j(row,"delivery"),bit(outcome=="matched"),j(row,"state"),j(row,"reason"))
+    let end=now()+wait_limit("receipt")
+    let attempt:u32=0
+    while plan>0 && outcome!="not_waited" {
+        let t=now()
+        if t>=end {problem="receipt_pending";break}
+        row=observe_receipt(s,row,(end-t).to_u32()) catch {
+            BridgeFault.Issue {..} => {Platform.close();problem="receipt_unavailable";break}
+        }
+        if problem=="receipt_unavailable" {problem=""}
+        let pause=aimp_receipt_pause(plan,j(row,"delivery"),attempt)
+        if pause==0 {
+            if plan==2 && j(row,"delivery")=="waiting" {problem="receipt_pending"}
+            break
+        }
+        std.time.sleep(std.time.millis(pause.to_i64()))
+        attempt+=1
+    }
+    wait_view(read_wait(s,id,row)?,outcome,answer,problem)
+}
+
+// Each pending wait advances in short steps. MCP must continue to consume
+// the same WebSocket, subscriptions and cancellation frames between steps.
+priv struct ReplyWatch {
+    session:Session, id:str, ms:u64, end:u64, initial:bool, first:bool,
+    row:str, issue:str, next_scan:u64, next_pull:u64, due:u64
+}
+
+priv fn watch(s:Session,id:str,ms:u64,initial:bool) -> ReplyWatch needs {std.sys.Clock} fails { BridgeFault } {
+    ensure(ms<=wait_limit("maximum"),"invalid_wait_timeout")?
+    let end=now()+if ms==0 {wait_limit("readOnce")} else {ms}
+    ReplyWatch {session:s.clone(),id:id.clone(),ms,end,initial,first:true,row:"",issue:"",next_scan:0,next_pull:0,due:0}
+}
+
+priv fn watch_step(mut w:ReplyWatch,connected:bool,cancelled:bool) -> str needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let s=w.session
+    let id=w.id
+    let r=read_wait(s,id,w.row)?
+    if cancelled {return wait_view(r,"cancelled")}
+    let receiver=connected || has_receiver(s)
+    let t=now()
+    if t>=w.end {return finish_wait(s,r,if w.ms==0 {"not_waited"} else {"timeout"},"",w.issue)?}
+    let plan=aimp_wait_plan(j(r,"state"),j(r,"reason"),j(r,"delivery"),bit(w.first),bit(w.initial),bit(has(r,"match")),
+        bit(receiver),bit(w.ms>0),w.next_scan.to_f64(),w.next_pull.to_f64(),t.to_f64())
+    if plan&1!=0 {return finish_wait(s,r,"stopped","",w.issue)?}
+    if plan&2!=0 {return wait_view(r,"stopped")}
+    if plan&4!=0 {
+        r=observe_receipt(s,r,(w.end-t).to_u32()) catch {
+            BridgeFault.Issue {..} => {Platform.close();w.issue="receipt_unavailable";r.clone()}
+        }
+        if j(r,"state")=="closed" {return wait_view(r,"stopped")}
+    }
+    if plan&8!=0 {
+        w.next_scan=now()+wait_limit("scan")
+        let answer=resolve_match(s,r,plan&16!=0) catch {
+            BridgeFault.Issue {why} => {
+                Platform.close()
+                if why.starts_with("reply_record_") || why=="wait_index_mismatch" || why=="enrollment_changed" {
+                    fail .Issue {why}
+                }
+                if cli_in(why,"reply_key_changed,reply_access_changed,inbox_pin_changed") {
+                    lock_index(s.dir)?
+                    let active=checked_row(s,r)?
+                    if j(active,"state")=="pending" {
+                        active=patch(active,["state",q("blocked"),"reason",q(why)])
+                        save_wait(active)?
+                    }
+                    commit()?
+                    return wait_view(active,"stopped","",why)
+                }
+                w.issue="reply_verification_pending"
+                ""
+            }
+        }
+        if !answer.is_empty() {
+            if plan&32!=0 {let _=sync_mail(s,true) ?? {Platform.close();[]}}
+            return finish_wait(s,r,"matched",answer,"")?
+        }
+    }
+    if plan&64!=0 && now()<w.end {
+        w.next_pull=now()+wait_limit("scan")
+        let _=sync_mail(s,true) ?? {Platform.close();w.issue="receiver_unavailable";[]}
+        r=read_wait(s,id,r)?
+        if has(r,"match") {w.first=false;w.row=r;w.due=0;return ""}
+    }
+    if plan&128==0 {return wait_view(read_wait(s,id,r)?,"not_waited","",w.issue)}
+    w.first=false
+    w.row=r
+    let time=now()
+    w.due=if time+250>w.end {w.end} else {time+250}
+    ""
+}
+
+priv fn observe_wait(s:Session,id:str,ms:u64,initial:bool=false,connected:bool=false) -> str needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let w=watch(s,id,ms,initial)?
+    loop {
+        let result=watch_step(mut w,connected,false)?
+        if !result.is_empty() {return result}
+        let time=now()
+        if w.due>time {std.time.sleep(std.time.millis((w.due-time).to_i64()))}
+    }
+}
+
+priv fn wait_ms(kind:u32,seconds:str) -> u64 fails { BridgeFault } {
+    let value=if seconds.is_empty() {0u64} else {std.num.parse_u64(seconds) ?? fail .Issue {why:"invalid_wait_timeout"}}
+    let n=aimp_wait_time(kind,bit(!seconds.is_empty()),value.to_f64())
+    ensure(n>0,"invalid_wait_timeout")?
+    n.to_u64()-1
+}
+
+priv fn wait_cli(o:Options) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    ensure(aimp_cli_message(o.opts,o.args.len().to_u32(),1)==5,"invalid_wait_parameters")?
+    let s=session(o.dir,j(o.opts,"relay"))?
+    print_line(observe_wait(s,o.args[0],wait_ms(1,j(o.opts,"timeout"))?)?)
+    0
+}

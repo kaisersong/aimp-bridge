@@ -1,0 +1,117 @@
+namespace aimp
+
+@export("aimp_exchange_phase") pub fn aimp_exchange_phase(phase: [u8]) -> u32 {
+    phase_id(std.text.from_utf8_slice(phase) ?? return 0)
+}
+
+@export("aimp_exchange_step") pub fn aimp_exchange_step(before: [u8], after: [u8], member: u32) -> u32 {
+    let old = phase_id(std.text.from_utf8_slice(before) ?? return 0)
+    let next = phase_id(std.text.from_utf8_slice(after) ?? return 0)
+    if old == 0 || old >= 7 || member > 2 { return 0 }
+    if next == 8 || next == 9 { return 1 }
+    if old <= 4 && next == old+1 { return 1 }
+    if old == 5 && ((member == 0 && next == 6) || (member != 0 && next == 7)) { return 1 }
+    if old == 6 && member == 0 && next == 7 { return 1 }
+    0
+}
+
+// Restore the original sealed R2 grant only, never mint fresh capability
+// URLs on restart. 1 = signed plan (legacy), 2 = agreed commit.
+@export("aimp_exchange_restore") pub fn aimp_exchange_restore(phase: [u8], member: u32, negotiated: u32, leases: u32, r2: u32, send: u32, path: u32) -> u32 {
+    let step = phase_id(std.text.from_utf8_slice(phase) ?? return 0)
+    if member == 0 || member > 2 || step < 2 || step > 6 || leases != 0 { return 0 }
+    if negotiated == 0 && send == 1 && r2 == 1 { return 1 }
+    if negotiated == 1 && path == 1 && (step == 4 || step == 5) { return 2 }
+    0
+}
+
+@export("aimp_exchange_retry") pub fn aimp_exchange_retry(cause: [u8], rejected: u32, live: u32, attempts: u32) -> u32 {
+    let reason = std.text.from_utf8_slice(cause) ?? return 0
+    if rejected != 0 || live != 1 || attempts >= 4 ||
+        cli_in(reason,"integrity_failed,denied,identity_mismatch,expired,unconfigured") { return 0 }
+    if attempts == 3 { return 30000 }
+    4000u32 << attempts
+}
+
+@export("aimp_control_error") pub fn aimp_control_error(status: u32, denied: u32, timeout: u32, code: [u8]) -> u32 {
+    if status != 0 {
+        if status == 408 || status == 504 { return 1 }
+        if status == 425 || status == 429 { return 2 }
+        if status == 500 || status == 502 || status == 503 { return 3 }
+        if status == 401 || status == 403 { return 4 }
+        if status == 409 { return 5 }
+        return 0
+    }
+    if denied == 1 { return 4 }
+    if timeout == 1 { return 1 }
+    let cause = std.text.from_utf8_slice(code) ?? return 0
+    if cli_in(cause,"EAI_AGAIN,ECONNRESET,ECONNREFUSED,EHOSTUNREACH,ENETUNREACH,ETIMEDOUT,EPIPE,UND_ERR_SOCKET,UND_ERR_CONNECT_TIMEOUT,UND_ERR_HEADERS_TIMEOUT,UND_ERR_BODY_TIMEOUT") { return 6 }
+    0
+}
+
+@export("aimp_control_retry") pub fn aimp_control_retry(reason: u32, attempt: u32, now: f64, until: f64) -> u32 {
+    if attempt >= 2 || !(reason == 1 || reason == 2 || reason == 3 || reason == 6) { return 0 }
+    let delay: u32 = if attempt == 0 { 1200 } else { 3200 }
+    if now+delay.to_f64() < until { return delay }
+    0
+}
+
+@export("aimp_control_thread") pub fn aimp_control_thread(input: [u8], thread: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let n = doc.root()
+    let job = field(n,"job")
+    let stage = field(n,"stage")
+    let from = field(n,"from")
+    let to = field(n,"to")
+    let payload = n.get("data") ?? return 0
+    if object_size(n) != 5 || !decision_id(job) || control_role(stage,from,to) == 0 ||
+        payload.as_str() is .None { return 0 }
+    let expected = "attach_${job}_${from}_${to}_${stage}"
+    if (std.text.from_utf8_slice(thread) ?? return 0) == expected { return 1 }
+    0
+}
+
+// The host verifies signatures and canonical payload hashes. Only metadata
+// and exact byte equality results enter this rule, never a decrypted letter.
+@export("aimp_control_header") pub fn aimp_control_header(input: [u8], bound: u32, hash: u32, start: f64, until: f64, sent: f64, created: f64, expires: f64, now: f64) -> u32 {
+    if bound != 1 || hash != 1 || !(created >= start-60000.0 && created <= sent+1000.0 &&
+        sent <= now+60000.0 && expires == until && now < until) { return 0 }
+    let doc = strict(input) ?? return 0
+    let row = doc.root()
+    let nonce = field(row,"nonce")
+    if field(row,"head") != "aimp_relay,content_type,expires_at,from,idempotency_key,nonce,payload_hash,sender_key_id,sent_at,to" ||
+        field(row,"fields") != "act,aimp,body,from,id,source_level,thread_id,to,ts" ||
+        field(row,"version") != relay_version() || field(row,"media") != signed_media() ||
+        !decision_id(nonce) || field(row,"key") != "attach_$nonce" || field(row,"id") != "evt_$nonce" ||
+        field(row,"spec") != "1.0" || field(row,"verb") != "deliver" || field(row,"level") != "peer" ||
+        (host_time(row,"signature") ?? return 0) != 88 { return 0 }
+    1
+}
+
+priv fn exchange_fields(stage: str) -> str {
+    if stage == "open" { return "cert,goalHash,grid" }
+    if stage == "hello" { return "cert" }
+    if stage == "plan" { return "certs,goal,leases" }
+    if stage == "cards" { return "cards,material" }
+    if stage == "ready" { return "materials" }
+    if stage == "routes" { return "paths" }
+    if stage == "commit" { return "agreed,leases" }
+    if stage == "sent" { return "packets" }
+    if stage == "analysis" { return "reviews" }
+    if stage == "proof" { return "results,sent,stored" }
+    if stage == "finish" { return "verified" }
+    if stage == "failure" || stage == "stop" { return "code" }
+    ""
+}
+
+// An empty shape requests the decoder before opening a message. A body
+// without fields cannot be accepted as any signed control stage.
+@export("aimp_control_layout") pub fn aimp_control_layout(action: [u8], sender: [u8], recipient: [u8], shape: [u8], check_fields: u32) -> u32 {
+    let stage = std.text.from_utf8_slice(action) ?? return 0
+    let from = std.text.from_utf8_slice(sender) ?? return 0
+    let to = std.text.from_utf8_slice(recipient) ?? return 0
+    if check_fields == 1 {
+        if shape.is_empty() || (std.text.from_utf8_slice(shape) ?? return 0) != exchange_fields(stage) { return 0 }
+    } else if check_fields != 0 || !shape.is_empty() { return 0 }
+    control_role(stage,from,to)
+}

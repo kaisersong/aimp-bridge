@@ -1,0 +1,84 @@
+namespace aimp
+
+// Generate the complete public decision records, including review holds
+// and the effective tier, from the same policy used by the native ABI.
+// Only {act} is filled by the host. It never enters an authorization test.
+priv fn tier_label(value: u32) -> str {
+    if value == 1 { return "L1" }
+    if value == 2 { return "L2" }
+    if value == 3 { return "L3" }
+    ""
+}
+
+priv fn intent_name(value: u32) -> str {
+    if value == 0 { return "discussion" }
+    if value == 1 { return "proposal" }
+    if value == 2 { return "execution_intent" }
+    if value == 3 { return "forbidden_approval" }
+    ""
+}
+
+@export("aimp_permission_outcome") pub fn aimp_permission_outcome(tier: u32, intent: u32, own: u32, forged: u32, mut dst: [u8]) -> u32 {
+    decide_permission_outcome(tier, intent, own, forged, mut dst)
+}
+
+priv fn decide_permission_outcome(tier: u32, intent: u32, own: u32, forged: u32, mut dst: [u8]) -> u32 {
+    let outcome = decide_permission(tier,intent,own,forged)
+    if outcome == 0 { return 0 }
+    let level = tier_label(if outcome == 2 { 3 } else { tier })
+    let category = intent_name(if outcome == 1 { 3 } else { intent })
+    let yes = outcome == 2 || outcome == 3 || outcome == 5 || outcome == 8
+    let out = if yes { "{\"allowed\":true" } else { "{\"allowed\":false" }
+    out.push(",\"category\":\"$category\",\"effectiveTier\":\"$level\"")
+    if outcome == 1 {
+        out.push(",\"code\":\"cross_user_approval_forbidden\",\"reason\":\"Cross-user approval domain issuance is strictly forbidden (RL-05)\"")
+    } else if outcome == 2 {
+        if intent == 2 { out.push(",\"requiresLocalApproval\":true") }
+        else { out.push(",\"requiresLocalApproval\":false") }
+    } else if outcome == 4 {
+        out.push(",\"requiredTier\":\"L2\",\"code\":\"permission_denied_tier_l1\",\"reason\":\"Tier L1 (read_only_qa) rejects proposal act \\\"{act}\\\"; requires L2 or higher\"")
+    } else if outcome == 5 {
+        out.push(",\"requiresLocalReview\":true")
+    } else if outcome == 6 || outcome == 7 {
+        let role = if outcome == 6 { "L1 (read_only_qa)" } else { "L2 (collaborative_proposal)" }
+        let code = if outcome == 6 { "permission_denied_tier_l1" } else { "permission_denied_tier_l2" }
+        out.push(",\"requiredTier\":\"L3\",\"code\":\"$code\",\"reason\":\"Tier $role rejects execution intent \\\"{act}\\\"; requires L3\"")
+    } else if outcome == 8 {
+        out.push(",\"deliveryStatusOverride\":\"held_for_review\",\"requiresLocalApproval\":true")
+    } else if outcome != 3 { return 0 }
+    out.push("}")
+    emit_text(out,mut dst)
+}
+
+@export("aimp_trust_outcome") pub fn aimp_trust_outcome(verified: u32, pinned: u32, same: u32, friend: u32, mut dst: [u8]) -> u32 {
+    let code = decide_trust(verified,pinned,same,friend)
+    if code == 0 { return 0 }
+    let trust = if code == 2 { "same-owner" } else if code == 3 { "external" } else { "untrusted" }
+    let view: u32 = if code == 2 { 2 } else { 1 }
+    let tag = peer_tag(view)
+    emit_text("{\"trust\":\"$trust\",\"tag\":\"$tag\",\"view\":$view,\"effectiveSourceLevel\":\"peer\"}",mut dst)
+}
+
+priv fn json_reasons(mut out: str, why: str) {
+    if !out.ends_with("[") { out.push(",") }
+    out.push("\"")
+    out.push(json_fragment(why))
+    out.push("\"")
+}
+
+@export("aimp_inbound_outcome") pub fn aimp_inbound_outcome(effects: u32, mut dst: [u8]) -> u32 {
+    if effects > 31 { return 0 }
+    let out = "{\"suppressedReasons\":["
+    if effects & 1 != 0 { json_reasons(mut out,"act \"{act}\" is non-discussion in Phase 1") }
+    if effects & 2 != 0 { json_reasons(mut out,"inner payload field has no execution effect in Phase 1") }
+    if effects & 4 != 0 { json_reasons(mut out,"inner task_ref has no commitment effect in Phase 1") }
+    if effects & 8 != 0 { json_reasons(mut out,"inner capability_token is not honored across relay in Phase 1") }
+    if effects & 16 != 0 { json_reasons(mut out,"inner source_level=\"principal\" downgraded to \"peer\"") }
+    out.push("],\"downgradedFromPrincipal\":")
+    out.push(if effects & 16 != 0 { "true" } else { "false" })
+    out.push(",\"discussionOnly\":")
+    out.push(if effects & 1 == 0 { "true" } else { "false" })
+    out.push(",\"effectSuppressed\":")
+    out.push(if effects != 0 { "true}" } else { "false}" })
+    emit_text(out,mut dst)
+}

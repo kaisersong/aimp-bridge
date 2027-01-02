@@ -13,7 +13,8 @@ import {
 import { BridgeStore } from "../src/store.ts";
 import { AimpBridgeClient } from "../src/client.ts";
 import * as transport from "../src/file-transfer.ts";
-import { Exchange, invitation, newGrid, type Host } from "../src/attachments/session.ts";
+import * as identity from "../src/file-identity.ts";
+import { Exchange, invitation, newGrid, readView, type Host } from "../src/attachments/session.ts";
 import { type WireEnvelope } from "../src/attachments/wire.ts";
 import { digest as evidenceDigest, hash, slots, type Slot } from "../src/attachments/contract.ts";
 import type { Engine } from "../src/attachments/runtime.ts";
@@ -396,7 +397,7 @@ it("leaves a lost receipt PUT response uncertain until the sender checks the sig
   expect(await fetchFile(bob, card, bobCert.key, id)).toMatchObject({
     status: "receipt_pending", message: expect.stringContaining("files status"),
   });
-  expect([reads(), acks, objects.size]).toEqual([1, 0, 2]);
+  expect([reads(), writes(), acks, objects.size]).toEqual([1, 2, 0, 2]);
   expect(await fileStatus(alice, id)).toMatchObject({ id, status: "received", sha256: digest(content) });
 });
 
@@ -563,18 +564,21 @@ it.each([
   {selected:false,mode:"auto" as const,only:"lan",expected:12,cloudCount:0},
   {selected:true,mode:"auto" as const,only:"tailscale",expected:4,cloudCount:0},
   {selected:false,mode:"auto" as const,only:"r2",expected:12,cloudCount:12},
+  {selected:true,mode:"auto" as const,only:"r2",expected:4,cloudCount:4,loseReceipt:true},
+  {selected:true,mode:"auto" as const,only:"r2",expected:4,cloudCount:4,missingReceipt:true},
   {selected:false,mode:"verify" as const,only:"",expected:36,cloudCount:12,misses:1},
   {selected:false,mode:"verify" as const,only:"",expected:34,cloudCount:12,misses:3},
   {selected:false,mode:"auto" as const,only:"lan",expected:0,cloudCount:0,fault:"invalid_peak"},
   {selected:false,mode:"auto" as const,only:"lan",expected:0,cloudCount:0,fault:"sample_write_failed"},
   {selected:false,mode:"auto" as const,only:"lan",expected:0,cloudCount:0,fault:"series_role_conflict"},
-])("settles a signed attachment exchange ($mode, $only, selected=$selected, fault=$fault, misses=$misses)", async ({selected,mode,only,expected,cloudCount,fault,misses}) => {
+])("settles a signed attachment exchange ($mode, $only, selected=$selected, fault=$fault, misses=$misses, lost=$loseReceipt, missing=$missingReceipt)", async ({selected,mode,only,expected,cloudCount,fault,misses,loseReceipt,missingReceipt}) => {
   // The product state machine owns all servers, fetches and posts. The test
   // substitutes only local interfaces, the Relay, object store and model.
   const advertise=vi.spyOn(network,"listenAddresses").mockResolvedValue({
     lan:only==="r2"?[]:["127.0.0.1"],tailscale:only==="r2"?[]:["127.0.0.1"]});
   const select=vi.spyOn(network,"selectEndpoint").mockImplementation(async route=>
     route==="lan"&&only==="tailscale"?{code:"lan_not_found"}:({code:"ready",host:"127.0.0.1",localAddress:"127.0.0.1",...(route==="tailscale"?{path:"direct" as const}:{})}));
+  let receiptResponsesLost=0;
   const lost=new Map<string,{envelope:RelayEnvelope;id:string}>();
   const recovered=new Set<string>();
   vi.stubGlobal("fetch",async(input:string|URL|Request,init:RequestInit={})=>{
@@ -604,7 +608,20 @@ it.each([
           return Response.json({id:first.id,status:"waiting",deduplicated:true},{status:202});
         }
       }
-      return fakeHttp(input,init);
+      if(missingReceipt&&init.method==="PUT"&&init.body instanceof Uint8Array&&
+        Buffer.from(init.body).toString().includes('"type":"stored"')){
+        receiptResponsesLost++;
+        throw Error("connection lost before storing receipt");
+      }
+      const result=await fakeHttp(input,init);
+      // Lose the reply after every signed receipt was durably written.
+      // An independent GET by the original sender still sees the exact proof.
+      if(loseReceipt&&init.method==="PUT"&&result.ok&&init.body instanceof Uint8Array&&
+        Buffer.from(init.body).toString().includes('"type":"stored"')){
+        receiptResponsesLost++;
+        throw Error("lost conditional write response");
+      }
+      return result;
     }
     const url=new URL(input.url);
     expect(url.hostname).toBe(cloud.account+".r2.cloudflarestorage.com");
@@ -708,7 +725,7 @@ it.each([
     }
     if(fault==="sample_write_failed")writeFileSync(join(workers[0]!.dir,"out"),"occupied");
     let resumed=false,reopened=false;
-    for(let i=0;i<27;i++){
+    for(let i=0;i<(missingReceipt?12:27);i++){
       const all=[owner,...workers];
       await Promise.all(all.map(job=>job.advance()));
       for(const job of all){
@@ -728,6 +745,21 @@ it.each([
         reopened=true;
       }
       if(all.every(j=>j.finished))break;
+    }
+    if(missingReceipt){
+      const view=owner.snapshot();
+      expect(view.phase).toBe("confirming");
+      expect(view.rows).toHaveLength(expected);
+      expect(view.rows.every(r=>r.status==="sent")).toBe(true);
+      expect(view.verified).toBeUndefined();
+      expect(view.summary).toBeUndefined();
+      expect(receiptResponsesLost).toBe(cloudCount);
+      expect([acks,writes(),objects.size]).toEqual([0,cloudCount,cloudCount]);
+      for(const job of workers){
+        expect(job.snapshot().phase).toBe("confirming");
+        expect(job.snapshot().rows.map(r=>r.status)).toEqual(["stored","stored"]);
+      }
+      return;
     }
     if(fault){
       expect(workers[0]!.snapshot()).toMatchObject({phase:"failed",error:fault});
@@ -773,6 +805,10 @@ it.each([
       expect(view.summary).toContain("A 的资料由 小K、B 核对");
       expect(view.summary?.match(/峰值 98%（第 4 期）/g)).toHaveLength(3);
     }
+    for(const job of [owner,...workers]){
+      const stored=readView(join(job.dir,".."),job.id);
+      expect(stored).toEqual(job.snapshot());
+    }
     expect(workers.every(job=>job.snapshot().phase==="completed"&&job.snapshot().verified===view.verified)).toBe(true);
     expect(new Set(view.rows.map(row=>row.id)).size).toBe(expected);
     expect(view.rows.every(r=>r.saved&&r.status==="received")).toBe(true);
@@ -785,6 +821,11 @@ it.each([
       });
     }
     expect(acks).toBe(cloudCount);
+    if(loseReceipt){
+      expect(receiptResponsesLost).toBe(cloudCount);
+      expect(writes()).toBe(2*cloudCount);
+      expect(view.cloudChecks).toBe(cloudCount);
+    }
     if(only)expect(view.routes).toEqual([only]);
     if(mode)expect(reopened).toBe(true);
     expect(inbox.size).toBe(0);
@@ -795,3 +836,190 @@ it.each([
     advertise.mockRestore();select.mockRestore();
   }
 },60_000);
+
+it("leaves no published content if receipt signing fails and can recover the original transfer",async()=>{
+  const card=await cardForBob();
+  const {id}=(await sendFiles(alice,[card],sample)).results[0]!;
+  const spy=vi.spyOn(identity,"signFile").mockRejectedValueOnce(new Error("signer_unavailable"));
+  try{await expect(fetchFile(bob,card,bobCert.key,id)).rejects.toThrow("signer_unavailable")}
+  finally{spy.mockRestore()}
+  expect(existsSync(pathFor(bob,id))).toBe(false);
+  expect([acks,writes()]).toEqual([0,1]);
+  expect(await fetchFile(bob,card,bobCert.key,id)).toMatchObject({id,status:"received"});
+  expect(await fileStatus(alice,id)).toMatchObject({id,status:"received"});
+  expect([acks,writes(),notices]).toEqual([1,2,1]);
+});
+it("rechecks a stored manifest, including when the original notice remains visible",async()=>{
+  const card=await cardForBob();
+  const {id}=(await sendFiles(alice,[card],sample)).results[0]!;
+  fault="receipt_error";
+  expect(await fetchFile(bob,card,bobCert.key,id)).toMatchObject({id,status:"receipt_pending"});
+  const path=join(pathFor(bob,id),"file.json");
+  const manifest=JSON.parse(readFileSync(path,"utf8"));
+  writeFileSync(path,JSON.stringify({...manifest,name:"changed.png"}));
+  fault=undefined;
+  const before=[acks,writes(),reads()];
+  await expect(fetchFile(bob,card,bobCert.key,id)).rejects.toThrow("integrity_failed");
+  expect([acks,writes(),reads()]).toEqual(before);
+});
+it("publishes exactly one signed result for simultaneous fetches of the same notice",async()=>{
+  const card=await cardForBob();
+  const {id}=(await sendFiles(alice,[card],sample)).results[0]!;
+  const jobs=Array.from({length:6},()=>fetchFile(bob,card,bobCert.key,id));
+  const results=await Promise.allSettled(jobs);
+  for(const r of results)expect(r).toMatchObject({status:"fulfilled",value:{id,status:"received"}});
+  expect([reads(),writes(),acks,notices]).toEqual([1,2,1,1]);
+  expect(readFileSync(join(pathFor(bob,id),"content"))).toEqual(content);
+  expect(await fileStatus(alice,id)).toMatchObject({id,status:"received",sha256:digest(content)});
+});
+
+it("does not verify a replaced pairing card after the verifier yields",async()=>{
+  const card=await cardForBob();
+  const operation=transport.validateCard(alice.store,card,"sender");
+  card.value={...card.value,port:card.value.port===47531?47532:47531};
+  await expect(operation).rejects.toThrow("integrity_failed");
+});
+it("keeps ambiguous local ticket records from reaching the network",async()=>{
+  const {ticket}=await prepare();
+  const path=join(alice.dir,"mcp",digest(Buffer.from(ticket)),"plan.json");
+  const raw=readFileSync(path,"utf8");
+  writeFileSync(path,'{"value":null,'+raw.slice(1));
+  expect(await mcp(alice,"aimp_file_preflight",ticket)).toMatchObject({reason:"invalid_ticket"});
+  expect([requests.length,notices]).toEqual([0,0]);
+});
+it("rejects a shadowed cloud configuration before issuing any send ticket",async()=>{
+  const file=join(dir,"cloud.json");
+  writeFileSync(file,'{"bucket":"unconfirmed",'+JSON.stringify(cloud).slice(1));
+  await expect(prepareFileTicket(alice,{action:"send",cards:[await cardForBob()],file:sample,cloud:file}))
+    .rejects.toThrow("unconfigured");
+  expect(existsSync(join(alice.dir,"mcp"))).toBe(false);
+});
+it("does not publish a ticket prepared across a Relay switch",async()=>{
+  const card=await cardForBob();
+  const operation=prepareFileTicket(alice,{action:"send",cards:[card],file:sample});
+  alice.store.saveConfig({...alice.store.requireConfig(),relayUrl:"https://other.example"});
+  await expect(operation).rejects.toThrow(/identity_mismatch|invalid_ticket/);
+  expect(existsSync(join(alice.dir,"mcp"))).toBe(false);
+});
+
+it.each(["lan","tailscale","r2"] as const)("only advertises a single %s attachment lane",async only=>{
+  const all={lan:["192.168.0.17"],tailscale:["100.95.0.19"]};
+  const spy=vi.spyOn(network,"listenAddresses").mockResolvedValue(all);
+  try{
+    const card=await createFileCard(bob.store,selfIdentity(alice.store),bobCert.cert,port,"auto",only);
+    expect(card.value.lan).toEqual(only==="lan"?all.lan:[]);
+    expect(card.value.tailscale).toEqual(only==="tailscale"?all.tailscale:[]);
+    if(only==="r2")expect(spy).not.toHaveBeenCalled();
+  }finally{spy.mockRestore()}
+});
+it("does not advertise a card beyond the selected policy",async()=>{
+  await expect(createFileCard(bob.store,selfIdentity(alice.store),bobCert.cert,port,"lan-only","r2"))
+    .rejects.toThrow("unconfigured");
+});
+it("does not listen on loopback outside the scoped transport",async()=>{
+  const card=await cardForBob();
+  const servers=serveFiles({...bob,only:"r2"},card,bobCert.key,"local");
+  const opened=await servers.catch(()=>[]);
+  for(const server of opened)server.close();
+  await expect(servers).rejects.toThrow(/unavailable|denied/);
+});
+it.each(["none","recipient","relay","policy","ids"] as const)("checks the signed targets, scope and IDs after claiming (%s)",async change=>{
+  const cards=[await cardForBob()];
+  const replacement=await createFileCard(eve.store,selfIdentity(alice.store),eveCert.cert,port,"auto");
+  const target={...alice,policy:"cloud-only" as FileContext["policy"]};
+  const op=sendFiles(target,cards,sample,false,{sha256:digest(content),claim:async ids=>{
+    if(change==="recipient")cards[0]=replacement;
+    if(change==="relay")target.store.saveConfig({...target.store.requireConfig(),relayUrl:"https://other.example"});
+    if(change==="policy")target.policy="auto";
+    if(change==="ids")ids[0]="7".repeat(32);
+  }});
+  if(change==="none") {
+    expect((await op).results[0]).toMatchObject({status:"waiting"});
+    return;
+  }
+  await expect(op).rejects.toThrow(/integrity_failed|denied|identity_mismatch/);
+  expect([requests.length,notices,writes()]).toEqual([0,0,0]);
+  expect(existsSync(join(target.dir,"outgoing"))).toBe(false);
+});
+
+it("blocks a replaced request guard while the host signs HTTP headers",async()=>{
+  const client=new AimpBridgeClient(alice.store);
+  let live=true,calls=0;
+  const network=vi.fn(async()=>Response.json({friends:[]}));
+  vi.stubGlobal("fetch",network);
+  const guard=()=>{calls++;queueMicrotask(()=>{live=false});return live};
+  const req=client.signedFetch("GET","/aimp/v1/friends",undefined,relay,guard);
+  await expect(req).rejects.toThrow(/enrollment_changed/);
+  expect(calls).toBeGreaterThan(0);
+  expect(network).not.toHaveBeenCalled();
+});
+
+it("stops before sending a file notice if the authorized batch closes after sealing",async()=>{
+  const card=await cardForBob();
+  let live=true;
+  const client=AimpBridgeClient.prototype;
+  const send=client.sendMessage;
+  const close=vi.spyOn(client,"sendMessage").mockImplementation(function(this:AimpBridgeClient,...args){
+    live=false;
+    return send.apply(this,args);
+  });
+  try{
+    const ctx={...alice,active:()=>live};
+    const result=await sendFiles(ctx,[card],sample);
+    expect([writes(),notices,inbox.size]).toEqual([1,0,0]);
+    expect(result.results[0]).toMatchObject({status:"pending",reason:"denied"});
+  }finally{close.mockRestore()}
+});
+
+function afterFirstRead(change:()=>void){
+  const prev=globalThis.fetch;
+  const before=reads();
+  vi.stubGlobal("fetch",async(...args:Parameters<typeof fetch>)=>{
+    const result=await prev(...args);
+    if(reads()>before && !changed){changed=true;change()}
+    return result;
+  });
+  let changed=false;
+  return ()=>changed;
+}
+it.each(["dir","relay","accept","card"] as const)("rejects changing file scope during download (%s)",async field=>{
+  const card=await cardForBob();
+  const {id}=(await sendFiles(alice,[card],sample)).results[0]!;
+  const ctx:FileContext={...bob};
+  const changed=afterFirstRead(()=>{
+    if(field==="dir")ctx.dir=eve.dir;
+    if(field==="relay")ctx.store.saveConfig({...ctx.store.requireConfig(),relayUrl:"https://other.example"});
+    if(field==="accept")ctx.accept=()=>false;
+    if(field==="card")card.value.expires++;
+  });
+  await expect(fetchFile(ctx,card,bobCert.key,id)).rejects.toThrow(/denied|identity_mismatch|integrity_failed/);
+  expect(changed()).toBe(true);
+  expect([existsSync(pathFor(bob,id)),existsSync(pathFor(eve,id))]).toEqual([false,false]);
+  expect([writes(),acks,inbox.size]).toEqual([1,0,1]);
+});
+
+it("does not replace a changed file journal with a delayed status response",async()=>{
+  const card=await cardForBob();
+  const {id}=(await sendFiles(alice,[card],sample)).results[0]!;
+  expect(await fetchFile(bob,card,bobCert.key,id)).toMatchObject({status:"received"});
+  const file=join(alice.dir,"outgoing",id+".json");
+  const revision=JSON.stringify({revision:"different"});
+  const changed=afterFirstRead(()=>writeFileSync(file,revision));
+  await expect(fileStatus(alice,id)).rejects.toThrow("integrity_failed");
+  expect(changed()).toBe(true);
+  expect(readFileSync(file,"utf8")).toBe(revision);
+});
+
+it("does not cache a receipt after a Relay switch during status",async()=>{
+  const card=await cardForBob();
+  const {id}=(await sendFiles(alice,[card],sample)).results[0]!;
+  expect(await fetchFile(bob,card,bobCert.key,id)).toMatchObject({status:"received"});
+  const file=join(alice.dir,"outgoing",id+".json");
+  const before=readFileSync(file);
+  const changed=afterFirstRead(()=>{
+    alice.store.saveConfig({...alice.store.requireConfig(),relayUrl:"https://other.example"});
+  });
+  await expect(fileStatus(alice,id)).rejects.toThrow("identity_mismatch");
+  expect(changed()).toBe(true);
+  expect(readFileSync(file)).toEqual(before);
+});

@@ -1,6 +1,6 @@
 {
   "name": "aimp-bridge",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Signed AIMP messaging for agents with two-way permission checks, native inbox hooks, tracked replies, joint reviews and file transfers via CLI and MCP",
   "license": "MIT",
   "homepage": "https://aimp.space",
@@ -18,11 +18,14 @@
     "relay"
   ],
   "type": "module",
-  "engines": {
-    "node": ">=20.3.0"
-  },
   "files": [
-    "dist",
+    "bin/select.cmd",
+    "bin/select.sh",
+    "dist/index.js",
+    "dist/aimp-bridge.cmd",
+    "dist/native.json",
+    "dist/native",
+    "dist/NATIVE-NOTICES.txt",
     "host/systemd-receiver.mjs",
     "skills/aimp-desktop/SKILL.md",
     "README.md",
@@ -32,8 +35,8 @@
     "blood/THIRD-PARTY-NOTICES.md"
   ],
   "bin": {
-    "aimp-bridge": "./dist/cli.js",
-    "kteam-aimp": "./dist/cli.js"
+    "aimp-bridge": "./dist/aimp-bridge.cmd",
+    "kteam-aimp": "./dist/aimp-bridge.cmd"
   },
   "main": "./dist/index.js",
   "exports": {
@@ -45,23 +48,34 @@
     "access": "public"
   },
   "scripts": {
-    "build": "node blood/build.mjs --check && node build.mjs",
+    "build": "node ../protocol/blood/network.mjs --check && node blood/build.mjs --check && node build.mjs",
     "blood:build": "node blood/build.mjs --build",
     "blood:reproduce": "node blood/build.mjs --reproduce",
-    "build:native": "pnpm build && node blood/darwin/build.mjs && node blood/darwin/test.mjs",
+    "build:native": "python3 blood/native/build.py",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "prepublishOnly": "pnpm build && pnpm typecheck && pnpm test"
-  },
-  "dependencies": {
-    "aws4fetch": "^1.0.20",
-    "jose": "^6.3.1",
-    "ws": "^8.18.0"
+    "prepublishOnly": "python3 blood/native/artifacts.py --verify",
+    "test:native": "python3 blood/native/build.py --test",
+    "release:stage": "python3 blood/native/artifacts.py --stage",
+    "prepack": "python3 blood/native/artifacts.py --verify",
+    "install": "cd bin && \"./select.cmd\""
   },
   "devDependencies": {
     "@aimp-relay/protocol": "workspace:*",
     "@types/node": "^22.10.0",
     "@types/ws": "^8.5.14",
-    "esbuild": "^0.25.0"
-  }
+    "esbuild": "^0.25.0",
+    "aws4fetch": "^1.0.20",
+    "jose": "^6.3.1",
+    "ws": "^8.18.0"
+  },
+  "os": [
+    "darwin",
+    "win32",
+    "linux"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ]
 }

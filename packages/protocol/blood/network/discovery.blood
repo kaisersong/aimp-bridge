@@ -1,0 +1,87 @@
+namespace aimp
+
+// The same paths feed request routing, discovery manifests, installers and
+// all localized pages. No host file lookup is permitted for a pasted URL.
+priv fn web_path(key: str) -> str {
+    if key == "landing" { return "/" }
+    if key == "signup" { return "/signup" }
+    if key == "login" { return "/login" }
+    if key == "agents" { return "/agents" }
+    if key == "deviceClaim" { return "/link" }
+    if key == "friendInvite" { return "/invite" }
+    if key == "contacts" { return "/contacts" }
+    if key == "groups" { return "/groups" }
+    if key == "existingEmail" { return "/verify-existing-email" }
+    if key == "llmsTxt" { return "/llms.txt" }
+    if key == "skillMd" { return "/skill.md" }
+    if key == "wellKnown" { return "/.well-known/aimp.json" }
+    if key == "jointSkill" { return "/skills/aimp/SKILL.md" }
+    if key == "jointPrompts" { return "/skills/aimp/assets/joint-prompts.json" }
+    if key == "jointArchive" { return "/skills/aimp.zip" }
+    if key == "skillIndex" { return "/.well-known/agent-skills/index.json" }
+    if key == "legacySkillIndex" { return "/.well-known/skills/index.json" }
+    ""
+}
+
+priv fn web_paths(names: str) -> str {
+    let out = "{"
+    for key in names.split(",") {
+        if out.len() > 1 { out.push(",") }
+        let path = web_path(key)
+        out.push("\"$key\":\"$path\"")
+    }
+    out.push("}")
+    out
+}
+
+@export("aimp_public_catalog") pub fn aimp_public_catalog(mut dst: [u8]) -> u32 {
+    let pages = web_paths("landing,signup,login,agents,deviceClaim,friendInvite,contacts,groups,existingEmail,llmsTxt,skillMd")
+    let files = web_paths("jointSkill,jointPrompts,jointArchive,skillIndex,legacySkillIndex")
+    let well = web_path("wellKnown")
+    let out = "{\"pages\":$pages,\"skills\":$files,\"wellKnown\":\"$well\","
+    out.push("\"cache\":{\"units\":4194304,\"entry\":262144},")
+    out.push("\"health\":{\"ok\":true,\"service\":\"aimp-cloud-relay\",\"version\":\"0.1.0-phase0\"},")
+    out.push("\"connect\":{\"ws_endpoint_template\":\"/aimp/v1/ws/{address}\",\"host_wake_v1\":true},")
+    out.push("\"text\":{\"Content-Type\":\"text/plain; charset=utf-8\",\"Cache-Control\":\"public, max-age=300\"},")
+    out.push("\"guide\":{\"Content-Type\":\"text/markdown; charset=utf-8\",\"Cache-Control\":\"public, max-age=300\"},")
+    out.push("\"discovery\":{\"Cache-Control\":\"public, max-age=300\"}}")
+    emit_text(out,mut dst)
+}
+
+// Specialize the finite installer surface. Only the bundled assets below
+// can be selected by the host, even via a legacy scoped discovery URL.
+@export("aimp_install_catalog") pub fn aimp_install_catalog(mut dst: [u8]) -> u32 {
+    let folder = "/skills/aimp"
+    let doc = web_path("jointSkill")
+    let prompts = web_path("jointPrompts")
+    let archive = web_path("jointArchive")
+    let index = web_path("skillIndex")
+    let legacy = web_path("legacySkillIndex")
+    let out = "{\"schema\":\"https://schemas.agentskills.io/discovery/0.2.0/schema.json\","
+    out.push("\"entries\":{\"$index\":\"index\",\"$legacy\":\"legacy\",\"$doc\":\"markdown\",\"$prompts\":\"prompts\",")
+    out.push("\"$archive\":\"zip\",\"$folder\":\"redirect\",\"$folder/\":\"redirect\"")
+    for scope in [folder,doc.clone(),archive] {
+        out.push(",\"$scope$index\":\"index\"")
+    }
+    for root in ["/.well-known/agent-skills/aimp","/.well-known/skills/aimp"] {
+        out.push(",\"$root/SKILL.md\":\"markdown\",\"$root/assets/joint-prompts.json\":\"prompts\"")
+    }
+    out.push("},\"open\":{\"Access-Control-Allow-Origin\":\"*\",\"X-Content-Type-Options\":\"nosniff\"},")
+    out.push("\"read\":{\"Cache-Control\":\"public, max-age=60, no-transform\"},")
+    out.push("\"methods\":{\"Allow\":\"GET, HEAD, OPTIONS\",\"Cache-Control\":\"no-store\",")
+    out.push("\"Access-Control-Allow-Methods\":\"GET, HEAD, OPTIONS\",\"Access-Control-Allow-Headers\":\"X-Skills-Update-Check\"},")
+    out.push("\"redirect\":{\"Location\":\"$doc\"},\"zip\":{\"Content-Type\":\"application/zip\",")
+    out.push("\"Content-Disposition\":\"attachment; filename=\\\"aimp.zip\\\"\"},")
+    out.push("\"json\":{\"Content-Type\":\"application/json; charset=utf-8\"},")
+    out.push("\"markdown\":{\"Content-Type\":\"text/markdown; charset=utf-8\"}}")
+    emit_text(out,mut dst)
+}
+
+@export("aimp_install_read") pub fn aimp_install_read(verb: [u8], directory: u32) -> u32 {
+    let m = std.text.from_utf8_slice(verb) ?? return 405
+    if m == "OPTIONS" { return 204 }
+    if m != "GET" && m != "HEAD" { return 405 }
+    if directory == 1 { return 302 }
+    if m == "HEAD" { return 1 }
+    2
+}

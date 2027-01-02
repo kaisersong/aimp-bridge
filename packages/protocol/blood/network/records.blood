@@ -1,0 +1,60 @@
+namespace aimp
+
+// Validation shared by the wire engine and the private evidence module.
+// 1 lowercase hex, 2 mixed-case code, 3 invitation, 4 first label
+// character, 5 agent name continuation, 6 numeric code, 7 device code.
+priv fn form_byte(kind: u32, c: u32) -> bool {
+    let digit = c >= 48 && c <= 57
+    let lower = c >= 97 && c <= 122
+    let upper = c >= 65 && c <= 90
+    if kind == 1 { return digit || (c >= 97 && c <= 102) }
+    if kind == 2 || kind == 3 { return digit || upper || lower || c == 45 || (kind == 3 && c == 95) }
+    if kind == 4 { return digit || lower }
+    if kind == 5 { return digit || lower || c == 45 || c == 95 }
+    if kind == 6 { return digit }
+    if kind == 7 { return upper || digit }
+    false
+}
+
+priv fn lower_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !form_byte(1,c.to_u32()) { return false }
+    }
+    true
+}
+
+priv fn object_size(row: std.json.DocNode) -> u32 {
+    let n: u32 = 0
+    let fields = row.fields()
+    loop {
+        let .Some(_) = fields.next(row) else { break }
+        n += 1
+    }
+    n
+}
+
+priv fn decision_id(id: str) -> bool { id.len() == 32 && lower_hex(id) }
+
+priv fn full_hash(value: str) -> bool { value.len() == 64 && lower_hex(value) }
+
+// A schedule contains at most 27 bits, using route * 9 + from * 3 + to.
+// Route order is LAN, Tailscale, R2. Participants are k, a, b. A diagonal
+// bit is never legal and no material from a user can be forwarded by a peer.
+priv fn party(name: str) -> u32 {
+    if name == "k" { return 0 }
+    if name == "a" { return 1 }
+    if name == "b" { return 2 }
+    3
+}
+
+priv fn lane(name: str) -> u32 {
+    if name == "lan" { return 0 }
+    if name == "tailscale" { return 1 }
+    if name == "r2" { return 2 }
+    3
+}
+
+priv fn path_bit(route: u32, from: u32, to: u32) -> u32 {
+    1u32 << (route*9+from*3+to)
+}

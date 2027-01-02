@@ -1,0 +1,89 @@
+namespace aimp
+
+priv fn joint_focuses() -> str {
+    obj(["scope",q("任务范围、需求边界与必须明确的条件"),
+        "correctness",q("关键判断的正确性、可能误判的场景和纠正方式"),
+        "risks",q("风险、授权边界、失败情形与人工确认要求"),
+        "verification",q("验证证据、证据缺口、可复现检查和验收标准"),
+        "implementation",q("实施方案、依赖和可行性"),"delivery",q("交付决策、阻断项、放行条件及回退措施"),
+        "alternatives",q("可选方案、取舍和反例"),"users",q("用户视角、具体操作及易懂的提示语")])
+}
+
+priv fn focus_task(key:str) -> str {
+    let topic=j(joint_focuses(),key)
+    "只负责$topic。依据原始资料给出具体意见，区分事实、推断和建议。保留分歧，明确结论和理由。"
+}
+
+priv fn other_slot(slot:str) -> str {if slot=="a" {"b"} else {"a"}}
+priv fn joint_thread(id:str,side:str) -> str {"collab_${id}_$side"}
+priv fn joint_prefix() -> str {j(txt_signed_prefixes(2048),"joint")}
+priv fn joint_frame(coordinator:str,project:str,packet:str) -> str {
+    let pre=joint_prefix()
+    let data=merge_json(obj(["coordinator",q(coordinator),"project",q(project)]),packet)
+    "$pre$data"
+}
+
+priv fn clean_text(s:str) -> bool {
+    let clean=scrub_text(s) ?? return false
+    clean.count==0
+}
+
+priv fn safe_joint(s:str,limit:u32=4000) -> bool {
+    utf16_size(s)<=limit && aimp_joint_text(s,limit)==1 && clean_text(s)
+}
+
+priv fn read_joint(input:str,coordinator:str,project:str) -> str {
+    let tag=joint_prefix()
+    if tag.is_empty() || !input.starts_with(tag) || !safe_joint(input) {return ""}
+    let data=checked_json(input[tag.len()..input.len()].clone()) ?? return ""
+    if j(data,"coordinator")!=coordinator || j(data,"project")!=project {return ""}
+    let packet=patch(data,["coordinator","","project",""])
+    if joint_frame(coordinator,project,packet)==input {packet} else {""}
+}
+
+priv fn compact_review(input:str) -> str needs { Platform } fails { BridgeFault } {
+    let text=take_text(Platform.nfkc(input))?
+    let out=""
+    for c in std.text.lower(text).chars() {
+        if std.text.is_alphanumeric(c) {std.text.push_char(mut out,c)}
+    }
+    out
+}
+
+priv fn review_quote(answer:str,draft:str,units:u32=8) -> bool needs { Platform } {
+    let source=compact_review(draft) ?? return false
+    let target=compact_review(answer) ?? return false
+    aimp_review_quote(utf16_units(source,false),utf16_units(target,false),units)==1
+}
+
+priv fn joint_context(id:str,coordinator:str,a:str,b:str,project:str,goal:str,until:u64,hash_a:str,hash_b:str) -> str {
+    sha(arr(["2",q(id),q(coordinator),q(a),q(b),q(project),q(goal),"$until",q(hash_a),q(hash_b)]))
+}
+
+priv fn shared_brief(brief:str) -> str fails { BridgeFault } {
+    ensure(utf16_size(brief)<=262144 && clean_text(j(brief,"goal")),"invalid_joint_brief")?
+    let goal=txt_joint_brief(brief,8192)
+    ensure(goal.starts_with("["),"invalid_joint_brief")?
+    for item in items(raw(brief,"materials")) {ensure(clean_text(j(item,"text")),"invalid_joint_material")?}
+    ensure(clean_text(goal),"joint_brief_too_long_or_sensitive")?
+    goal
+}
+
+priv fn outcome(data:str,coordinator:str,project:str,id:str,side:str,context:str) -> str needs { Platform } {
+    let frame=read_joint(data,coordinator,project)
+    let code=aimp_joint_outcome(frame,id,side,context)
+    if code==1 {return frame}
+    if code!=2 || !review_quote(j(frame,"review"),j(frame,"draft")) {return ""}
+    for key in ["draft","review","revision"] {if !clean_text(j(frame,key)) {return ""}}
+    frame
+}
+
+priv fn collab_send(s:Session,to:str,act:str,body:str,thread:str,key:str,until:u64,headers:str="{}") -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    ensure(safe_joint(body) && now()<until,"joint_payload_invalid")?
+    let opts=patch(headers,["expires_at",q(stamp(until)),"idempotency_key",q(key),"thread_id",q(thread)])
+    let e=envelope(s,to,act,body,opts)?
+    let receipt=submission(s,e,signed(s,"POST",api("messageSend"),e)?)?
+    let digest=j(e,"payload_hash")
+    ensure(aimp_collab_receipt(j(receipt,"id"),j(receipt,"status"),j(receipt,"effective_tier"),digest)==1,"uncertain_receipt")?
+    patch(select_fields(receipt,"id,to,status"),["hash",q(digest)])
+}

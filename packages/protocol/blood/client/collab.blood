@@ -1,0 +1,173 @@
+namespace aimp
+
+priv fn distinct_members(me: Endpoint, a: Endpoint, b: Endpoint) -> bool {
+    me.domain == a.domain && a.domain == b.domain && me.handle != a.handle &&
+        a.handle != b.handle && b.handle != me.handle
+}
+
+@export("aimp_collab_members") pub fn aimp_collab_members(input: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let n = doc.root()
+    let me = parse_address(field(n,"self")) ?? return 0
+    let a = parse_address(field(n,"a")) ?? return 0
+    let b = parse_address(field(n,"b")) ?? return 0
+    if me.address == field(n,"self") && a.address == field(n,"a") && b.address == field(n,"b") &&
+        me.handle == field(n,"handle") && me.name == field(n,"agentName") && distinct_members(me,a,b) { return 1 }
+    0
+}
+
+priv fn bound_link(rows: std.json.DocNode, me: Endpoint, other: Endpoint, id: str) -> bool {
+    if !decision_id(id) { return false }
+    let found = false
+    let it = rows.elems()
+    loop {
+        let .Some(row) = it.next(rows) else { break }
+        if field(row,"handle") != other.handle { continue }
+        if found || field(row,"status") != "active" { return false }
+        let link = row.get("owner_link") ?? return false
+        let expires = link.get("expires_at") ?? return false
+        let requester = field(link,"requester")
+        if field(link,"status") != "active" || field(link,"id") != id || !expires.is_null() ||
+            (requester != other.handle && requester != me.handle) { return false }
+        if exposure(row,"my_exposed_agents",me,false) != .Some(3) ||
+            exposure(row,"peer_exposed_agents",other,true) != .Some(3) { return false }
+        found = true
+    }
+    found
+}
+
+// Both links and all four directional exposures must survive a fresh read.
+// Replacing either link cannot reauthorize an older collaboration.
+@export("aimp_collab_links") pub fn aimp_collab_links(input: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let n = doc.root()
+    let me = parse_address(field(n,"self")) ?? return 0
+    let a = parse_address(field(n,"a")) ?? return 0
+    let b = parse_address(field(n,"b")) ?? return 0
+    let rows = n.get("friends") ?? return 0
+    let left = field(n,"left")
+    let right = field(n,"right")
+    if !rows.is_array() || !distinct_members(me,a,b) || left == right { return 0 }
+    if bound_link(rows,me,a,left) && bound_link(rows,me,b,right) { return 1 }
+    0
+}
+
+priv fn collab_rule(row: std.json.DocNode, keyword: str, now: u64) -> bool {
+    let enabled = row.get("enabled") ?? return false
+    let since = host_time(row,"since") ?? return false
+    if since > now || enabled.as_bool() != .Some(true) || field(row,"target") != "xiaok" ||
+        !decision_id(field(row,"ownerLink")) { return false }
+    if keyword.is_empty() { return row.get("keyword") is .None }
+    field(row,"keyword") == keyword
+}
+
+@export("aimp_collab_rules") pub fn aimp_collab_rules(input: [u8], now: u64) -> u32 {
+    let doc = strict(input) ?? return 0
+    let n = doc.root()
+    let a = n.get("a") ?? return 0
+    let b = n.get("b") ?? return 0
+    let keyword = field(n,"keyword")
+    if n.get("keyword") is .Some(_) && (!wire_id(keyword) || keyword.len() > 64) { return 0 }
+    if collab_rule(a,keyword,now) && collab_rule(b,"",now) && field(a,"ownerLink") != field(b,"ownerLink") { return 1 }
+    0
+}
+
+@export("aimp_collab_window") pub fn aimp_collab_window(to: u32, from: u32, since: f64, created: f64, sent: f64, now: f64, expires: f64, until: f64) -> u32 {
+    if to == 1 && from == 1 && since <= created && created <= sent && sent-created <= 300000.0 &&
+        sent <= now && now < expires && now < until && expires-sent <= offline_lifetime().to_f64() { return 1 }
+    0
+}
+
+priv fn grant_shape(n: std.json.DocNode, tagged: bool) -> bool {
+    let since = host_time(n,"since") ?? return false
+    let until = host_time(n,"until") ?? return false
+    let peer = field(n,"peer")
+    let coordinator = field(n,"coordinator")
+    if since >= until || !decision_id(field(n,"id")) || field(n,"target") != "xiaok" ||
+        !full_hash(field(n,"local")) || !full_hash(field(n,"participants")) ||
+        address_status(peer) != 1 || address_status(coordinator) != 1 || peer == coordinator { return false }
+    if !tagged { return object_size(n) == 8 }
+    let tag = field(n,"keyword")
+    object_size(n) == 9 && wire_id(tag) && tag.len() <= 64
+}
+
+// Expired entries stay visible for removal. Malformed or duplicate entries
+// cannot select a group, including a duplicate under a different ID.
+@export("aimp_collab_registry") pub fn aimp_collab_registry(input: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let entries = doc.root().get("entries") ?? return 0
+    if !entries.is_array() || entries.len() > 32 { return 0 }
+    let pairs = Set.new<str>()
+    let ids = Set.new<str>()
+    let it = entries.elems()
+    loop {
+        let .Some(entry) = it.next(entries) else { break }
+        if !grant_shape(entry,true) { return 0 }
+        let a = field(entry,"coordinator")
+        let b = field(entry,"peer")
+        if !ids.insert(field(entry,"id")) || !pairs.insert("$a,$b") { return 0 }
+    }
+    1
+}
+
+@export("aimp_collab_grant") pub fn aimp_collab_grant(input: [u8], now: u64) -> u32 {
+    let doc = strict(input) ?? return 0
+    let n = doc.root()
+    let grant = n.get("grant") ?? return 0
+    let since = host_time(grant,"since") ?? return 0
+    let until = host_time(grant,"until") ?? return 0
+    if !grant_shape(grant,grant.get("keyword") is .Some(_)) || since > now || until <= now { return 0 }
+    let local = n.get("current") ?? return 0
+    let floor = host_time(local,"since") ?? return 0
+    if since >= floor && host_time(local,"until") == .Some(until) && field(grant,"local") == field(local,"local") { return 1 }
+    0
+}
+
+// Only flag names and value-presence bits enter the command parser.
+@export("aimp_collab_command") pub fn aimp_collab_command(input: [u8], argc: u32) -> u32 {
+    if argc > 1 { return 0 }
+    let doc = strict(input) ?? return 0
+    let n = doc.root()
+    let action = field(n,"action")
+    let opts = n.get("flags") ?? return 0
+    if !opts.is_object() { return 0 }
+    if cli_options(opts,"data-dir,confirm-stdin") {
+        if action == "status" { return 1 }
+        if action == "disable" { return 2 }
+        if action == "list" { return 4 }
+    }
+    if !bool_field(opts,"coordinator") || !bool_field(opts,"peer") { return 0 }
+    if cli_options(opts,"data-dir,confirm-stdin,coordinator,peer") {
+        if action == "enable" { return 3 }
+        if action == "remove" { return 5 }
+    }
+    if action == "add" && cli_options(opts,"data-dir,confirm-stdin,coordinator,peer,keyword") &&
+        bool_field(opts,"keyword") { return 6 }
+    0
+}
+
+@export("aimp_collab_change") pub fn aimp_collab_change(remove: u32, found: u32, count: u32) -> u32 {
+    if remove == 1 && found == 1 && count > 0 && count <= 32 { return 1 }
+    if remove == 0 && found == 0 && count < 32 { return 2 }
+    0
+}
+
+// Each byte compares a persisted, profile-scoped envelope with the signed
+// candidate. Bits: recipient, coordinator, peer, sender, inner ID, delivery
+// ID, signature and payload digest. Ordinary mail is scoped by sender but
+// these two participants share one namespace. No message content crosses
+// this boundary. Initial and locked reads may see no row. Final reads
+// require exactly one match and reject even a second identical record.
+@export("aimp_collab_evidence") pub fn aimp_collab_evidence(rows: [u8], actor: u32, persisted: u32, now: f64, since: f64, until: f64, expires: f64) -> u32 {
+    if (actor != 2 && actor != 4) || persisted > 1 || !(since <= now && now < until && now < expires) { return 0 }
+    let seen: u32 = 0
+    for i in 0..rows.len() {
+        let row = rows[i].to_u32()
+        let members = row & 6
+        if (row & 32) == 0 && (members == 0 || (row & 17) != 17) { continue }
+        if seen != 0 || row != 249 + actor { return 0 }
+        seen = 1
+    }
+    if seen >= persisted { return 1 }
+    0
+}

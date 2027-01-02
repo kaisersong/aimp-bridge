@@ -212,3 +212,36 @@ it("blocks cross-domain peers, invalid enrollment and overridden Relay before se
   expect(await check()).toBe("identity_mismatch");
   expect(fetchSpy).not.toHaveBeenCalled();
 });
+
+it.each(["value","signer"])("does not verify a different %s after WebCrypto yields",async(kind)=>{
+  const peer={...self};
+  const payload={purpose:"stored",data:{id:"original"}};
+  const signature=await signFile(store,payload);
+  const verification=verifyFile(peer,payload,signature);
+  if(kind==="value")payload.data.id="other";
+  else peer.deviceId="replaced";
+  expect(await verification).toBe(false);
+});
+it.each(["value","device","relay"])("does not return a stale file signature after a %s change",async(kind)=>{
+  const payload={type:"transfer",id:"original"};
+  const operation=signFile(store,payload);
+  if(kind==="value")payload.id="changed";
+  if(kind==="device")store.saveConfig({...config,deviceId:"rotated"});
+  if(kind==="relay")store.saveConfig({...config,relayUrl:"https://moved.example"});
+  await expect(operation).rejects.toThrow(/identity_mismatch|integrity_failed/);
+});
+
+it("binds file authorization to the signed account echo and the original UTF-8 response",async()=>{
+  const book={friends:[acl()]};
+  for(const actor of ["alice","bob",""]){
+    serve({contacts:Response.json(book,{headers:{"X-AIMP-Account":actor}})});
+    expect(await check()).toBe(actor==="alice"?"allowed":"auth_unavailable");
+  }
+});
+it.each(["contacts","local","remote"] as const)("refuses a broken byte in a %s snapshot",async kind=>{
+  const original=kind==="contacts"?{friends:[acl()]}:kind==="remote"?directory(peer,other):directory(self,keys);
+  const prefix=Buffer.from(JSON.stringify(original).slice(0,-1)+',"display":"');
+  const raw=Buffer.concat([prefix,Buffer.from([0xff]),Buffer.from('"}')]);
+  serve({[kind]:new Response(raw)});
+  expect(await check()).toBe("auth_unavailable");
+});

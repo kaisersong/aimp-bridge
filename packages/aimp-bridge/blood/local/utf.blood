@@ -1,0 +1,31 @@
+namespace aimp
+
+// UTF-16LE allows exact offsets into a host string, including lone surrogate
+// code units. Expected tokens are ASCII or BMP.
+priv fn unit(raw: [u8], i: u64) -> u32 {
+    if i >= raw.len()/2 { return 0 }
+    std.bytes.load_u16_le(raw, i*2).to_u32()
+}
+
+priv fn digit16(c: u32) -> bool { c >= 48 && c <= 57 }
+priv fn upper16(c: u32) -> bool { c >= 65 && c <= 90 }
+priv fn lower16(c: u32) -> bool { c >= 97 && c <= 122 }
+priv fn alpha16(c: u32) -> bool { digit16(c) || lower16(c) || upper16(c) }
+priv fn word16(c: u32) -> bool { alpha16(c) || c == 95 }
+priv fn fold16(c: u32) -> u32 { if upper16(c) { c+32 } else { c } }
+
+priv fn token_at(raw: [u8], start: u64, token: str, fold: bool) -> bool {
+    let i = start
+    for expected in token.chars() {
+        let c = unit(raw,i)
+        if c != expected && (!fold || fold16(c) != expected) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn blanks16(raw: [u8], start: u64) -> u64 {
+    let i = start
+    while js_space(unit(raw,i)) { i += 1 }
+    i
+}

@@ -394,3 +394,244 @@ tracked("a later signed delivery cannot overtake an earlier fsynced answer after
   await client.processInboundEnvelope(first,true);
   expect((await readReply(client,input.wait_id,{connected:true})).reply?.envelope_id).toBe(first.id);
 });
+
+it("rejects mismatched, ambiguous and malformed HTTP evidence before exposing it to MCP",async()=>{
+  const {client,send,ack,receipt}=await setup();
+  ack.mockRestore();
+  receipt.mockRestore();
+  const good={id:"msg_1_ab",status:"delivered",sender_address:self,recipient:peer,queued_at_ms:1,expires_at_ms:2};
+  for(const data of [{...good,id:"msg_2_ab"},{...good,recipient:self},{...good,status:"accepted"},
+    {...good,error:"invalid"},{...good,status:null},null]) {
+    send.mockResolvedValueOnce(Response.json(data));
+    await expect(client.getMessageStatus(good.id,peer)).rejects.toThrow("getMessageStatus failed");
+  }
+  send.mockResolvedValueOnce(new Response('{"id":"other","\\u0069d":"msg_1_ab","status":"delivered"}'));
+  await expect(client.getMessageStatus(good.id,peer)).rejects.toThrow("invalid_receipt");
+  send.mockResolvedValueOnce(Response.json(good));
+  expect(await client.getMessageStatus(good.id,peer)).toEqual(good);
+
+  for(const data of [{acked:2},{acked:-1},{acked:0.5},{acked:"1"},{acked:1,error:"denied"},null]) {
+    send.mockResolvedValueOnce(Response.json(data));
+    await expect(client.ackPendingMessages([good.id,good.id])).rejects.toThrow("ackPendingMessages failed");
+  }
+  send.mockResolvedValueOnce(Response.json({acked:1}));
+  expect(await client.ackPendingMessages([good.id,good.id])).toEqual({acked:1});
+});
+
+it("requires an actual status even on successful submission and never resubmits",async()=>{
+  const {client,send}=await setup();
+  for(const raw of ['{"id":"msg_1","status":"ok"}','{"id":"msg_1","status":"waiting","status":"delivered"}',
+    '{"id":"","status":"waiting"}','{"id":"msg_1","status":"waiting","error":"unconfirmed"}','null']) {
+    send.mockResolvedValueOnce(new Response(raw,{status:202}));
+    await expect(client.sendMessage(peer,"message")).rejects.toThrow("sendMessage failed");
+  }
+  expect(send).toHaveBeenCalledTimes(5);
+});
+
+const httpStatusRow={id:"msg_101_1a",status:"delivered",sender_address:self,recipient:peer,queued_at_ms:1,expires_at_ms:90};
+for (const operation of ["status","ack","send","resolve"]) it("drops a late "+operation+" result after a Bridge enrollment change",async()=>{
+  const {client,config,store,send,ack,receipt}=await setup();
+  receipt.mockRestore();ack.mockRestore();
+  const change=()=>store.saveConfig({...config,deviceId:"new-device"});
+  send.mockImplementationOnce(async()=>{
+    change();
+    return Response.json(operation==="ack"?{acked:1}:operation==="send"?{id:httpStatusRow.id,status:"waiting"}:httpStatusRow);
+  });
+  const action=()=>{
+    if(operation==="status")return client.getMessageStatus(httpStatusRow.id,peer);
+    if(operation==="ack")return client.ackPendingMessages([httpStatusRow.id]);
+    if(operation==="send")return client.sendMessage(peer,"a test");
+    vi.mocked(client.resolveAddress).mockRestore();
+    vi.stubGlobal("fetch",vi.fn(async()=>{
+      change();
+      return Response.json({address:peer,aimp_uri:toAimpAgentUri(peer),online:false,devices:[]});
+    }));
+    return client.resolveAddress(peer);
+  };
+  try {await expect(action()).rejects.toThrow("enrollment_changed");}
+  finally { vi.unstubAllGlobals(); }
+  if(operation!=="resolve")expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("requires final read and ACK evidence for the original identity, mailbox, and ID set",async()=>{
+  const {client,send,ack,receipt,pending}=await setup();
+  receipt.mockRestore();ack.mockRestore();pending.mockRestore();
+  const row=httpStatusRow;
+  for(const patch of [{sender_address:peer},{sender_address:undefined},{queued_at_ms:"1"},{queued_at_ms:-1},
+    {expires_at_ms:0},{expires_at_ms:1.5},{expires_at_ms:undefined}]){
+    send.mockResolvedValueOnce(Response.json({...row,...patch}));
+    await expect(client.getMessageStatus(row.id,peer)).rejects.toThrow("invalid_receipt");
+  }
+  send.mockResolvedValueOnce(Response.json({...row,recipient:self,sender_address:peer}));
+  expect((await client.getMessageStatus(row.id)).sender_address).toBe(peer);
+  send.mockResolvedValueOnce(Response.json(row,{status:202}));
+  await expect(client.getMessageStatus(row.id,peer)).rejects.toThrow("invalid_receipt");
+  send.mockResolvedValueOnce(Response.json({acked:1},{status:202}));
+  await expect(client.ackPendingMessages([row.id])).rejects.toThrow("invalid_receipt");
+  const requested=[row.id];
+  send.mockImplementationOnce(async()=>{requested.push("msg_202_2b");return Response.json({acked:2});});
+  await expect(client.ackPendingMessages(requested)).rejects.toThrow("invalid_receipt");
+  send.mockResolvedValueOnce(Response.json({messages:[]},{status:202}));
+  await expect(client.getPendingMessages()).rejects.toThrow("invalid_pending_page");
+});
+
+it("does not accept a submission receipt for a different directed Agent pair",async()=>{
+  const {client,send}=await setup();
+  const row={id:"msg_88",status:"waiting",sender_owner_handle:"alpha",sender_agent_id:"desk",
+    recipient_owner_handle:"beta",recipient_agent_id:"worker",effective_tier:"L2",deduplicated:false};
+  const submit=(patch:object,status=202)=>{
+    send.mockResolvedValueOnce(Response.json({...row,...patch},{status}));
+    return client.sendMessage(peer,"test");
+  };
+  for(const bad of [{sender_owner_handle:"beta"},{sender_agent_id:"other"},{recipient_owner_handle:"gamma"},
+      {recipient_agent_id:"desk"},{sender_agent_id:undefined},{effective_tier:"L4"},{deduplicated:1}]){
+    await expect(submit(bad)).rejects.toThrow("invalid_receipt");
+  }
+  await expect(submit({},206)).rejects.toThrow("invalid_receipt");
+  expect(await submit({})).toMatchObject({id:row.id,status:"waiting",effective_tier:"L2"});
+  // Compact receipts from an older relay lack the optional principal tuple.
+  expect(await client.sendMessage(peer,"compatible")).toMatchObject({id:"msg_1",status:"waiting"});
+  expect(send).toHaveBeenCalledTimes(10);
+});
+
+it("keeps invalid or partial address books and private Relay error bodies out of client diagnostics",async()=>{
+  const {client,send,friends,receipt}=await setup();
+  friends.mockRestore();receipt.mockRestore();
+  for(const [status,body,account] of [
+    [202,{friends:[]},"alpha"], [200,{friends:[],error:"failure"},"alpha"],
+    [200,{friends:[]},"beta"],[200,{friends:{},private:"example-secret-value"},"alpha"],
+    [403,{error:"example-secret-value",friends:[]},"alpha"],
+  ] as const){
+    send.mockResolvedValueOnce(Response.json(body,{status,headers:{"X-AIMP-Account":account}}));
+    await expect(client.listFriends()).rejects.toThrow("invalid_friend_snapshot");
+  }
+  send.mockResolvedValueOnce(Response.json({friends:[]}));
+  expect(await client.listFriends()).toEqual({friends:[]});
+  send.mockResolvedValueOnce(Response.json({error:"example-secret-value"},{status:502}));
+  await expect(client.getMessageStatus(httpStatusRow.id,peer)).rejects.toThrow("invalid_receipt");
+});
+
+tracked("checks the wait primary key, request and expiry against their indexed data",async()=>{
+  for(const field of ["scope","wait","request","expires","duplicate","process"]){
+    const {client,dir,input,send,receipt}=await setup();
+    const q=await submitText(client,input);
+    const {db}=trackingScope(client);
+    locked(dir,index=>{
+      const data=index.prepare("SELECT data FROM waits WHERE wait=?").get(input.wait_id)!.data as string;
+      const r=JSON.parse(data);
+      if(field==="scope")r.scope="0".repeat(64);
+      if(field==="wait")r.wait="w_"+randomHex(16);
+      if(field==="request")r.request="evt_r1_"+randomHex(16);
+      if(field==="expires")r.expires+=86400000;
+      if(field==="process"){r.pid=0;r.submission="submitting";}
+      const payload=field==="duplicate"?String.raw`{"\u0077ait":"different",`+data.slice(1):JSON.stringify(r);
+      index.prepare("UPDATE waits SET data=? WHERE wait=?").run(payload,input.wait_id);
+    });
+    expect(()=>db.byRequest(q.inner_id),field).toThrow("wait_index_mismatch");
+    await expect(readReply(client,input.wait_id),field).rejects.toThrow("wait_index_mismatch");
+    await expect(submitText(client,input),field).rejects.toThrow("wait_index_mismatch");
+    expect(receipt).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledTimes(1);
+  }
+});
+
+tracked("never binds the original delayed ACK to a replaced wait or receipt",async()=>{
+  for(const field of ["request","id","peer","thread","grant"]){
+    const {client,dir,input,receipt,send}=await setup();
+    const sent=await submitText(client,input);
+    const {db}=trackingScope(client);
+    receipt.mockImplementationOnce(async id=>{
+      locked(dir,index=>{
+        const raw=index.prepare("SELECT data FROM waits WHERE wait=?").get(input.wait_id)!.data;
+        const r=JSON.parse(String(raw));
+        if(field==="request")r.request="evt_r1_"+randomHex(16);
+        if(field==="id")r.id="msg_replacement";
+        if(field==="peer")r.peer="other@beta.aimp.space";
+        if(field==="thread")r.thread="other-thread";
+        if(field==="grant")r.grant="other-grant";
+        index.prepare("UPDATE waits SET data=?,request=? WHERE wait=?").run(JSON.stringify(r),r.request,input.wait_id);
+      });
+      return {id,sender_address:self,status:"delivered",queued_at_ms:1,expires_at_ms:2};
+    });
+    await expect(readReply(client,input.wait_id,{connected:true}),field).rejects.toThrow("wait_index_mismatch");
+    expect(db.read(input.wait_id).delivery).toBe("waiting");
+    expect(receipt).toHaveBeenCalledTimes(1);
+    expect(receipt.mock.calls[0]?.[0]).toBe(sent.id);
+    expect(send).toHaveBeenCalledTimes(1);
+  }
+});
+
+tracked("refuses mutable SDK inputs before any tracking or authorization I/O",async()=>{
+  const {client,input,send,friends}=await setup();
+  let reads=0;
+  await expect(submitText(client,{...input,get body(){reads++;return input.body;}})).rejects.toThrow("invalid_reply_parameters");
+  expect(reads).toBe(0);
+  expect(friends).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+});
+
+tracked("a signed answer racing a late refusal remains verifiable without manufacturing an ACK",async()=>{
+  const {client,send,sign,input,receipt}=await setup();
+  send.mockImplementationOnce(async(_method,_path,body)=>{
+    await client.processInboundEnvelope(await sign((body as RelayEnvelope).payload.id),true);
+    return Response.json({error:"permission_denied"},{status:403});
+  });
+  const q=await submitText(client,input);
+  expect(q).toMatchObject({submission:"uncertain",reply_state:"replied",task_state:"completed",
+    wait_outcome:"matched",id:null,delivery_status:null,resent:false});
+  expect(await submitText(client,input)).toMatchObject({submission:"uncertain",reply_state:"replied",delivery_status:null});
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(receipt).not.toHaveBeenCalled();
+});
+
+tracked("pins the resolved peer through both checks at the signing boundary",async()=>{
+  const {client,send,store,input,dir}=await setup();
+  let admitted:boolean|undefined;
+  send.mockImplementationOnce(async(_method,_path,_envelope,_relay,check)=>{
+    const cfg=store.requireConfig(),fingerprint=store.requireKeyPair().keyFingerprint;
+    expect(check!(cfg,fingerprint)).toBe(true);
+    const pins=store.loadPins();
+    const old=pins[peer]!;
+    writeFileSync(join(dir,"pins.json"),JSON.stringify({...pins,[peer]:{...old,publicKeyB64:"changed"}}));
+    admitted=check!(cfg,fingerprint);
+    if(!admitted)throw Error("enrollment_changed");
+    return Response.json({id:"msg_wrong_pin",status:"waiting"});
+  });
+  const result=await submitText(client,input);
+  expect(admitted).toBe(false);
+  expect(result).toMatchObject({id:null,delivery_status:null,submission:"uncertain"});
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+tracked("will not read a computed operation or a second text layer after checking send options",async()=>{
+  const {client,send}=await setup();
+  for(const key of ["act","checkEnrollment","replyTo","inlineAttachments"]){
+    let reads=0;
+    const options=Object.defineProperty({},key,{enumerable:true,get(){
+      reads++;return key==="act"?"inform":undefined;
+    }});
+    await expect(client.sendMessage(peer,"hello",options)).rejects.toThrow("invalid_reply_parameters");
+    expect(reads).toBe(0);
+  }
+  expect(send).not.toHaveBeenCalled();
+});
+
+tracked("recovers the first signed answer after a restart between JSON persistence and event indexing",async()=>{
+  const {client,input,sign,dir,send,store}=await setup();
+  const sent=await submitText(client,input);
+  const first=await sign(sent.inner_id,{body:"earlier"});
+  const second=await sign(sent.inner_id,{body:"later"});
+  locked(dir,db=>db.exec("CREATE TRIGGER cut BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'index_cut'); END"));
+  await expect(client.processInboundEnvelope(first,true)).rejects.toThrow("index_cut");
+  expect(store.loadInbox().map(m=>m.envelopeId)).toEqual([first.id]);
+  locked(dir,db=>db.exec("DROP TRIGGER cut"));
+  const reopened=new AimpBridgeClient(new BridgeStore(dir));
+  // Same signed record can arrive again before or after the later answer.
+  await reopened.processInboundEnvelope(second,true);
+  await reopened.processInboundEnvelope(first,true);
+  await reopened.processInboundEnvelope(first,true);
+  expect(reopened.store.loadInbox().map(m=>m.envelopeId)).toEqual([first.id,second.id]);
+  expect((await readReply(client,input.wait_id,{connected:true})).reply?.envelope_id).toBe(first.id);
+  locked(dir,db=>expect(db.prepare("SELECT count(*) n FROM events").get()?.n).toBe(2));
+  expect(send).toHaveBeenCalledTimes(1);
+});

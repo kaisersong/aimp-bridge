@@ -54,7 +54,8 @@ function installation(cleanup:(fn:()=>void)=>void){
   cleanup(()=>rmSync(dataDir,{recursive:true,force:true}));
   mkdirSync(join(dataDir,"ai"));writeFileSync(join(dataDir,"ai/agent.js"),"");
   const file=join(dataDir,"service.json");
-  const client={store:{dataDir,requireConfig:()=>({address:"bot@bob.aimp.space"})}} as unknown as AimpBridgeClient;
+  const client={store:{dataDir,requireKeyPair:()=>({keyFingerprint:"fixture"}),
+    requireConfig:()=>({address:"bot@bob.aimp.space",deviceId:"dev-one",relayUrl:"https://relay.example.test"})}} as unknown as AimpBridgeClient;
   const flags={from:"desk@alice.aimp.space","xiaok-dist":dataDir,until:"revoked"};
   const schedule=vi.fn<NonNullable<Parameters<typeof service>[3]>>((_job,action)=>action==="status"?"Absent":undefined);
   return {file,schedule,invoke:(action:string)=>service(client,action,flags,schedule)};
@@ -134,4 +135,79 @@ it("binds a fresh email proof to the original owner and address",async({onTestFi
   send.mockResolvedValueOnce(Response.json({...me,handle:"bob"}));
   await expect(verifyCurrentEmail(creds,async()=>"01234567")).rejects.toThrow("unavailable");
   expect(send).toHaveBeenCalledTimes(4);
+});
+
+import {rules} from "../src/rules.ts";
+
+function installationIdentity(clean:(fn:()=>void)=>void) {
+  const dataDir=mkdtempSync(join(tmpdir(),"aimp-bound-receiver-"));
+  clean(()=>rmSync(dataDir,{recursive:true,force:true}));
+  const cfg={address:"bot@bob.aimp.space",relayUrl:"https://relay.example.test",deviceId:"device-1"};
+  const keys={keyFingerprint:"fixture-fp"};
+  const client={store:{dataDir,requireConfig:()=>({...cfg}),requireKeyPair:()=>({...keys})}} as unknown as AimpBridgeClient;
+  const flags={startup:"external","rules-only":"true",until:"revoked"};
+  const file=join(dataDir,"service.json");
+  const log=vi.spyOn(console,"log").mockImplementation(()=>{});
+  clean(()=>log.mockRestore());
+  return {client,flags,cfg,keys,file};
+}
+
+for(const fault of ["key","device","endpoint","binding"])it("rejects inherited automation for a replaced "+fault,async({onTestFinished})=>{
+  const {client,cfg,keys,file,flags}=installationIdentity(onTestFinished);
+  await service(client,"install",flags);
+  const original=readFileSync(file,"utf8");
+  expect(original).not.toMatch(/fixture-fp|device-1|relay.example.test/);
+  if(fault==="key")keys.keyFingerprint="rotated";
+  if(fault==="device")cfg.deviceId="other";
+  if(fault==="endpoint")cfg.relayUrl="https://elsewhere.example.test";
+  if(fault==="binding"){
+    const data=JSON.parse(original);
+    delete data.receiver;
+    writeFileSync(file,JSON.stringify(data));
+  }
+  await expect(rules(client,["list"],{})).rejects.toThrow("收件服务未授权");
+  await expect(service(client,"run",{})).rejects.toThrow("service enrollment changed");
+  await service(client,"remove",{});
+  expect(existsSync(file)).toBe(false);
+});
+
+it("does not overwrite a different service revision during failed installation rollback",async({onTestFinished})=>{
+  const {client,file,flags}=installationIdentity(onTestFinished);
+  const external=JSON.stringify({disabled:true,revision:"revoked-by-another-writer"});
+  const scheduler=vi.fn<NonNullable<Parameters<typeof service>[3]>>((_job,action)=>{
+    if(action==="install"){
+      writeFileSync(file,external);
+      throw Error("could not install");
+    }
+    return "Absent";
+  });
+  await expect(service(client,"install",flags,scheduler)).rejects.toThrow(/service policy changed/);
+  expect(readFileSync(file,"utf8")).toBe(external);
+  expect(scheduler.mock.calls.map(call=>call[1])).toEqual(["install"]);
+});
+
+it("serializes scheduler changes separately from inbox access",async({onTestFinished})=>{
+  const {client,flags,file}=installationIdentity(onTestFinished);
+  const schedule=vi.fn(()=>undefined);
+  const changes=await Promise.allSettled([
+    service(client,"install",flags,schedule),
+    service(client,"install",flags,schedule),
+  ]);
+  expect(changes[0]?.status).toBe("fulfilled");
+  expect(changes[1]).toMatchObject({status:"rejected",reason:expect.objectContaining({message:"service policy busy"})});
+  expect(schedule).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(readFileSync(file,"utf8")).receiver).toMatch(/^[a-f0-9]{64}$/);
+  await service(client,"remove",{},schedule);
+});
+
+it("preserves a newer revision while the old scheduler is being removed",async({onTestFinished})=>{
+  const {client,flags,file}=installationIdentity(onTestFinished);
+  await service(client,"install",flags);
+  const replacement=JSON.stringify({disabled:true,revision:"new"});
+  await expect(service(client,"remove",{},()=>{
+    expect(JSON.parse(readFileSync(file,"utf8")).disabled).toBe(true);
+    writeFileSync(file,replacement);
+    return "removed";
+  })).rejects.toThrow("service policy changed");
+  expect(readFileSync(file,"utf8")).toBe(replacement);
 });

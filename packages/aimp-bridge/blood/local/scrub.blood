@@ -1,0 +1,217 @@
+namespace aimp
+
+// No raw message, token or hash is returned by this scanner.
+priv fn pem_delimiter(raw: [u8], offset: u64, marker: str) -> u64 {
+    if !token_at(raw,offset,marker,false) { return 0 }
+    let start = offset+marker.len()
+    let i = start
+    loop {
+        let c = unit(raw,i)
+        if c != 32 && !upper16(c) && !digit16(c) { break }
+        i += 1
+    }
+    if i-start >= 11 && token_at(raw,i-11,"PRIVATE KEY-----",false) { return i+5 }
+    0
+}
+
+// 1 GitHub OAuth, 2 fine-grained token, 3 AWS, 4 API key, 5 AiMP, 6 bearer.
+// Last word boundary is significant for trailing dots, padding and hyphens.
+priv fn token_end(raw: [u8], start: u64, kind: u32) -> u64 {
+    let i = start
+    let end = start
+    loop {
+        let c = unit(raw,i)
+        let ok = if kind == 1 { alpha16(c) }
+            else if kind == 2 { word16(c) }
+            else if kind == 3 { digit16(c) || upper16(c) }
+            else if kind == 5 { digit16(c) || (fold16(c) >= 97 && fold16(c) <= 102) }
+            else if kind == 4 { word16(c) || c == 45 }
+            else { word16(c) || c == 46 || c == 126 || c == 43 || c == 47 || c == 61 || c == 45 }
+        if !ok { break }
+        i += 1
+        if word16(c) { end = i }
+    }
+    if word16(unit(raw,end)) { return 0 }
+    let size = end-start
+    if kind == 3 { return if size == 16 { end } else { 0 } }
+    let min: u64 = if kind == 5 { 16 } else { 20 }
+    if size >= min { end } else { 0 }
+}
+
+priv fn credential_end(raw: [u8], i: u64, rule: u32) -> u64 {
+    let c = unit(raw,i)
+    if i > 0 && word16(unit(raw,i-1)) { return 0 }
+    if rule == 1 && c == 103 && unit(raw,i+1) == 104 {
+        let k = unit(raw,i+2)
+        if unit(raw,i+3) == 95 && (k == 112 || k == 111 || k == 117 || k == 115 || k == 114) {
+            return token_end(raw,i+4,1)
+        }
+    }
+    if rule == 1 && c == 103 && token_at(raw,i,"github_pat_",false) { return token_end(raw,i+11,2) }
+    if rule == 2 && c == 65 && (token_at(raw,i,"AKIA",false) || token_at(raw,i,"ASIA",false)) {
+        return token_end(raw,i+4,3)
+    }
+    if rule == 3 {
+        if c == 115 && token_at(raw,i,"sk-",false) { return token_end(raw,i+3,4) }
+        if c == 120 && token_at(raw,i,"xai-",false) { return token_end(raw,i+4,4) }
+    }
+    if rule == 4 {
+        if c == 111 && token_at(raw,i,"own_",false) { return token_end(raw,i+4,5) }
+        if c == 97 && token_at(raw,i,"aimp_",false) {
+            let p = i+5
+            while lower16(unit(raw,p)) { p += 1 }
+            if p > i+5 && unit(raw,p) == 95 { return token_end(raw,p+1,5) }
+            return token_end(raw,i+5,5)
+        }
+    }
+    if rule == 5 && fold16(c) == 98 && token_at(raw,i,"bearer",true) {
+        let p = blanks16(raw,i+6)
+        if p > i+6 { return token_end(raw,p,6) }
+    }
+    0
+}
+
+// ECMAScript's \b treats ASCII letters, digits and '_' as word characters.
+// Keep keyword and separator spelling untouched in either direction.
+priv fn code_ending(raw: [u8], pos: u64) -> u64 {
+    let at = blanks16(raw,pos)
+    if at > pos && token_at(raw,at,"code",true) { return at+4 }
+    0
+}
+
+priv fn otp_label(raw: [u8], i: u64) -> u64 {
+    let first = fold16(unit(raw,i))
+    if first == 111 {
+        if token_at(raw,i,"otp",true) { return i+3 }
+        if token_at(raw,i,"one-time",true) || token_at(raw,i,"one time",true) { return code_ending(raw,i+8) }
+    }
+    if first == 118 && token_at(raw,i,"verification",true) { return code_ending(raw,i+12) }
+    if first == 50 && token_at(raw,i,"2fa",true) {
+        let end = code_ending(raw,i+3)
+        return if end > 0 { end } else { i+3 }
+    }
+    if first == 112 && token_at(raw,i,"passcode",true) { return i+8 }
+    if first > 127 && (token_at(raw,i,"验证码",false) || token_at(raw,i,"动态码",false) ||
+        token_at(raw,i,"校验码",false)) { return i+3 }
+    0
+}
+
+priv fn six_digits(raw: [u8], at: u64) -> bool {
+    for j in at..(at+6) { if !digit16(unit(raw,j)) { return false } }
+    true
+}
+
+priv fn otp_after(raw: [u8], i: u64) -> u64 {
+    let end = otp_label(raw,i)
+    if end == 0 { return 0 }
+    let at = end
+    while at-end < 12 {
+        let c = fold16(unit(raw,at))
+        if !(js_space(c) || c == 58 || c == 0xff1a || c == 61 || c == 105 || c == 115 ||
+            c == 0x4e3a || c == 0x662f) { break }
+        at += 1
+    }
+    if at != end && six_digits(raw,at) && !word16(unit(raw,at+6)) { return at }
+    0
+}
+
+priv fn otp_before(raw: [u8], i: u64) -> u64 {
+    if !digit16(unit(raw,i)) || (i > 0 && word16(unit(raw,i-1))) || !six_digits(raw,i) { return 0 }
+    let j = i+6
+    loop {
+        let c = unit(raw,j)
+        if !js_space(c) && c != 44 && c != 0xff0c { break }
+        j += 1
+    }
+    if j > i+6 && js_space(unit(raw,j-1)) {
+        let end = otp_label(raw,j)
+        if end > 0 { return end }
+    }
+    if token_at(raw,j,"is",true) {
+        let k = blanks16(raw,j+2)
+        if k == j+2 { return 0 }
+        if token_at(raw,k,"your",true) {
+            let p = blanks16(raw,k+4)
+            if p > k+4 { return otp_label(raw,p) }
+        }
+        return otp_label(raw,k)
+    }
+    let c = unit(raw,j)
+    if c == 0x4e3a || c == 0x662f {
+        if token_at(raw,j+1,"您的",false) { return otp_label(raw,j+3) }
+        return otp_label(raw,j+1)
+    }
+    0
+}
+
+@export("aimp_scrub") pub fn aimp_scrub(raw: [u8], rule: u32, mut dst: [u8]) -> u32 {
+    if rule >= 8 || raw.len()%2 != 0 || raw.len() > 16_781_312 || dst.len() < 8 { return 0 }
+    let size = raw.len()/2
+    let i: u64 = 0
+    let at: u64 = 8
+    while i < size {
+        let start = i
+        let end: u64 = 0
+        let next: u64 = 0
+        if rule == 0 {
+            if unit(raw,i) == 45 {
+                let key = pem_delimiter(raw,i,"-----BEGIN ")
+                if key > 0 {
+                    let j = key
+                    while j < size {
+                        if unit(raw,j) == 45 { end = pem_delimiter(raw,j,"-----END ") }
+                        if end > 0 { break }
+                        j += 1
+                    }
+                    if end == 0 { break }
+                }
+            }
+        } else if rule == 6 {
+            start = otp_after(raw,i)
+            if start != 0 { end = start+6 }
+        } else if rule == 7 {
+            next = otp_before(raw,i)
+            if next != 0 { end = i+6 }
+        } else {
+            end = credential_end(raw,i,rule)
+        }
+        if end == 0 {
+            i += 1
+            continue
+        }
+        if at+8 > dst.len() || end <= start || end > size { return 0 }
+        write_be(mut dst,at,start.to_u32())
+        write_be(mut dst,at+4,end.to_u32())
+        at += 8
+        i = if next > end { next } else { end }
+    }
+    write_be(mut dst,0,size.to_u32())
+    write_be(mut dst,4,((at-8)/8).to_u32())
+    at.to_u32()
+}
+
+// Cheap necessary conditions for entering the private scanner. They are
+// never sufficient to redact. The order and replacements are part of RL-10.
+@export("aimp_scrub_plan") pub fn aimp_scrub_plan(mut dst: [u8]) -> u32 {
+    let out = "["
+    let index: u32 = 0
+    for label in "PRIVATE_KEY,GITHUB_TOKEN,AWS_ACCESS_KEY,API_KEY,AIMP_TOKEN,BEARER_TOKEN,OTP,OTP".split(",") {
+        let hint = if index == 0 { "-----BEGIN " } else if index == 1 { "gh[pousr]_|github_pat_" }
+            else if index == 2 { "AKIA|ASIA" } else if index == 3 { "sk-|xai-" }
+            else if index == 4 { "aimp_|own_" } else if index == 5 { "[Bb][Ee][Aa][Rr][Ee][Rr]" }
+            else { "[0-9]{6}" }
+        let prefix = if index == 5 { "Bearer " } else { "" }
+        if index != 0 { out.push(",") }
+        out.push("{\"id\":$index,\"label\":\"$label\",\"hint\":\"$hint\",\"text\":\"$prefix[REDACTED:$label]\"")
+        if index >= 6 {
+            let words = "otp|验证码|动态码|校验码|verification|2fa|one[- ]time|passcode"
+            let first = if index == 6 { words.clone() } else { hint.clone() }
+            let last = if index == 6 { hint.clone() } else { words.clone() }
+            out.push(",\"first\":\"$first\",\"last\":\"$last\"")
+        }
+        out.push("}")
+        index += 1
+    }
+    out.push("]")
+    emit_text(out,mut dst)
+}

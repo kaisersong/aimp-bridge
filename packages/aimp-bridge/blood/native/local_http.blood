@@ -1,0 +1,249 @@
+namespace aimp
+
+priv struct LocalRequest {
+    verb:str,
+    target:str,
+    headers:str,
+    body:std.bytes.Bytes
+}
+
+priv fn http_boundary(bytes:std.bytes.Bytes,from:u64=0) -> u64 {
+    let n=bytes.len()
+    if n<4 || from>n-4 {return 0}
+    for i in from..n-3 {
+        if bytes.byte(i)==13 && bytes.byte(i+1)==10 && bytes.byte(i+2)==13 && bytes.byte(i+3)==10 {return i+4}
+    }
+    0
+}
+
+priv fn local_read(id:u32,limit:u64,timeout:u64=3500) -> LocalRequest needs {Platform,std.sys.Clock} fails { BridgeFault } {
+    let bytes=std.bytes.Bytes.new()
+    let first:u64=0
+    let size:u64=0
+    let start=now()
+    let head=""
+    let verb=""
+    let target=""
+    loop {
+        ensure(now()<start+timeout,"request_timeout")?
+        let count=Platform.tcp_read(id,200)
+        if count==0 {continue}
+        let chunk=take_bytes(count,"connection_closed")?
+        let before=bytes.len()
+        bytes.push_bytes(chunk.view_of())
+        if first==0 {
+            first=http_boundary(bytes,if before>3 {before-3} else {0})
+            if first==0 {
+                ensure(bytes.len()<=16384,"header_too_large")?
+                continue
+            }
+            ensure(first<=16384,"header_too_large")?
+            head=std.text.from_utf8_slice(bytes.view_range(0,first)) ?? fail .Issue {why:"invalid_request"}
+            let lines=head.split("\r\n")
+            let line=lines[0].split(" ")
+            ensure(line.len()==3 && line[2]=="HTTP/1.1","invalid_request")?
+            verb=line[0].clone()
+            target=line[1].clone()
+            let seen=Set.new<str>()
+            for i in 1..lines.len() {
+                let row=lines[i]
+                if row.is_empty() {continue}
+                let at=std.bytes.find_byte(row,0,row.len(),58)
+                ensure(at>0 && at<row.len() && !row.contains("\r") && !row.contains("\n") && !row.contains("\0"),"invalid_request")?
+                let key=std.text.ascii_lower_str(row[0..at].clone())
+                for p in 0..key.len() {ensure(std.text.is_ascii_alnum(key.byte(p)) || key.byte(p)==45,"invalid_header")?}
+                ensure(key!="transfer-encoding" && key!="expect","invalid_request")?
+                if !seen.insert(key.clone()) && !cli_in(key,"host,origin,authorization") {fail .Issue {why:"invalid_header"}}
+            }
+            if seen.contains("content-length") {
+                let length=header(head,"content-length")
+                size=std.num.parse_u64(length) ?? fail .Issue {why:"invalid_content_length"}
+                ensure(length=="$size","invalid_content_length")?
+            }
+            ensure(size<=limit,"payload_too_large")?
+        }
+        if bytes.len()>=first+size {
+            ensure(bytes.len()==first+size,"invalid_content_length")?
+            bytes.consume(first)
+            return LocalRequest {verb,target,headers:head,body:bytes}
+        }
+    }
+}
+
+priv fn local_response(id:u32,code:u32,media:str,body:[u8],extra:str="") needs { Platform } {
+    let auth=if code==401 {"WWW-Authenticate: Bearer realm=\"aimp-mcp-local\"\r\n"} else {""}
+    let status=if code==200 {"OK"} else if code==202 {"Accepted"} else {"Error"}
+    let output="HTTP/1.1 $code $status\r\nContent-Type: $media\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nCache-Control: no-store\r\n$auth$extra\r\n"
+    if Platform.tcp_write(id,output,1000)==1 && !body.is_empty() {let _=Platform.tcp_write(id,body,2000)}
+    Platform.tcp_close(id)
+}
+
+priv fn local_json(id:u32,code:u32,body:str) needs { Platform } {local_response(id,code,"application/json",body)}
+
+priv fn local_error(id:u32,code:u32,error:str) needs { Platform } {local_json(id,code,obj(["error",q(error)]))}
+
+priv fn bearer_matches(head:str,expected:str) -> bool {
+    let auth=header(head,"authorization")
+    if expected.is_empty() || !std.text.ascii_lower_str(auth).starts_with("bearer ") {return false}
+    let provided=auth[7..auth.len()].clone().trim().clone()
+    std.crypto.ed_key_equal(std.crypto.sha256(provided),std.crypto.sha256(expected))
+}
+
+priv fn query_param(target:str,name:str) -> str {
+    let parts=target.split("?")
+    if parts.len()!=2 {return ""}
+    for kv in parts[1].split("&") {
+        if kv.starts_with("$name=") {return kv[name.len()+1..kv.len()].clone()}
+    }
+    ""
+}
+
+priv fn sse_msg(m:str) -> str {
+    let n=notification("notifications/aimp/message",m)
+    "id: ${j(m,"event_id")}\nevent: message\ndata: $n\n\n"
+}
+
+priv struct EventHistory {
+    rows:Vec<str>,
+    start:u64
+}
+priv fn push_event(mut history:EventHistory,payload:str) {
+    if history.rows.len()<500 {history.rows.push(payload.clone());return}
+    history.rows[history.start]=payload.clone()
+    history.start=(history.start+1)%500
+}
+
+priv fn event_at(history:EventHistory,i:u64) -> str {
+    history.rows[(history.start+i)%history.rows.len()].clone()
+}
+
+priv fn sse_start(id:u32,cursor:str,history:EventHistory) -> bool needs { Platform } {
+    let opening="HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-store\r\nConnection: close\r\n\r\n: aimp-mcp-events-connected\n\n"
+    if Platform.tcp_write(id,opening,500)!=1 {return false}
+    let found=false
+    let index:u32=0
+    let count=history.rows.len()
+    for i in 0..count {
+        if j(event_at(history,i),"event_id")==cursor {found=true;break}
+        index+=1
+    }
+    let action=aimp_event_resume(bit(!cursor.is_empty()),bit(found),index,count.to_u32())
+    if action==0 {return true}
+    if action==1 {
+        let first=if count==0 {""} else {j(event_at(history,0),"event_id")}
+        let last=if count==0 {""} else {j(event_at(history,count-1),"event_id")}
+        let hint=if first.is_empty() {"resync_required: no delivered cursor; call aimp_inbox {sync:true} to reload, then resume from the latest event_id."}
+            else {"resync_required: reconnect with Last-Event-ID=$first (or ?last_event_id=$first), or call aimp_inbox to reload."}
+        let gap=notification("notifications/aimp/resync_required",obj(["resync_required","true","reason",q("cursor_expired"),
+            "resume_from",nullable(maybe_text(first)),"latest_event_id",nullable(maybe_text(last)),"resume_hint",q(hint)]))
+        if Platform.tcp_write(id,"event: resync_required\ndata: $gap\n\n",1000)!=1 {return false}
+    }
+    for i in (action-1).to_u64()..count {
+        if Platform.tcp_write(id,sse_msg(event_at(history,i)),500)!=1 {return false}
+    }
+    true
+}
+
+priv fn mcp_request(mut state:Rpc,id:u32,host:str,origin:str,token:str,history:EventHistory,cfg:str) -> bool needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let req=local_read(id,aimp_mcp_limit(1,0,0).to_u64())?
+    let h=req.headers
+    let src=std.text.ascii_lower_str(header(h,"origin"))
+    let src_flag:u32=if src==origin {1} else if !std.text.ascii_lower_str(h).contains("\r\norigin:") {0} else {2}
+    let route=aimp_mcp_http(bit(std.text.ascii_lower_str(header(h,"host"))==host),src_flag,
+        bit(bearer_matches(h,token)),req.verb,nth(req.target.split("?"),0),header(h,"content-type"),header(h,"accept"))
+    if route==5 {local_error(id,403,"forbidden_host");return false}
+    if route==6 {local_error(id,403,"forbidden_origin");return false}
+    if route==7 {local_error(id,401,"unauthorized_missing_or_invalid_bearer_token");return false}
+    if route==8 {local_error(id,415,"unsupported_media_type_expected_application_json");return false}
+    if route==1 {
+        local_json(id,200,obj(["ok","true","transport",q("streamable-http"),"host",q("127.0.0.1"),
+            "ws_connected",js(state.connected),"subscribers","${state.subscribers}"]))
+        return false
+    }
+    if cfg!=record(join_path(state.dir,"config.json"))? {local_error(id,409,"enrollment_changed");return false}
+    if route==2 {
+        let cursor=or_text(header(h,"last-event-id"),query_param(req.target,"last_event_id"))
+        let ok=sse_start(id,cursor,history)
+        if !ok {Platform.tcp_close(id)}
+        return ok
+    }
+    if route==3 || route==4 {
+        let text=req.body.to_str() ?? ""
+        let prior=state.pending.len()
+        let response=rpc_line(mut state,text,id,route==4)
+        if state.pending.len()>prior {return false}
+        let code=raw(raw(response,"error"),"code")
+        if code=="-32700" || code=="-32600" {local_json(id,400,response)}
+        else if response.is_empty() {local_json(id,202,"")}
+        else if route==4 {local_response(id,200,"text/event-stream; charset=utf-8","event: message\ndata: $response\n\n")}
+        else {local_json(id,200,response)}
+        return false
+    }
+    local_error(id,404,"not_found")
+    false
+}
+
+priv fn http_serve(mut state:Rpc,opts:str,ws:bool) -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } fails { BridgeFault } {
+    let port=std.num.parse_u32(or_text(j(opts,"port"),"18421")) ?? fail .Issue {why:"invalid_mcp_port"}
+    ensure(port<=65535,"invalid_mcp_port")?
+    let actual=Platform.tcp_listen(2130706433,port)
+    ensure(actual>0,"mcp_listen_failed")?
+    let host="127.0.0.1:$actual"
+    let origin=txt_mcp_origin("127.0.0.1",actual.to_u32(),256)
+    let token=or_text(j(opts,"token"),env("AIMP_MCP_AUTH_TOKEN"))
+    let file=j(opts,"token-file")
+    if token.is_empty() {
+        token=random_hex(32)?
+        if file.is_empty() {file=join_path(state.dir,"mcp-http.token")}
+    }
+    let cfg=record(join_path(state.dir,"config.json"))?
+    let history=EventHistory {rows:history_seed(state.dir,cfg)?,start:0}
+    let enable=ws && !cfg.is_empty()
+    let active:Option<Session>=if enable {.Some(session(state.dir,state.relay)?)} else {.None}
+    let ch=channel()
+    let subs:Vec<u32>=[]
+    let ping=now()+15000
+    if !file.is_empty() {
+        let dir=std.path.parent_in(os_paths(),file) ?? ""
+        if !dir.is_empty() {mkdirs(dir)?}
+        save_bytes(file,"$token\n")?
+    }
+    std.sys.Stdio.eprintln("[aimp-bridge] MCP Streamable HTTP + SSE server listening on $origin/mcp")
+    if !file.is_empty() {std.sys.Stdio.eprintln("[aimp-bridge] Local Bearer token saved (mode 0600): $file")}
+    loop {
+        let client=Platform.tcp_accept(if ch.input.len()>0 {1} else {70})
+        if client<0 {fail .Issue {why:"mcp_socket_failed"}}
+        if client>0 {
+            state.subscribers=subs.len().to_u32()
+            let id=client.to_u32()
+            let subscribed=mcp_request(mut state,id,host,origin,token,history,cfg) catch {
+                BridgeFault.Issue {why} => {
+                    Platform.close()
+                    local_error(id,if why=="payload_too_large" {413} else {400},why)
+                    false
+                }
+            }
+            if subscribed {subs.push(id)}
+        }
+        let payload=""
+        if active is .Some(s) {
+            let event=socket_read(s,mut ch,0)
+            state.connected=ch.up
+            state.socket_issue=ch.error.clone()
+            payload=event_inbound(s,event)?
+            if !payload.is_empty() {
+                push_event(mut history,payload)
+            }
+        }
+        advance_observers(mut state,cfg)?
+        if !payload.is_empty() || now()>=ping {
+            let bytes=if payload.is_empty() {": heartbeat\n\n"} else {sse_msg(payload)}
+            let live:Vec<u32>=[]
+            for fd in subs {
+                if Platform.tcp_write(fd,bytes,200)==1 {live.push(fd)} else {Platform.tcp_close(fd)}
+            }
+            subs=live
+            ping=now()+15000
+        }
+    }
+}

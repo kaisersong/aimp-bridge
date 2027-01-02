@@ -1,0 +1,168 @@
+namespace aimp
+
+// The inbox persists sequence numbers. A live notification can be newer
+// than messages found by a later disk scan. Retain the highest sequences,
+// regardless of arrival order. Bit 2 trims the oldest AFTER insertion.
+// 0 invalid, 1 old, 2 append, 3 ordered insert, 8 duplicate.
+@export("aimp_event_keep") pub fn aimp_event_keep(count: u32, limit: u32, first: u64, last: u64, next: u64) -> u32 {
+    if next == 0 || next > 9_007_199_254_740_991 || last > 9_007_199_254_740_991 ||
+        count > limit || first > last { return 0 }
+    if limit == 0 { return 1 }
+    if count == 0 { return 2 }
+    if first == 0 { return 0 }
+    if next == first || next == last { return 8 }
+    if count == limit && next < first { return 1 }
+    let trim: u32 = if count == limit { 4 } else { 0 }
+    if next > last { return 2+trim }
+    3+trim
+}
+
+// Missing and expired cursors are different: no initial replay for a new
+// subscriber, explicit resync for unknown/expired IDs. Never use a rounded
+// JS number for matching a user-supplied cursor.
+@export("aimp_event_resume") pub fn aimp_event_resume(requested: u32, found: u32, index: u32, count: u32) -> u32 {
+    if requested == 0 { return 0 }
+    if found == 1 && index < count && index < 4_294_967_294 { return index+2 }
+    1
+}
+
+// Decide whether live events may flow, and which signal pauses a subscriber.
+// 1 publish, 2 withhold pending resync, 3 success, 4 backpressured, 5 failed.
+@export("aimp_event_subscriber") pub fn aimp_event_subscriber(pending: u32, outcome: u32) -> u32 {
+    if pending != 0 { return 2 }
+    if outcome == 0 { return 1 }
+    if outcome == 1 { return 3 }
+    if outcome == 2 { return 4 }
+    5
+}
+
+// Only canonical, exactly representable IDs may be echoed into diagnostics.
+// A paused subscriber must have reconciled through the latest event.
+@export("aimp_event_cursor") pub fn aimp_event_cursor(raw: [u8], latest: u64) -> u32 {
+    let cursor = std.text.from_utf8_slice(raw) ?? return 0
+    if cursor.len() < 4 || cursor.len() > 19 || !cursor.starts_with("ev_") ||
+        (cursor.len() > 4 && cursor.byte(3) == 48) { return 0 }
+    let seq: u64 = 0
+    for i in 3..cursor.len() {
+        let ch = cursor.byte(i)
+        if ch < 48 || ch > 57 { return 0 }
+        seq = seq*10+(ch-48).to_u64()
+    }
+    if seq > 9_007_199_254_740_991 { return 0 }
+    if seq > 0 && seq == latest { return 2 }
+    1
+}
+
+// Return a decimal string so the dedup window can exceed u32.
+@export("aimp_event_window") pub fn aimp_event_window(size: f64, mut dst: [u8]) -> u32 {
+    if !(size >= 0.0 && size <= 4294967295.0) || size.to_u64().to_f64() != size {
+        return emit_text("!",mut dst)
+    }
+    let count = size.to_u64()*4
+    if count < 1000 { return emit_text("1000",mut dst) }
+    emit_text("$count",mut dst)
+}
+
+// A missing file starts at zero. An existing file must have exactly one
+// checkpoint. Do not interpret an invalid checkpoint as a new subscription.
+@export("aimp_event_checkpoint") pub fn aimp_event_checkpoint(raw: [u8], mut dst: [u8]) -> u32 {
+    let doc = strict(raw) ?? return emit_text("!",mut dst)
+    let row = doc.root()
+    let seq = host_time(row,"seq") ?? return emit_text("!",mut dst)
+    if object_size(row) != 1 { return emit_text("!",mut dst) }
+    emit_text("$seq",mut dst)
+}
+
+priv fn sequence_value(x: f64) -> bool {
+    x >= 0.0 && x <= 9007199254740991.0 && x.to_u64().to_f64() == x
+}
+
+// 0 persist a non-decreasing checkpoint, 1 allocate after the durable
+// high water mark, 2 reuse a committed database entry. No rounding or wrap.
+priv fn event_value(mode: u32, value: f64, prior: f64) -> Option<u64> {
+    if !sequence_value(value) || !sequence_value(prior) || mode > 2 { return .None }
+    let seq = value.to_u64()
+    if mode == 0 && value < prior { return .None }
+    if mode == 1 {
+        if prior > value { seq = prior.to_u64() }
+        if seq >= 9_007_199_254_740_991 { return .None }
+        seq += 1
+    }
+    if mode == 2 && seq == 0 { return .None }
+    .Some(seq)
+}
+
+@export("aimp_event_sequence") pub fn aimp_event_sequence(mode: u32, value: f64, prior: f64, mut dst: [u8]) -> u32 {
+    let seq = event_value(mode,value,prior) ?? return emit_text("!",mut dst)
+    emit_text("$seq",mut dst)
+}
+
+// A transaction supplies only the previous numbers of distinct, ordered
+// identities. Null means absent. Every reused ID must already be committed.
+// With no insert the adapter need not read either checkpoint. The full
+// page must be allocatable before returning any write or cursor change.
+priv fn event_plan(input: [u8], high: f64, prior: f64) -> Option<str> {
+    if !sequence_value(high) || !sequence_value(prior) || input.len() > 16384 { return .None }
+    let doc = std.json.Doc.parse_bytes_with(input, std.json.ParseOptions {
+        max_depth: 2, surrogates: .Reject
+    }) ?? return .None
+    let rows = doc.root()
+    if !rows.is_array() || rows.len() == 0 || rows.len() > 512 { return .None }
+    let cursor = high
+    let checkpoint: u64 = 0
+    let largest: u64 = 0
+    let seen = Set.new<u64>()
+    let ids = ""
+    let write = ""
+    let items = rows.elems()
+    let index: u32 = 0
+    loop {
+        let .Some(item) = items.next(rows) else { break }
+        let seq: u64 = 0
+        if item.is_null() {
+            seq = event_value(1,cursor,prior) ?? return .None
+            cursor = seq.to_f64()
+            checkpoint = seq
+            if !write.is_empty() { write.push(",") }
+            write.push("$index")
+        } else {
+            let old = item.as_u64() ?? return .None
+            if old > 9_007_199_254_740_991 { return .None }
+            seq = event_value(2,old.to_f64(),0.0) ?? return .None
+            if seq > largest { largest = seq }
+        }
+        if !seen.insert(seq) { return .None }
+        if !ids.is_empty() { ids.push(",") }
+        ids.push("$seq")
+        index += 1
+    }
+    if checkpoint != 0 && largest.to_f64() > high { return .None }
+    .Some("{\"ids\":[$ids],\"write\":[$write],\"checkpoint\":$checkpoint}")
+}
+
+@export("aimp_event_batch") pub fn aimp_event_batch(input: [u8], high: f64, prior: f64, mut dst: [u8]) -> u32 {
+    let plan = event_plan(input,high,prior) ?? return emit_text("!",mut dst)
+    emit_text(plan,mut dst)
+}
+
+// Little or large histories use the same ordering rule. The adapter emits
+// unsigned big-endian IDs only, never text or credentials. Skip formatting
+// an old prefix only after proving strict order. With retention disabled
+// the last item still updates the latest observable event. Out-of-order
+// journals always use the full ordered insertion path.
+@export("aimp_event_tail") pub fn aimp_event_tail(ids: [u8], limit: u32) -> u32 {
+    if ids.len()%8 != 0 || ids.len() > 1048576 { return 0 }
+    let count = ids.len()/8
+    let keep: u64 = if limit == 0 { 1 } else { limit.to_u64() }
+    if count <= keep { return 0 }
+    let last: u64 = 0
+    for i in 0..count {
+        let seq: u64 = 0
+        for j in 0..8 {
+            seq = seq*256 + ids[i*8+j].to_u64()
+        }
+        if seq <= last || seq > 9_007_199_254_740_991 { return 0 }
+        last = seq
+    }
+    (count-keep).to_u32()
+}

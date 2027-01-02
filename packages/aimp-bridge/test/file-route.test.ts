@@ -161,3 +161,19 @@ it("cancels stalled probes, ignores late success and fails closed on stalled aut
     vi.useRealTimers();
   }
 });
+
+it.each(["lan","tailscale","r2"] as const)("checks only the scoped policy transport %s",async only=>{
+  const calls:string[]=[];
+  const choice=await plan({rules:["auto"],only,
+    authorize:async r=>{calls.push(r);return "allowed"},
+    probe:async r=>({code:r===only?"ready":"denied"})});
+  expect(calls).toEqual([only]);
+  expect(choice).toMatchObject({route:only,status:"ready",reason:"preferred"});
+});
+it("rejects a conflicting scoped policy before either effect",async()=>{
+  const calls:string[]=[];
+  const choice=await plan({rules:["private-only","auto"],only:"r2",
+    authorize:async r=>{calls.push(r);return "allowed"},probe:async()=>({code:"ready"})});
+  expect(choice.reason).toBe("no_route_allowed");
+  expect(calls).toEqual([]);
+});

@@ -1,0 +1,87 @@
+namespace aimp
+
+// Native adapters retain window tokens, contents and device identifiers.
+// The guest decides on timestamp, membership and geometry facts only.
+@export("aimp_host_peer") pub fn aimp_host_peer(online: u32, active: u32, last: f64, now: f64) -> u32 {
+    if online != 0 || active != 0 || !(last > 0.0 && last <= now + 600000.0) { return 0 }
+    if last <= now - host_quiet() { return 2 }
+    1
+}
+
+// A missing row may be outside the loaded history. Ambiguity, a nested
+// quotation, and a row outside the canonical web area are always invalid.
+@export("aimp_host_row") pub fn aimp_host_row(count: u32, parent: u32, safe: u32, index: f64, composer: f64) -> u32 {
+    if count == 0 { return 0 }
+    if count == 1 && parent == 1 && safe == 1 && index >= 0.0 && index < composer { return 1 }
+    2
+}
+
+@export("aimp_host_idle") pub fn aimp_host_idle(empty: u32, placeholder: u32, child: u32, enabled: u32) -> u32 {
+    if enabled == 0 && (empty == 1 || (placeholder == 1 && child == 1)) { return 1 }
+    0
+}
+
+@export("aimp_host_column") pub fn aimp_host_column(x: f64, y: f64, width: f64, height: f64, left: f64, top: f64, right: f64, bottom: f64, composer: u32, start: f64, end: f64) -> u32 {
+    let center = x + width / 2.0
+    if !(width > 80.0 && height >= 8.0 && x > left + 305.0 && center < right &&
+        y > top + 110.0 && y + height / 2.0 < bottom - 56.0) { return 0 }
+    if composer != 0 && !(center > start && center < end) { return 0 }
+    1
+}
+
+// 0 invalid lease, 1 verified, 2 stalled, 3 exhausted, 4 one more scroll.
+@export("aimp_host_history") pub fn aimp_host_history(live: u32, verified: u32, repeated: u32, scrolls: u32) -> u32 {
+    if live != 1 { return 0 }
+    if verified == 1 { return 1 }
+    if repeated != 0 { return 2 }
+    if scrolls >= 16 { return 3 }
+    4
+}
+
+// No node IDs, DNS names or operator credentials are transferred. Only
+// two named, distinct remotes owned by the signed-in user can qualify.
+@export("aimp_host_mesh") pub fn aimp_host_mesh(running: u32, online: u32, identity: u32, user: f64, count: u32, distinct: u32) -> u32 {
+    if running != 1 || online != 1 || identity != 1 || count != 2 || distinct != 1 ||
+        !(user > 0.0 && user <= 9007199254740991.0) || user.to_u64().to_f64() != user { return 0 }
+    1
+}
+
+@export("aimp_host_node") pub fn aimp_host_node(name: [u8], count: u32, identity: u32, remote: u32, owner: u32, status: u32) -> u32 {
+    let part = std.text.from_utf8_slice(name) ?? return 2
+    if !label(part,false) { return 2 }
+    if count != 1 || identity != 1 || remote != 1 || owner != 1 || status != 1 { return 0 }
+    1
+}
+
+// Elapsed times are relative to the first sample. A wall-clock adjustment,
+// sleep or stalled observer must not count as observing two inactive nodes.
+// 0 stop, 1 established, >1 time in ms to the next probe.
+@export("aimp_host_observation") pub fn aimp_host_observation(first: u32, offline: u32, recent: u32, same: u32, elapsed: f64, interval: f64, wall: f64, gap: f64, left: f64) -> u32 {
+    if !(left > 0.0) || offline > 1 || recent > 1 || same != 1 || first > 1 { return 0 }
+    if first == 1 && offline == 1 { return 1 }
+    if offline == 0 && recent == 0 { return 0 }
+    if !(elapsed >= 0.0 && wall >= 0.0 && wall - elapsed <= 1000.0 && elapsed - wall <= 1000.0 &&
+         interval >= 0.0 && interval <= 10000.0 && gap >= 0.0 && gap <= 10000.0) { return 0 }
+    if first == 0 && elapsed >= host_quiet() && wall >= host_quiet() { return 1 }
+    if left <= host_quiet()-elapsed || left <= 3000.0 { return 0 }
+    3000
+}
+
+priv fn host_quiet() -> f64 { 30000.0 }
+
+// Seconds never cross this boundary. IOHIDSystem and the monotonic host
+// timer both report nanoseconds. Keep exact bits, not rounded durations.
+@export("aimp_host_console") pub fn aimp_host_console(count: u32, ns: f64, initial: u32, since: f64) -> u32 {
+    if count != 1 || !(ns >= 0.0 && ns <= 9007199254740991.0) || ns.to_u64().to_f64() != ns { return 0 }
+    if initial == 1 && ns >= 60000000000.0 { return 1 }
+    if initial == 0 && since >= 300000000.0 && since <= ns && since.to_u64().to_f64() == since { return 1 }
+    0
+}
+
+// Specialize once so that importing the CLI never has to instantiate a
+// Wasm module to discover polling and local retention settings.
+@export("aimp_host_schedule") pub fn aimp_host_schedule(mut dst: [u8]) -> u32 {
+    let out = "{\"anchors\":6,\"manual\":90000,\"scroll\":950,\"lines\":24,\"render\":350,"
+    out.push("\"quick\":900,\"normal\":2000,\"rapid\":2,\"reconnect\":1000,\"retention\":604800000}")
+    emit_text(out,mut dst)
+}

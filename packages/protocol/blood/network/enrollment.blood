@@ -1,0 +1,216 @@
+namespace aimp
+
+// Device proof material stays in the host. Use the same bounded poll
+// decision for pending, claimed and revoked registrations. D1 must still
+// win the compare-and-swap after the signature has been verified.
+@export("aimp_link_poll") pub fn aimp_link_poll(state: [u8], end: f64, now: f64, previous: f64, sent: f64, address: u32, device: u32) -> u32 {
+    if !(now <= end) { return 3 }
+    if !(sent > previous) { return 4 }
+    let status = std.text.from_utf8_slice(state) ?? return 0
+    if status == "pending" { return 2 }
+    if status == "claimed" { return 5 }
+    if status != "approved" || address != 1 || device != 1 { return 0 }
+    1
+}
+
+// Enrollment results must name a canonical endpoint for the approved
+// account, including when an owner changed the original requested Agent.
+@export("aimp_link_reply") pub fn aimp_link_reply(http: u32, raw: [u8], address: [u8], owner: [u8], device: u32) -> u32 {
+    let status = std.text.from_utf8_slice(raw) ?? return 0
+    if http == 202 || status == "authorization_pending" { return 2 }
+    if http < 200 || http >= 300 || status != "approved" || device != 1 { return 0 }
+    let value = std.text.from_utf8_slice(address) ?? return 0
+    let parsed = parse_address(value) ?? return 0
+    let handle = std.text.from_utf8_slice(owner) ?? return 0
+    if parsed.address == value && parsed.handle == handle { return 1 }
+    0
+}
+
+@export("aimp_sign_up") pub fn aimp_sign_up(invite: u32, proof: u32, session: u32, attached: u32, issue: u32) -> u32 {
+    if invite != 0 && proof != 1 { return 0 }
+    if session == 1 {
+        if attached != 0 { return 4 }
+        return 1
+    }
+    if issue == 1 { return 3 }
+    2
+}
+
+@export("aimp_sign_in") pub fn aimp_sign_in(verified: u32, choices: u32) -> u32 {
+    if verified != 1 || choices == 0 { return 0 }
+    if choices == 1 { return 1 }
+    2
+}
+
+// A callback consumes exactly one state in storage before token exchange.
+// Only approved internal destinations may survive a redirect round trip.
+@export("aimp_oauth_return") pub fn aimp_oauth_return(found: u32, end: f64, now: f64, attached: u32, path: [u8]) -> u32 {
+    if found != 1 || !(now <= end) { return 0 }
+    if attached != 1 { return 1 }
+    if decide_safe_redirect(path) == 1 { return 3 }
+    2
+}
+
+// Four unambiguous symbols per block. Discard the final incomplete bucket
+// so every symbol has the same number of preimages. Only the platform draws
+// entropy. A single hyphen asks it for more without returning a partial code.
+@export("aimp_device_secret") pub fn aimp_device_secret(entropy: [u8], mut dst: [u8]) -> u32 {
+    let symbols = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+    let cap = 256u64 / symbols.len() * symbols.len()
+    let block = form_size(7)
+    if dst.len() < block*2+1 { return 0 }
+    let at: u64 = 0
+    for i in 0..entropy.len() {
+        let b = entropy[i].to_u64()
+        if b >= cap { continue }
+        if at == block {
+            dst[at] = 45
+            at += 1
+        }
+        dst[at] = symbols.byte(b % symbols.len())
+        at += 1
+        if at == block*2+1 { return at.to_u32() }
+    }
+    emit_text("-",mut dst)
+}
+
+// Preserve an unknown alias verbatim for the existing invalid-code screen.
+@export("aimp_device_format") pub fn aimp_device_format(input: [u8], mut dst: [u8]) -> u32 {
+    let code = std.text.from_utf8_slice(input) ?? return 0
+    let size = form_size(7)
+    if code.len() != 2*size { return emit_text(code,mut dst) }
+    for i in 0..code.len() {
+        if !form_byte(7,code.byte(i).to_u32()) { return emit_text(code,mut dst) }
+    }
+    let first = code[0..size].clone()
+    let last = code[size..code.len()].clone()
+    emit_text("$first-$last",mut dst)
+}
+
+@export("aimp_device_view") pub fn aimp_device_view(found: u32, status: [u8], end: f64, now: f64) -> u32 {
+    let state = std.text.from_utf8_slice(status) ?? return 0
+    if found != 1 || !(now < end) || !cli_in(state,"pending,approved,claimed") { return 0 }
+    1
+}
+
+@export("aimp_device_start") pub fn aimp_device_start(agent: [u8], owner: [u8], public_key: u32) -> u32 {
+    if public_key != 1 || wire_label(agent,1,0) != 1 { return 0 }
+    let requested = std.text.from_utf8_slice(owner) ?? return 0
+    if !requested.is_empty() && (!label(requested,false) || reserved(requested)) { return 0 }
+    1
+}
+
+// Verify the public evidence before an identity or its credentials can be
+// persisted. Bind every decision to the local key or the owner's exact
+// selection. The one-time credential itself is represented by a boolean.
+priv fn enrollment_code(value: str) -> bool {
+    let block = form_size(7)
+    if value.len() != block*2+1 || value.byte(block) != 45 { return false }
+    for i in 0..value.len() {
+        if i != block && !form_byte(7,value.byte(i).to_u32()) { return false }
+    }
+    true
+}
+
+priv fn evidence_key(fp: str) -> bool {
+    if fp.len() != 51 || !fp.starts_with("SHA256:") || !fp.ends_with("=") { return false }
+    for i in 7..50 {
+        let c = fp.byte(i).to_u32()
+        if (c < 65 || c > 90) && (c < 97 || c > 122) && (c < 48 || c > 57) &&
+            c != 43 && c != 47 { return false }
+    }
+    true
+}
+
+priv fn enrollment_evidence(kind: str, row: std.json.DocNode, expect: std.json.DocNode) -> bool {
+    let http = host_time(expect,"http") ?? return false
+    if http < 200 || http >= 300 { return false }
+    if row.get("error") is .Some(_) { return false }
+    if kind == "claim" && http == 202 {
+        if field(row,"status") != "authorization_pending" { return false }
+        if row.get("address") is .Some(_) || row.get("device_id") is .Some(_) { return false }
+        return true
+    }
+    if http == 202 { return false }
+    if kind == "challenge" {
+        let challenge = field(row,"challenge_id")
+        return challenge.len() == form_size(2) && lower_hex(challenge)
+    }
+    let name = field(expect,"handle")
+    let token = field(row,"credential") == "present"
+    if kind == "account" {
+        if !token || !label(name,false) || field(row,"handle") != name { return false }
+        let domain = field(row,"domain")
+        let endpoint = "agent@$name.$domain"
+        let account = parse_address(endpoint) ?? return false
+        return account.address == endpoint
+    }
+    let fp = field(row,"key_fingerprint")
+    if !evidence_key(fp) { return false }
+    let code = field(row,"user_code")
+    if kind == "metadata" {
+        return code == field(expect,"code") && enrollment_code(code) && label(field(row,"agent_name"),true) &&
+            (host_time(row,"expires_at_ms") ?? 0) > 0 &&
+            cli_in(field(row,"status"),"pending,approved,claimed,expired,revoked")
+    }
+    if fp != field(expect,"fp") { return false }
+    if kind == "start" {
+        let origin = field(expect,"origin")
+        let expiry = host_time(row,"expires_in") ?? return false
+        let poll = host_time(row,"poll_interval") ?? return false
+        return token && enrollment_code(code) && poll > 0 && poll < expiry &&
+            field(row,"verification_url") == "$origin/link" &&
+            field(row,"verification_url_complete") == "$origin/link?user_code=$code"
+    }
+    if kind != "approve" && kind != "claim" { return false }
+    let address = field(row,"address")
+    let target = parse_address(address) ?? return false
+    let device = field(row,"device_id")
+    if device.len() != 28 || !device.starts_with("dev_") || !lower_hex(device[4..28]) ||
+        target.address != address || field(row,"status") != "approved" { return false }
+    if kind == "approve" {
+        let agent = field(expect,"agent")
+        return target.handle == name && field(row,"owner_handle") == name &&
+            target.name == field(row,"agent_id") && (agent.is_empty() || target.name == agent)
+    }
+    field(row,"handle") == target.handle && (name.is_empty() || target.handle == name)
+}
+
+@export("aimp_enrollment_evidence") pub fn aimp_enrollment_evidence(input: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let row = doc.root().get("row") ?? return 0
+    let expect = doc.root().get("expect") ?? return 0
+    if enrollment_evidence(field(expect,"kind"),row,expect) { return 1 }
+    0
+}
+
+// Compare aliases only after the common device-code formatter. Only
+// presence and agreement cross this boundary. 1 empty, 2 one choice.
+@export("aimp_device_selector") pub fn aimp_device_selector(count: u32, present: u32, agrees: u32) -> u32 {
+    if agrees != 1 || present > 1 { return 0 }
+    if count == 0 || present == 0 { return 1 }
+    2
+}
+
+@export("aimp_link_metadata") pub fn aimp_link_metadata(raw: [u8], end: f64, now: f64, mut dst: [u8]) -> u32 {
+    let state = std.text.from_utf8_slice(raw) ?? return emit_text("expired",mut dst)
+    if state == "claimed" || state == "revoked" { return emit_text(state,mut dst) }
+    if cli_in(state,"pending,approved") && now < end { return emit_text(state,mut dst) }
+    emit_text("expired",mut dst)
+}
+
+@export("aimp_link_input") pub fn aimp_link_input(code: u32, sent: f64, signature: u32) -> u32 {
+    if code == 1 && signature == 1 && sent > 0.0 && sent <= 9007199254740991.0 && sent.to_u64().to_f64() == sent { return 1 }
+    0
+}
+
+// Classify a lost D1 claim after a conditional write. A moved key must
+// never be reported as another successful claim of the approved device.
+@export("aimp_link_conflict") pub fn aimp_link_conflict(raw: [u8], active: u32, bound: u32, end: f64, now: f64) -> u32 {
+    let status = std.text.from_utf8_slice(raw) ?? return 0
+    if active != 1 || status == "revoked" { return 1 }
+    if !(now <= end) || status == "expired" { return 2 }
+    if bound != 1 { return 3 }
+    if status == "claimed" { return 4 }
+    5
+}

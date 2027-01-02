@@ -138,6 +138,13 @@ describe("aimp-bridge Hard Security Boundaries, PR-4 MCP 4-Tools & MCP Event", (
     const http = vi.spyOn(client, "signedFetch").mockImplementation(async()=>page([candidate]));
     await client.getPendingMessages();
     const sync = () => client.getPendingMessages(undefined, DEFAULT_RELAY_URL, {reconcileStored: true});
+    const alias={id:"different",status:"waiting",envelope:{...outer,id}};
+    http.mockResolvedValueOnce(page([candidate],[alias]));
+    expect(await sync()).toEqual({messages:[]});
+    http.mockResolvedValueOnce(page([candidate],[alias,alias]));
+    await expect(sync()).rejects.toThrow("integrity_failed");
+    http.mockResolvedValueOnce(new Response('{"messages":[],"messages":[],"reconfirm":['+JSON.stringify(candidate)+']}'));
+    await expect(sync()).rejects.toThrow("invalid_pending_page");
     http.mockResolvedValueOnce(page([candidate], [{id}]));
     await sync();
     http.mockResolvedValueOnce(page([{...candidate, sender_address:to},{...candidate,id:"msg_1001_aabbcc"},null]));
@@ -146,11 +153,14 @@ describe("aimp-bridge Hard Security Boundaries, PR-4 MCP 4-Tools & MCP Event", (
     await sync();
     await client.getPendingMessages(undefined,"https://other.example", {reconcileStored: true});
     expect(ack).not.toHaveBeenCalled();
+    const guarded=()=>client.getPendingMessages(undefined,DEFAULT_RELAY_URL,{reconcileStored:true,checkEnrollment:()=>false});
+    await expect(guarded()).rejects.toThrow("enrollment_changed");
+    expect(ack).not.toHaveBeenCalled();
     ack.mockRejectedValueOnce(new Error("offline"));
     expect(await sync()).toEqual({messages:[]});
     expect(await sync()).toEqual({messages:[]});
     expect(ack).toHaveBeenCalledTimes(2);
-    expect(ack).toHaveBeenLastCalledWith([id], DEFAULT_RELAY_URL);
+    expect(ack).toHaveBeenLastCalledWith([id], DEFAULT_RELAY_URL,undefined,expect.any(Function));
     expect(store.loadInbox()).toEqual(before);
     vi.spyOn(store, "loadInbox").mockReturnValueOnce([{...before[0]!,outer:{...outer,id,payload:{...payload,body:"changed"}}}]);
     await sync();
@@ -493,4 +503,47 @@ describe("aimp-bridge Hard Security Boundaries, PR-4 MCP 4-Tools & MCP Event", (
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+});
+
+it("never evaluates SDK accessors or routes mutated RPC objects before validation",async()=>{
+  const store={} as BridgeStore;
+  let reads=0;
+  for(const req of [
+    {jsonrpc:"2.0" as const,id:1,get method(){reads++;return "ping";}},
+    {jsonrpc:"2.0" as const,id:1,method:"tools/list",params:{get arguments(){reads++;return {};}}},
+    {jsonrpc:"2.0" as const,id:1,method:"tools/list",params:{arguments:{get to(){reads++;return "user";}}}},
+    {jsonrpc:"2.0" as const,id:1,method:"tools/list",params:{arguments:{toJSON(){reads++;return "value";}}}},
+  ]){
+    const response=await handleMcpRequest(req,store);
+    expect(response.error?.code).toBe(-32600);
+  }
+  expect(reads).toBe(0);
+});
+
+it("rejects mixed isolated profiles before exposing any catalog or attempting an operation",async()=>{
+  const store={} as BridgeStore;
+  const state={wsConnected:false,eventBus:new AimpEventBus(),subscribedResources:new Set<string>()};
+  for(const flags of [{desktop:"grokbot",files:true},{desktop:"unknown"},{files:true,relayUrlOverride:"https://relay.example.test"}]){
+    for(const method of ["initialize","tools/list","resources/list","tools/call"]){
+      const response=await handleMcpRequest({jsonrpc:"2.0",id:1,method,
+        params:{name:"aimp_inbox",arguments:{}}},store,{...state,...flags} as typeof state);
+      expect(response.error?.message).toBe("invalid_mcp_session");
+      expect(response.result).toBeUndefined();
+    }
+  }
+});
+
+it("projects isolated tool and resource objects for every caller",async()=>{
+  for(const method of ["initialize","resources/list","tools/list"]){
+    const req={jsonrpc:"2.0" as const,id:1,method};
+    const one=await handleMcpRequest(req,{} as BridgeStore);
+    const two=await handleMcpRequest(req,{} as BridgeStore);
+    const list=(value:unknown)=>{
+      const catalog=value as {capabilities?:{tools:object};resources?:unknown[];tools?:{inputSchema:object}[]};
+      return catalog.tools?.[0]?.inputSchema??catalog.resources?.[0]??catalog.capabilities?.tools;
+    };
+    expect(list(one.result)).toBeTruthy();
+    expect(list(one.result)).toEqual(list(two.result));
+    expect(list(one.result)).not.toBe(list(two.result));
+  }
 });

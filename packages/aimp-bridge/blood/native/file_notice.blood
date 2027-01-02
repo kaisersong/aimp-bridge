@@ -1,0 +1,100 @@
+namespace aimp
+
+priv fn transfer_thread(id:str,sender:str,receiver:str) -> str fails { BridgeFault } {
+    ensure(decision_id(id),"integrity_failed")?
+    "file_${id}_${file_hash_value(arr([sender.clone(),receiver.clone()]))?}"
+}
+
+priv fn file_mail_failure(why:str,status:u32=0) -> str {
+    txt_file_mail_error(status,why,bit(why=="network_timeout"),bit(why.starts_with("network_")),32)
+}
+
+priv fn notify_transfer(ctx:Files,peer:str,i:str,token:str) -> str needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    let s=ctx.s
+    let id=j(i,"id")
+    let to=j(peer,"address")
+    let pin=file_pin_snapshot(s,peer,true)?
+    let thread=transfer_thread(id,file_self(s),peer)?
+    let expiry=num(i,"expires")
+    let lifetime=file_ttl().to_u64()
+    ensure(aimp_notice_fields(token,j(i,"sha256"),j(i,"media"))==1,"integrity_failed")?
+    ensure(expiry>lifetime && aimp_offer_window(expiry.to_f64(),now().to_f64(),1)==1,"expired")?
+    let artifact=obj(["ref",q("aimp:file:$id"),"version","1","sha256",raw(i,"sha256"),"media_type",raw(i,"media")])
+    let notice=obj(["artifact",artifact,"token",q(token)])
+    let opts=obj(["idempotency_key",q("file_$id"),"nonce",q(id),"timestamp",q(stamp(expiry-lifetime)),
+        "expires_at",q(stamp(expiry)),"thread_id",q(thread),"notice",notice])
+    let e=envelope(s,to,"deliver","文件待接收，传输编号 $id",opts)?
+    file_live(ctx,expiry)?
+    let _=file_pin_snapshot(s,peer,false,pin)?
+    let res=signed(s,"POST",api("messageSend"),e) catch {
+        BridgeFault.Issue {why} => {fail .Issue {why:file_mail_failure(why)}}
+    }
+    let receipt=submission(s,e,res) catch {
+        BridgeFault.Issue {why} => {fail .Issue {why:file_mail_failure(why,res.code)}}
+    }
+    let _=file_pin_snapshot(s,peer,false,pin)?
+    ensure(aimp_mail_id(j(receipt,"id"))==1 && aimp_file_mail_state(j(receipt,"status"),j(receipt,"effective_tier"),
+        bit(has(receipt,"effective_tier")))==1,"integrity_failed")?
+    j(receipt,"id")
+}
+
+priv fn match_notice(s:Session,peer:str,id:str,thread:str,e:str,packet:str) -> str needs {std.sys.Clock} {
+    let p=raw(e,"payload")
+    let from=j(peer,"address")
+    let key=j(peer,"publicKeyB64")
+    if aimp_file_mail_route(bit(j(e,"from")==from),bit(j(e,"to")==s.address),bit(j(e,"sender_key_id")==fingerprint(key)),
+        bit(j(p,"thread_id")==thread),bit(j(e,"idempotency_key")=="file_$id"),
+        bit(aimp_mail_id(packet)==1 && j(e,"id")==packet),bit(j(e,"nonce")==id))!=1 {return ""}
+    let artifact=nth(items(raw(p,"artifacts")),0)
+    let exp=millis(j(e,"expires_at"))
+    if aimp_file_notice(p,id,agent_uri(from),agent_uri(s.address),thread,millis(j(p,"ts")).to_f64(),
+        millis(j(e,"sent_at")).to_f64(),exp.to_f64(),now().to_f64())!=1 || !verify_envelope(e,key) {return ""}
+    obj(["token",raw(raw(p,"payload"),"aimp_file_v1"),"sha256",raw(artifact,"sha256"),"media",raw(artifact,"media_type"),
+        "sig",raw(e,"sig"),"packet_id",q(packet),"expires","$exp"])
+}
+
+priv fn find_file_notice(ctx:Files,peer:str,id:str) -> str needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let s=ctx.s
+    let from=j(peer,"address")
+    let pin=file_pin_snapshot(s,peer,true)?
+    let thread=transfer_thread(id,peer,file_self(s))?
+    let pending=pending_page(s,false,owner_of(from)) catch {
+        BridgeFault.Issue {why} => {fail .Issue {why:file_mail_failure(why)}}
+    }
+    let found=""
+    let target=""
+    // A concurrent WebSocket subscriber may have persisted and ACKed this
+    // particular envelope. Match both copies without consuming the inbox.
+    for list in [pending.clone(),inbox(s)?] {
+        for row in list {
+            let remote=has(row,"envelope")
+            if remote && aimp_file_mail_state(j(row,"status"),"",0)!=1 {continue}
+            let e=raw(row,if remote {"envelope"} else {"outer"})
+            let packet=j(row,if remote {"id"} else {"envelopeId"})
+            let hit=match_notice(s,peer,id,thread,e,packet)
+            if hit.is_empty() {continue}
+            ensure(aimp_file_mail_copy(bit(found.is_empty()),bit(j(found,"sig")==j(hit,"sig")),
+                bit(j(found,"packet_id")==packet))==1,"integrity_failed")?
+            if remote {target=packet.clone()}
+            found=hit
+        }
+    }
+    file_live(ctx)?
+    let _=file_pin_snapshot(s,peer,false,pin)?
+    if found.is_empty() {return ""}
+    if !target.is_empty() {
+        let count:u32=0
+        for row in pending {if j(row,"id")==target {count+=1}}
+        ensure(count==1,"integrity_failed")?
+    }
+    patch(found,["pending",maybe_text(target),"pin",maybe_text(pin)])
+}
+
+priv fn ack_file_notice(ctx:Files,peer:str,notice:str) -> bool needs { Platform, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let pending=j(notice,"pending")
+    if pending.is_empty() {return true}
+    let _=file_pin_snapshot(ctx.s,peer,false,j(notice,"pin"))?
+    file_live(ctx,num(notice,"expires"))?
+    acknowledge(ctx.s,[pending])?
+    true
+}

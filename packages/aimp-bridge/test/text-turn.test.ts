@@ -26,6 +26,11 @@ test.skipIf(process.platform==='win32')('desktop text-turn uses the CLI Node run
   write('ai/agent.js',`export class Agent {
     async runTurn(body,send){
       if(process.argv.some(x=>x.includes(body))||Object.values(process.env).includes(body)) throw Error('unsafe input');
+      if(body==='oversized')send({type:'text',delta:'x'.repeat(4097)});
+      if(body==='bad-delta')send({type:'text',delta:55});
+      if(body==='tool')send({type:'tool_use'});
+      if(body==='control')send({type:'text',delta:String.fromCharCode(27)});
+      if(body==='after-done')send({type:'done'});
       send({type:'text',delta:'received '+body});
     }
     dispose(){}
@@ -34,11 +39,14 @@ test.skipIf(process.platform==='win32')('desktop text-turn uses the CLI Node run
   const cli=join(home,'cli.mjs');
   await build({entryPoints:['src/cli.ts'],outfile:cli,bundle:true,format:'esm',platform:'node',external:['ws']});
   const proposal='test-only-87 text --debug';
-  const stdout=await new Promise<string>((resolve,reject)=>{
+  const run=(input:string)=>new Promise<string>((resolve,reject)=>{
     const env={HOME:home,PATH:bin,ELECTRON_RUN_AS_NODE:'1',NODE_PATH:join(process.cwd(),'node_modules'),TEST_NODE:process.execPath};
     const child=execFile(process.execPath,[cli,'text-turn'],{cwd:home,env,timeout:8000},
       (err,out)=>err?reject(err):resolve(out));
-    child.stdin!.end(proposal);
+    child.stdin!.end(input);
   });
+  for(const input of ['invalid\0body','control','after-done','bad-delta','oversized','tool'])
+    await expect(run(input)).rejects.toThrow();
+  const stdout=await run(proposal);
   expect(JSON.parse(stdout)).toEqual({target:'xiaok',answer:'received '+proposal});
 },12000);

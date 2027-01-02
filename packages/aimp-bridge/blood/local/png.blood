@@ -1,0 +1,235 @@
+namespace aimp
+
+@export("aimp_local_version") pub fn aimp_local_version() -> u32 { 1 }
+
+priv fn write_be(mut dst: [u8], pos: u64, word: u32) {
+    dst[pos] = (word >> 24).to_u8()
+    dst[pos+1] = ((word >> 16)&255).to_u8()
+    dst[pos+2] = ((word >> 8)&255).to_u8()
+    dst[pos+3] = (word&255).to_u8()
+}
+
+priv fn png_dimensions(w: u64, h: u64) -> bool {
+    w > 0 && h > 0 && w <= 4096 && h <= 4096 && w*h <= 4194304
+}
+
+// The host inflates only the verified IDAT stream, with a strict size supplied
+// here. No EXIF profile, text chunk, filename or image viewer participates.
+// Errors 1..5 are disjoint from a valid 16-byte header plus compressed data.
+@export("aimp_png_open") pub fn aimp_png_open(raw: [u8], mut dst: [u8]) -> u32 {
+    if raw.len() > 1048576 || raw.len() < 45 || dst.len() < raw.len() ||
+        std.bytes.load_u32_be(raw,0) != 0x89504e47 || std.bytes.load_u32_be(raw,4) != 0x0d0a1a0a { return 1 }
+    let at: u64 = 8
+    let next: u64 = 16
+    let chunks: u32 = 0
+    let contiguous = true
+    let saw_data = false
+    while at < raw.len() {
+        if at+12 > raw.len() || chunks >= 2048 { return 1 }
+        let size = std.bytes.load_u32_be(raw,at).to_u64()
+        if size > raw.len()-at-12 { return 1 }
+        let end = at+8+size
+        if std.hash.crc32(raw[at+4..end]) != std.bytes.load_u32_be(raw,end) { return 1 }
+        let tag = std.bytes.load_u32_be(raw,at+4)
+        let body = raw[at+8..end]
+        if at == 8 {
+            if tag != 0x49484452 || size != 13 || body[8] != 8 || (body[9] != 2 && body[9] != 6) ||
+                body[10] != 0 || body[11] != 0 || body[12] != 0 { return 2 }
+            let w = std.bytes.load_u32_be(body,0)
+            let h = std.bytes.load_u32_be(body,4)
+            if !png_dimensions(w.to_u64(),h.to_u64()) { return 3 }
+            let bpp: u32 = if body[9] == 2 { 3 } else { 4 }
+            write_be(mut dst,0,w)
+            write_be(mut dst,4,h)
+            write_be(mut dst,8,bpp)
+            write_be(mut dst,12,(1+w*bpp)*h)
+        } else if tag == 0x49444154 {
+            if !contiguous || next+size > dst.len() { return 1 }
+            saw_data = true
+            for i in 0..size { dst[next+i] = body[i] }
+            next += size
+        } else if tag == 0x49454e44 {
+            if size != 0 || next == 16 { return 5 }
+            if end+4 != raw.len() { return 1 }
+            return next.to_u32()
+        } else {
+            if saw_data { contiguous = false }
+            // Reject unknown critical chunks, APNG, and transparency overrides.
+            if tag == 0x6163544c || tag == 0x66644154 || tag == 0x6663544c || tag == 0x74524e53 { return 2 }
+            for i in 0..4 {
+                let c = raw[at+4+i]
+                if (c < 97 || c > 122) && (i == 0 || c < 65 || c > 90) { return 2 }
+            }
+        }
+        chunks += 1
+        at = end+4
+    }
+    4
+}
+
+priv fn distance(a: u32, b: u32) -> u32 { if a > b { a-b } else { b-a } }
+
+priv fn predict(filter: u8, a: u32, b: u32, c: u32) -> u32 {
+    if filter == 1 { return a }
+    if filter == 2 { return b }
+    if filter == 3 { return (a+b)>>1 }
+    let x = distance(b,c)
+    let y = distance(a,c)
+    let z = distance(a+b,2*c)
+    if x <= y && x <= z { a } else if y <= z { b } else { c }
+}
+
+// Fixed 64-byte summary followed by RGBA. Reading predictors directly from
+// the previous reconstructed samples avoids mutating the compressed input.
+@export("aimp_pixels") pub fn aimp_pixels(raw: [u8], width: u32, height: u32, channels: u32, mut dst: [u8]) -> u32 {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let bpp = channels.to_u64()
+    if !png_dimensions(w,h) || (bpp != 3 && bpp != 4) { return 1 }
+    let stride = w*bpp+1
+    let row = 4*w
+    let size = 64+row*h
+    if raw.len() != stride*h || dst.len() < size { return 1 }
+    for i in 0..64 { dst[i] = 0 }
+    let count: u32 = 0
+    let bins = Vec.with_capacity<u64>(12)
+    for i in 0..12 { bins.push(0) }
+    for y in 0..h {
+        let filter = raw[y*stride]
+        if filter > 4 { return 1 }
+        for x in 0..w {
+            let from = y*stride+1+x*bpp
+            let at = 64+row*y+x*4
+            dst[at+3] = 255
+            for k in 0..bpp {
+                let i = at+k
+                let value = raw[from+k].to_u32()
+                if filter != 0 {
+                    let a: u32 = if x > 0 { dst[i-4].to_u32() } else { 0 }
+                    let b: u32 = if y > 0 { dst[i-row].to_u32() } else { 0 }
+                    let c: u32 = if x > 0 && y > 0 { dst[i-row-4].to_u32() } else { 0 }
+                    value += predict(filter,a,b,c)
+                }
+                dst[i] = (value&255).to_u8()
+            }
+            let alpha = dst[at+3].to_u64()
+            if alpha != 0 {
+                count += 1
+                let bin = x*12/w
+                let ink: u64 = 0
+                for k in 0..3 { ink += ((255-dst[at+k].to_u64())*alpha+127)/255 }
+                bins[bin] += ink
+            }
+        }
+    }
+    write_be(mut dst,0,count)
+    for i in 0..12 { write_be(mut dst,4+i*4,((8*bins[i]+w*h)/(2*w*h)).to_u32()) }
+    // A candidate must subsequently reproduce every pixel of the graph.
+    if h == 300 && w >= 248 && w <= 1128 && (w-72)%88 == 0 {
+        for j in 0..((w-72)/88) {
+            let n: u64 = 0
+            while n < 256 {
+                let pos = 64+(255-n)*row+4*(86+j*88)
+                let px = std.bytes.load_u32_be(dst,pos)
+                if px != 0x00798aff && px != 0xd25319ff { break }
+                n += 1
+            }
+            if n == 0 || n > 200 || n%2 != 0 {
+                for k in 0..12 { dst[52+k] = 0 }
+                break
+            }
+            dst[52+j] = (n/2).to_u8()
+        }
+    }
+    size.to_u32()
+}
+
+priv fn chart_rect(mut dst: [u8], stride: u64, x: u64, y: u64, w: u64, h: u64, rgb: u32) {
+    let r = (rgb>>16).to_u8()
+    let g = ((rgb>>8)&255).to_u8()
+    let b = (rgb&255).to_u8()
+    for j in y..(y+h) {
+        let start = 9+j*stride+3*x
+        for i in 0..w {
+            dst[start+3*i] = r
+            dst[start+3*i+1] = g
+            dst[start+3*i+2] = b
+        }
+    }
+}
+
+priv fn chart_label(mut dst: [u8], stride: u64, s: str, x: u64, y: u64) {
+    let first = "111101101101111010110010010111111001111100111111001111001111101101111001001"
+    let second = "111100111001111111100111101111111001001001001111101111101111111101111001111"
+    for k in 0..s.len() {
+        let n = s.byte(k).to_u64()-48
+        let digit = if n < 5 { first } else { second }
+        for j in 0..15 {
+            if digit.byte((n%5)*15+j) == 49 {
+                chart_rect(mut dst,stride,x+9*k+2*(j%3),y+2*(j/3),2,2,0x162d41)
+            }
+        }
+    }
+}
+
+// Return an 8-byte dimension pair followed by uncompressed RGB scanlines.
+@export("aimp_chart") pub fn aimp_chart(values: [u8], mut dst: [u8]) -> u32 {
+    if values.len() < 2 || values.len() > 12 { return 1 }
+    let peak: u8 = 0
+    for i in 0..values.len() {
+        if values[i] == 0 || values[i] > 100 { return 1 }
+        if values[i] > peak { peak = values[i] }
+    }
+    let w = 72+88*values.len()
+    let stride = w*3+1
+    let total = 8+300*stride
+    if dst.len() < total { return 1 }
+    write_be(mut dst,0,w.to_u32())
+    write_be(mut dst,4,300)
+    for y in 0..300 {
+        let p = 8+y*stride
+        dst[p] = 0
+        for i in 1..stride { dst[p+i] = 255 }
+    }
+    for i in 0..5 {
+        let tick: u64 = i*25
+        chart_rect(mut dst,stride,38,256-2*tick,w-56,1,0xd7e0e7)
+        chart_label(mut dst,stride,"$tick",5,251-2*tick)
+    }
+    for i in 0..values.len() {
+        let value = values[i].to_u64()
+        let x = 86+88*i
+        let top = 256-2*value
+        let color: u32 = if values[i] == peak { 0xd25319 } else { 0x00798a }
+        chart_rect(mut dst,stride,x-25,top,50,2*value,color)
+        let text = "$value"
+        let index = i+1
+        chart_label(mut dst,stride,text,x-4*text.len(),top-17)
+        chart_label(mut dst,stride,"$index",x-3,268)
+    }
+    total.to_u32()
+}
+
+priv fn finish_chunk(mut data: [u8], at: u64, length: u64, tag: u32) {
+    write_be(mut data,at,length.to_u32())
+    write_be(mut data,at+4,tag)
+    let crc = std.hash.crc32(data[at+4..at+8+length])
+    write_be(mut data,at+8+length,crc)
+}
+
+@export("aimp_png_wrap") pub fn aimp_png_wrap(compressed: [u8], width: u32, height: u32, mut dst: [u8]) -> u32 {
+    let n = compressed.len()
+    if !png_dimensions(width.to_u64(),height.to_u64()) || n == 0 || n+57 > 1048576 || dst.len() < n+57 { return 1 }
+    write_be(mut dst,0,0x89504e47)
+    write_be(mut dst,4,0x0d0a1a0a)
+    write_be(mut dst,16,width)
+    write_be(mut dst,20,height)
+    dst[24] = 8
+    dst[25] = 2
+    for i in 26..29 { dst[i] = 0 }
+    finish_chunk(mut dst,8,13,0x49484452)
+    for i in 0..n { dst[41+i] = compressed[i] }
+    finish_chunk(mut dst,33,n,0x49444154)
+    finish_chunk(mut dst,45+n,0,0x49454e44)
+    (57+n).to_u32()
+}

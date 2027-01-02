@@ -1,0 +1,74 @@
+namespace aimp
+
+// Child workers run the same binary as the parent. No search path, shell,
+// executable overrides or credentials are used in the process arguments.
+priv fn bridge_child(r:Receiver,operation:str,id:str,handshake:bool) -> std.sys.IoChild needs { Platform, std.sys.Process } fails { BridgeFault } {
+    let cmd=std.sys.command(take_text(Platform.path())?)
+    cmd.args=[operation.clone(),r.s.dir.clone(),"${Platform.pid()}",sha(r.policy),id.clone()]
+    let options=std.sys.SpawnOptions.piped()
+    options.stderr=.Null
+    if !handshake {options.stdout=.Null}
+    let child=std.sys.spawn_io(cmd,options) ?? fail .Issue {why:"process_unavailable"}
+    if !r.managed {
+        child.write_all(r.policy) catch {
+            std.sys.IoError {..} => {child.abort();fail .Issue {why:"process_input_failed"}}
+        }
+    }
+    child.close_stdin()
+    if handshake {
+        let buf=std.bytes.Bytes.new()
+        let n=child.read_stdout_within(mut buf,15000000000) ?? 0
+        if n==0 || (buf.to_str() ?? "")!="ready\n" {child.abort();fail .Issue {why:"listener_unavailable"}}
+    }
+    child
+}
+priv fn child_active(mut slot:Option<std.sys.IoChild>) -> bool needs { Platform, std.sys.Process } {
+    let .Some(process)=slot.take() else {return false}
+    let state=process.try_wait() catch {
+        std.sys.IoError {..} => {process.abort();return false}
+    }
+    if state is .Some(_) {
+        let _=process.wait() ?? return false
+        return false
+    }
+    child_finish(std.mem.replace(mut slot,.Some(process)))
+    true
+}
+priv fn child_finish(move slot:Option<std.sys.IoChild>) needs { Platform, std.sys.Process } {
+    match slot {
+        .Some(process) => {process.abort()}
+        .None => {}
+    }
+}
+priv fn child_stop(mut slot:Option<std.sys.IoChild>) needs { Platform, std.sys.Process } {
+    child_finish(slot.take())
+}
+
+priv fn child_receiver() -> Receiver needs { Platform, std.sys.Env, std.sys.Clock } fails { BridgeFault } {
+    let dir=std.sys.Env.arg(1) ?? ""
+    let parent=std.num.parse_u32(std.sys.Env.arg(2) ?? "") ?? 0
+    let version=std.sys.Env.arg(3) ?? ""
+    ensure(!dir.is_empty() && parent!=0 && Platform.alive(parent)==1 && full_hash(version),"receiver_unavailable")?
+    let p=record(policy_file(dir))?
+    ensure(sha(p)==version && raw(p,"disabled")!="true","authorization_changed")?
+    let r=receiver(session(dir,"",j(p,"proxy"))?,p,true)?
+    r.parent=parent
+    ensure(still_enabled(r),"authorization_changed")?
+    let _=policy_rules(r.s,p,record(rules_file(dir))?)?
+    r
+}
+
+priv fn attachment_tick(r:Receiver,mut child:Option<std.sys.IoChild>) needs { Platform, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    if !r.managed {return}
+    let file=x_rule_path(r.s.dir)
+    if Platform.kind(file)==0 {child_stop(mut child);return}
+    if child_active(mut child) {return}
+    let rule=record(file) ?? return
+    let grant=x_active(r.s,rule) ?? return
+    if grant.is_empty() {return}
+    let job=bridge_child(r,"--attachment-inbox",sha(rule),false) ?? {
+        limited_log(r.log,"attachment_worker_unavailable")
+        return
+    }
+    child_finish(std.mem.replace(mut child,.Some(job)))
+}

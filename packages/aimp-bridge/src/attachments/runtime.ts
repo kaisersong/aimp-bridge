@@ -1,9 +1,10 @@
+import {bloodNumber,bloodText} from "@aimp-relay/protocol";
 import {setTimeout as sleep} from "node:timers/promises";
 import type {Server} from "node:https";
 import {createServer} from "node:net";
 import {existsSync,readFileSync,lstatSync,mkdirSync,writeFileSync,renameSync} from "node:fs";
 import {join} from "node:path";
-import {check,digest,hash,hex32,idOf,keyOf,formats,maxBytes,policy,Rejected,validPacket,validateCard,verifyProof,
+import {check,digest,hash,hex32,idOf,keyOf,formats,maxBytes,permittedEdges,policy,Rejected,validPacket,validateCard,verifyProof,
   type Card,type Config,type Edge,type Grid,type Intent,type Kind,type Lease,type Packet,type Peer,type Policy,type Route,
   type Proof,type Receipt,type Slot,type Ticket} from "./contract.js";
 import {load} from "./wire.js";
@@ -12,20 +13,19 @@ import {extract} from "./materials.js";
 export type Artifact = {name:string;size:number;sha256:string};
 export type Material = Partial<Record<Kind,Artifact>>;
 type Ctx = {store:unknown;dir:string;policy:Policy;only:Route;cloud?:Config;lease?:Lease;active:()=>boolean;accept?:(i:Intent,action?:"probe"|"status"|"put")=>boolean};
-const probeBackoff=[650,1800];
-const retryable=new Set(["timeout","handshake_timeout","refused","unreachable","unavailable","tailscale_unavailable","peer_not_found"]);
-const probeCodes=new Set([...retryable,"lan_not_found","tailscale_stopped"]);
-type Status = {attempts?:{route:string;stage:string;code:string}[];id?:string;noticeAck?:boolean;status:string;route?:string;reason?:string;path?:string|null;messageId?:string;sha256?:string;bytes?:number};
+type ProbeDecision={action?:"authorize"|"next"|"ready"|"probe"|"retry";code?:string;delay?:number;error?:string};
+type Status = {attempts?:{route:string;stage:string;code:string}[];id?:string;noticeAck?:boolean;awaitSender?:boolean;status:string;route?:string;reason?:string;path?:string|null;messageId?:string;sha256?:string;bytes?:number};
 export type Engine={
   createFileCard(store:unknown,peer:Peer,cert:string,port:number,policy:Policy,only?:Route):Promise<Card>;
   serveFiles(ctx:Ctx,card:Card,key:string,route:string):Promise<Server[]>;
   sendFiles(ctx:Ctx,cards:Card[],path:string,dryRun:boolean,ticket:{sha256:string;claim:(ids:string[])=>Promise<void>}):Promise<{results:Status[];cloudUploads:number}>;
   fileStatus(ctx:Ctx,id:string):Promise<Status>;
   fetchFile(ctx:Ctx,card:Card,key:string,id:string):Promise<Status>;
+  settleFileNotice?(ctx:Ctx,card:Card,proof:Proof):Promise<void>;
 };
 export type EngineHost={permitted?:Route[];store:unknown;engine:Engine;cloud?:()=>Config};
 export type FileState={
-  probes?:Record<string,string[]>;
+  probes?:Record<string,string[]>;awaiting?:Record<string,true>;
   cards:Record<string,Card>;unavailable?:Record<string,boolean>;materials:Partial<Record<Slot,Material>>;
   admitted:Record<string,string>;claims:Record<string,string>;sent:Record<string,Packet>;stored:Record<string,Proof>;
   receipts:Record<string,Proof>;leases:Record<string,Lease>;
@@ -34,9 +34,26 @@ export function initialFiles():FileState{
   return {cards:{},materials:{},admitted:{},claims:{},sent:{},stored:{},receipts:{},leases:{}};
 }
 export function info(name:string,raw:Buffer):Artifact{return {name,size:raw.length,sha256:hash(raw)}}
-export function artifactName(slot:Slot,kind:Kind){return "资料-"+slot.toUpperCase()+"."+kind}
+export function artifactName(slot:Slot,kind:Kind){
+  const name=bloodText("artifact_name",32,slot,kind);
+  check(name);return name;
+}
+export function checkMaterials(from:Slot,formats:Kind[],material:unknown){
+  check(bloodNumber("exchange_materials",from,JSON.stringify({formats,material}))===1);
+}
 export function manifestMatches(i:Intent,m:Artifact|undefined){
-  return !!m&&m.sha256===i.sha256&&m.name===i.name&&m.size===i.size&&i.size<=maxBytes;
+  return !!m&&bloodNumber("attach_matches",JSON.stringify({intent:i,material:m}))===1;
+}
+export function checkPacketBatch(work:Ticket[],packets:Packet[],files:FileState,start:number){
+  const expected=work.map((ticket,index)=>{
+    const card=files.cards[idOf(ticket)],saved=files.stored[keyOf(ticket)];
+    const prior=saved&&{intent:saved.intent,path:saved.path,...(saved.messageId?{messageId:saved.messageId}:{})};
+    return {...ticket,card:card&&digest(card),material:files.materials[ticket.from]?.[ticket.kind],
+      consistent:!prior||!!packets?.[index]&&digest(packets[index])===digest(prior)};
+  });
+  const outcome=bloodNumber("exchange_batch",JSON.stringify({expected,packets,admitted:files.admitted}),BigInt(start));
+  const errors=["invalid_attachment","","invalid_manifest","content_mismatch","conflicting_transfer"];
+  check(outcome===1,errors[outcome]??"invalid_attachment");
 }
 async function vacantPort(){
   const server=createServer();
@@ -55,16 +72,16 @@ export class Files{
     return {store,dir:join(this.dir,"files"),policy:policy(e.route),only:e.route,active:this.live,
       ...(lease?{lease}:{}),
       accept:(i:Intent,action)=>{
-        if(!this.live()||!this.chosen(e)&&action!=="probe"||this.selected&&!this.selected.has(idOf(e))||i.route!==e.route||!hex32(i.id))return false;
         const material=this.f.materials[e.from];
         const kind=material&&formats(this.g,e.from).find(k=>manifestMatches(i,material[k]));
         if(!kind)return false;
         const k=keyOf({...e,kind}),known=this.f.admitted[k];
-        if(known)return i.id===known;
-        if(Object.values(this.f.admitted).includes(i.id))return false;
-        // A route probe has an ephemeral ID. Reserve the actual transfer only on PUT.
-        if(action==="probe")return true;
-        if(action==="status")return false;
+        const state=this.selected&&!this.selected.has(idOf(e))?"unselected":this.chosen(e)?"ready":"negotiating";
+        const decision=bloodNumber("attach_admit",JSON.stringify({
+          edge:e,me:this.me,id:i.id,route:i.route,action:action??"put",state,live:this.live(),
+          known,used:Object.values(this.f.admitted).includes(i.id)
+        }),permittedEdges(this.g));
+        if(decision!==2)return decision===1;
         this.f.admitted[k]=i.id;
         this.persist();return true;
       }};
@@ -125,41 +142,40 @@ export class Files{
       check(hash(readFileSync(file))===hash(raw),"source_changed");
       data[kind]=info(name,raw);
     }
+    checkMaterials(this.me,formats(this.g,this.me),data);
     return data;
   }
   async reachable(e:Edge,authorize:()=>Promise<void>){
-    check(e.from===this.me&&this.live(),"blocked");
     const key=idOf(e),card=this.f.cards[key];
-    if(!card)return false;
-    // A grant is minted only after all three parties agree to use the relay.
-    if(e.route==="r2"){await authorize();return true}
-    const kind=formats(this.g,this.me)[0]!;
-    const sha256=this.f.materials[this.me]![kind]!.sha256;
-    // Only the connectivity probe may retry. No ticket, data or signed
-    // control message has been sent yet. Revalidate consent on every attempt.
-    const attempts=(this.f.probes??={})[key]??=[];
+    const attempts=this.f.probes?.[key]??[];
+    const decide=(phase:string,response?:object)=>{
+      const frame={phase,response,route:e.route,mode:this.g.mode,tries:attempts.length,previous:attempts.at(-1),
+        own:e.from===this.me,live:this.live(),now:Date.now(),until:this.g.until,card:!!card};
+      const next=JSON.parse(bloodText("attach_probe",128,JSON.stringify(frame))) as ProbeDecision;
+      check(next.action,next.error??"unsafe_probe");
+      return next;
+    };
+    if(decide("start").action==="next")return false;
+    check(card,"unsafe_probe");
     for(;;){
       await authorize();
-      check(this.live(),"blocked");
+      if(decide("authorized").action==="ready")return true;
+      const kind=formats(this.g,this.me)[0]!;
+      const sha256=this.f.materials[this.me]![kind]!.sha256;
       const result=await this.host.engine.sendFiles(this.context(e),[card],this.source({...e,kind}),true,
         {sha256,claim:async()=>{throw new Rejected("unsafe_probe")}});
+      // Never include CLI detail strings, identities, addresses or a probe's
+      // transient transfer ID. Retain only guest-classified status codes.
       const r=result.results[0];
-      check(result.cloudUploads===0&&result.results.length===1&&r,"unsafe_probe");
-      const last=r.attempts?.at(-1);
-      const exhausted=r.status==="unreachable"&&r.reason==="paths_exhausted";
-      if(!exhausted)check(r.status==="ready"&&r.route===e.route,
-        r.reason&&/^[a-z_]{1,40}$/.test(r.reason)?r.reason:"probe_rejected");
-      // Retain only a bounded local history of adapter codes, never addresses,
-      // CLI output, untrusted details or the probe's temporary intent.
-      const code=!exhausted?"ready":last?.route===e.route&&last.stage==="probe"&&
-        probeCodes.has(last.code)?last.code:"paths_exhausted";
-      attempts.push(code);
-      if(attempts.length>3)attempts.shift();
+      const next=decide("observed",{cloudUploads:result.cloudUploads,length:result.results.length,
+        result:r&&{route:r.route,status:r.status,reason:r.reason,
+          attempts:(r.attempts??[]).slice(0,5).map(({route,stage,code})=>({route,stage,code}))}});
+      check(next.code,"unsafe_probe");
+      attempts.push(next.code);
+      (this.f.probes??={})[key]=attempts;
       this.persist();
-      if(!exhausted)return true;
-      const wait=probeBackoff[attempts.length-1];
-      if(this.g.mode!=="verify"||!wait||!retryable.has(code)||!this.live()||Date.now()+wait>=this.g.until)return false;
-      await sleep(wait);
+      if(next.action!=="retry")return next.action==="ready";
+      await sleep(next.delay);
     }
   }
   private outbound(t:Ticket){
@@ -179,6 +195,14 @@ export class Files{
     if(t.route==="r2"&&this.me!=="k")check(ctx.lease,"no_upload_grant");
     return ctx;
   }
+  private status(op:1|2|3,t:Ticket,expected:{id:string;size?:number;sha256?:string},value?:Status,count?:number,uploads?:number){
+    const result=value&&{id:value.id,route:value.route,sha256:value.sha256,bytes:value.bytes,
+      status:value.status,noticeAck:value.noticeAck,awaitSender:value.awaitSender};
+    const decision=bloodNumber("attach_status",JSON.stringify({route:t.route,live:this.live(),id:expected.id,
+      size:expected.size,sha256:expected.sha256,result,count,uploads}),op);
+    check(decision!==4,"blocked");
+    return decision;
+  }
   async send(t:Ticket){
     const k=keyOf(t),ctx=this.sending(t),card=this.f.cards[idOf(t)]!;
     if(this.f.sent[k])return;
@@ -193,9 +217,9 @@ export class Files{
         claimed=ids[0];this.f.claims[k]=claimed;this.persist();
       }});
       const r=record.results[0];
-      check(r&&r.id===claimed&&r.route===t.route&&record.cloudUploads===Number(t.route==="r2"),
-        r?.reason&&/^[a-z_]{1,40}$/.test(r.reason)?r.reason:"wrong_route");
-      check(["waiting","received","pending"].includes(r.status),"send_failed");
+      const decision=this.status(1,t,{id:claimed},r,record.results.length,record.cloudUploads);
+      check(decision!==5,"send_failed");
+      check(decision===2&&r,r?.reason&&/^[a-z_]{1,40}$/.test(r.reason)?r.reason:"wrong_route");
       path=r.path;
     }
     // If a process died between dispatch and commit, inspect only the original ID.
@@ -210,8 +234,9 @@ export class Files{
     if(this.f.receipts[k])return;
     const p=this.f.sent[k]!,ctx=this.sending(t);
     const status=await this.host.engine.fileStatus(ctx,p.intent.id);
-    if(status.status==="pending")return;
-    check(status.status==="received"&&status.route===t.route&&status.sha256===p.intent.sha256&&status.bytes===p.intent.size,"invalid_status");
+    const decision=this.status(2,t,p.intent,status);
+    if(decision===1)return;
+    check(decision===2,"invalid_status");
     const j=this.outbound(t);
     check(j.receipt,"missing_receipt");
     const proof={...p,receipt:j.receipt};
@@ -245,8 +270,12 @@ export class Files{
       const ctx=this.context(t);
       check(ctx.accept?.(i),"conflicting_transfer");
       const got=await this.host.engine.fetchFile(ctx,card,this.key(),i.id);
-      if(got.status==="pending"||got.noticeAck===false)return;
-      check(got.status==="received"&&got.sha256===i.sha256&&got.bytes===i.size,"receipt_pending");
+      const decision=this.status(3,t,i,got);
+      if(decision===1)return;
+      check(decision===2||decision===3,"receipt_pending");
+      // Only the local copy is available here. The status on the sender
+      // must independently return the original signed receipt to finish.
+      if(decision===3)(this.f.awaiting??={})[k]=true;
     }
     check(digest(load(join(folder,"file.json")))===digest(i),"content_mismatch");
     const proof={...p,receipt:load<Receipt>(join(folder,"receipt.json"))};
@@ -254,6 +283,18 @@ export class Files{
     this.f.stored[k]=proof;
     try{this.read(t)}catch(e){delete this.f.stored[k];throw e}
     this.persist();
+  }
+  async settle(work:Ticket[]){
+    for(const t of work){
+      const k=keyOf(t);
+      if(!this.f.awaiting?.[k])continue;
+      const proof=this.f.stored[k],card=this.f.cards[idOf(t)];
+      check(card&&proof&&this.live()&&this.host.engine.settleFileNotice,"receipt_pending");
+      this.read(t);
+      await this.host.engine.settleFileNotice(this.context(t),card,proof);
+      delete this.f.awaiting[k];
+      this.persist();
+    }
   }
   objectKeys(t:Ticket){
     const j=this.outbound(t);

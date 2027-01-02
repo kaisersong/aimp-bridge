@@ -1,0 +1,184 @@
+namespace aimp
+
+priv struct Session {
+    dir:str,
+    cfg:str,
+    key:str,
+    base:str,
+    proxy:str,
+    address:str,
+    handle:str,
+    device:str,
+    fp:str,
+    scope:str
+}
+
+priv struct Reply {
+    code:u32,
+    headers:str,
+    body:str
+}
+
+priv fn encode_uri(s:str) -> str {
+    let hex="0123456789ABCDEF"
+    let out=""
+    for i in 0..s.len() {
+        let c=s.byte(i)
+        if std.text.is_ascii_alnum(c) || c==45 || c==46 || c==95 || c==126 || c==33 || c==39 || c==40 || c==41 || c==42 {
+            out.push(s[i..i+1])
+        } else {
+            let hi=(c/16).to_u64()
+            let lo=(c%16).to_u64()
+            out.push("%")
+            out.push(hex[hi..hi+1])
+            out.push(hex[lo..lo+1])
+        }
+    }
+    out
+}
+
+priv fn api(key:str,id:str="") -> str {
+    for i in 0..256 {
+        let route=endpoint_record(i.to_u32())
+        if route.is_empty() {break}
+        if route.starts_with("$key ") {
+            let pieces=route.split(" ")
+            let path=pieces[3]
+            if path.contains(":id") && id.is_empty() {return ""}
+            return path.replace(":id",encode_uri(id))
+        }
+    }
+    ""
+}
+
+priv fn strip_slash(url:str) -> str {
+    if url.ends_with("/") {url[0..url.len()-1].clone()} else {url.clone()}
+}
+
+priv fn relay_base(flag:str,saved:str) -> str needs {std.sys.Env} {
+    let a=js_trim(flag)
+    let b=js_trim(env("AIMP_RELAY_URL"))
+    let c=js_trim(saved)
+    let list:Vec<str>=[a.clone(),b.clone(),c.clone(),"https://relay.aimp.space"]
+    let i=aimp_relay_source(bit(!a.is_empty()),bit(!b.is_empty()),bit(!c.is_empty()))
+    strip_slash(list[i.to_u64()])
+}
+
+priv fn relay_host(base:str) -> str {
+    let tls=base.starts_with("https://")
+    if !tls && !base.starts_with("http://") {return ""}
+    let first:u64=if tls {8} else {7}
+    let host=base[first..base.len()].clone()
+    let pieces=host.split(":")
+    let name=nth(pieces,0)
+    if name.is_empty() || pieces.len()>2 || name.len()>253 {return ""}
+    for i in 0..name.len() {
+        let c=name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c!=45 && c!=46 {return ""}
+    }
+    if pieces.len()==2 {
+        let port=std.num.parse_u64(pieces[1]) ?? return ""
+        if port==0 || port>65535 {return ""}
+    }
+    if !tls && name!="localhost" && name!="127.0.0.1" {return ""}
+    host
+}
+
+priv fn session(dir:str,override:str="",proxy:str="") -> Session needs {Platform,std.sys.Env} fails { BridgeFault } {
+    let cfg=config(dir)?
+    let key=device_key(dir)?
+    let seed=signing_seed(key)?
+    let fp=j(key,"keyFingerprint")
+    let saved=j(cfg,"relayUrl")
+    let base=relay_base(override,saved)
+    let address=j(cfg,"address")
+    let handle=j(cfg,"handle")
+    let device=j(cfg,"deviceId")
+    ensure(seed.len()==48 && norm(address)==address && !address.is_empty() && !relay_host(base).is_empty() &&
+        wire_id(device) && aimp_preflight_binding(bit(!fp.is_empty()),bit(!device.is_empty()),bit(!js_trim(saved).is_empty()),
+        bit(owner_of(address)==handle),bit(base==strip_slash(saved)),bit(relay_base("",saved)==base))==1,
+        "invalid_enrollment")?
+    let scope=sha(arr([q(base),q(handle),q(address),q(device),q(fp)]))
+    Session {dir:dir.clone(),cfg,key,base,proxy:proxy.clone(),address,handle,device,fp,scope}
+}
+
+priv fn current(s:Session) needs { Platform } fails { BridgeFault } {
+    let cfg=config(s.dir)?
+    let key=device_key(s.dir)?
+    ensure(aimp_command_current(bit(j(cfg,"address")==s.address),bit(j(cfg,"deviceId")==s.device),bit(j(cfg,"handle")==s.handle),
+        bit(j(cfg,"relayUrl")==j(s.cfg,"relayUrl")),bit(j(key,"keyFingerprint")==s.fp))==1 && key==s.key,"enrollment_changed")?
+}
+
+priv fn http_error(code:i32) -> str {
+    if code== -6 {return "network_dns_failed"}
+    if code== -28 {return "network_timeout"}
+    if code== -60 || code== -35 {return "tls_verification_failed"}
+    if code== -23 {return "invalid_response_size"}
+    "network_unreachable"
+}
+
+priv fn http(url:str,method:str,headers:str,body:str="",proxy:str="",timeout:u32=30000,limit:u32=1048576,pin:str="") -> Reply needs { Platform } fails { BridgeFault } {
+    ensure((url.starts_with("https://") || url.starts_with("http://")) && !url.contains("\n") && !url.contains("\r"),"invalid_url")?
+    let code=Platform.http(url,method,headers,body,proxy,timeout,limit,pin)
+    if code<=0 {fail .Issue {why:http_error(code)}}
+    let text=take_text(Platform.length(),"invalid_response_encoding")?
+    let meta=take_text(Platform.headers(),"invalid_response_headers")?
+    Reply {code:code.to_u32(),body:text,headers:meta}
+}
+
+priv fn header(headers:str,name:str) -> str {
+    let found=""
+    for line in headers.split("\n") {
+        let at=std.bytes.find_byte(line,0,line.len(),58)
+        if at<line.len() && std.text.ascii_lower_str(line[0..at].clone())==name {
+            if !found.is_empty() {return "!duplicate"}
+            found=line[at+1..line.len()].clone().trim().clone()
+        }
+    }
+    found
+}
+
+priv fn signed(s:Session,method:str,path:str,body:str="",timeout:u32=30000,limit:u32=1048576) -> Reply needs {Platform,std.sys.Random,std.sys.Clock} fails { BridgeFault } {
+    ensure(path.starts_with("/aimp/v1/"),"invalid_endpoint")?
+    let ts=now()
+    let nonce=random_hex(12)?
+    let frame=txt_signing_data(6,method,path,"$ts",nonce,sha(body),8192)
+    let sig=sign_data(s.key,frame)?
+    let headers="X-AIMP-Device-Id: ${s.device}\nX-AIMP-Timestamp: $ts\nX-AIMP-Nonce: $nonce\nX-AIMP-Signature: $sig"
+    if !body.is_empty() {headers.push("\nContent-Type: application/json")}
+    current(s)?
+    let res=http("${s.base}$path",method,headers,body,s.proxy,timeout,limit)?
+    current(s)?
+    res
+}
+
+priv fn page(res:Reply,why:str="invalid_receipt") -> str fails { BridgeFault } {
+    let d=strict(res.body) ?? fail .Issue {why:why.clone()}
+    if res.code<200 || res.code>=300 || d.root().get("error") is .Some(_) {
+        let msg=field(d.root(),"error")
+        if aimp_client_error(res.code,msg)==1 {fail .Issue {why:msg}}
+        fail .Issue {why:why.clone()}
+    }
+    d.root().encode()
+}
+
+priv fn friends(s:Session) -> str needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    let res=signed(s,"GET",api("friends"))?
+    let body=page(res,"invalid_friend_snapshot")?
+    let actor=header(res.headers,"x-aimp-account")
+    ensure(aimp_client_read(res.code,bit(raw(body,"friends").starts_with("[")),bit(has(body,"error")),
+        bit(!actor.is_empty()),bit(actor==s.handle))==1,"invalid_friend_snapshot")?
+    body
+}
+
+priv fn directory_frame(s:Session,data:str,peer:str,tier:str="L2",kind:str="") -> str needs {std.sys.Clock} {
+    obj(["data",data.clone(),"self",q(s.address),"peer",maybe_text(peer),"requested",q(tier),
+        "now","${now()}","kind",maybe_text(kind)])
+}
+
+priv fn inspect_peer(s:Session,peer:str,tier:str="L2") -> str needs {Platform,std.sys.Clock,std.sys.Random} fails { BridgeFault } {
+    if aimp_pair(s.address,peer)!=1 {return txt_preflight_frame(2,384)}
+    let data=friends(s)?
+    let projected=txt_plan(directory_frame(s,data,peer,tier),4096)
+    must(projected,"invalid_friend_snapshot")?
+}

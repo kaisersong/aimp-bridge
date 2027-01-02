@@ -137,3 +137,46 @@ it("separates TCP refusal from an accepted connection with no TLS response", asy
   await once(server, "close");
   await expect(directRequest(dest, "probe", "{}", empty, signal())).rejects.toThrow("refused");
 });
+
+it("keeps the original TLS peer while waiting for a connection",async()=>{
+  const handle=vi.fn(async()=>"ok");
+  const destination=await start(handle);
+  destination.fingerprint=Array(32).fill("AB").join(":");
+  const attempt=directRequest(destination,"probe","{}",empty,signal());
+  destination.fingerprint=fingerprint;
+  await expect(attempt).rejects.toThrow("identity_mismatch");
+  expect(handle).not.toHaveBeenCalled();
+});
+it("checks revocation at the TLS boundary before writing even the request header",async()=>{
+  const handle=vi.fn(async()=>"ok");
+  const destination=await start(handle);
+  const request=vi.fn();
+  servers.at(-1)!.on("request",request);
+  let live=true;
+  const attempt=directRequest(destination,"put","{}",randomBytes(1024),signal(),()=>{
+    if(!live)throw Error("denied")
+  });
+  live=false;
+  await expect(attempt).rejects.toThrow("denied");
+  expect(request).not.toHaveBeenCalled();
+  expect(handle).not.toHaveBeenCalled();
+});
+it("rejects an empty PUT without opening the channel",async()=>{
+  const handle=vi.fn(async()=>"ok");
+  const destination=await start(handle);
+  await expect(directRequest(destination,"put","{}",empty,signal())).rejects.toThrow("integrity_failed");
+  expect(handle).not.toHaveBeenCalled();
+});
+it("rejects an empty PUT and duplicate length fields at the receiving endpoint",async()=>{
+  const handle=vi.fn(async()=>"ok");
+  const {port}=await start(handle);
+  for(const headers of [["2"],["1","1"]]){
+    const code=await new Promise<number|undefined>((resolve,reject)=>{
+      const req=request({host,port,method:"POST",path:"/aimp-file/v1/put",agent:false,rejectUnauthorized:false,signal:signal(),
+        headers:{"X-Aimp-Header-Bytes":headers,"Content-Length":2}},res=>{res.resume();resolve(res.statusCode)});
+      req.on("error",reject);req.end("{}");
+    });
+    expect(code).toBe(403);
+  }
+  expect(handle).not.toHaveBeenCalled();
+});

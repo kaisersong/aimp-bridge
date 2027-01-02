@@ -1,0 +1,218 @@
+namespace aimp
+
+// The host obtains entropy and checks the projected alphabet locally.
+// None of the actual characters of a bearer token enter the guest.
+@export("aimp_invite_format") pub fn aimp_invite_format(mut dst: [u8]) -> u32 {
+    let width = form_size(8)
+    let shape = "frd_:$width:"
+    for i in 0..128 {
+        if form_byte(1,i.to_u32()) { std.text.push_scalar(mut shape,i.to_u32()) }
+    }
+    emit_text(shape,mut dst)
+}
+
+// 0 invalid, 1 expired, 2 current. Equality matches the D1 claim predicate.
+@export("aimp_invite_time") pub fn aimp_invite_time(end: f64, now: f64) -> u32 {
+    if !(now >= 0.0 && end >= 0.0 && now <= 9007199254740991.0 && end <= 9007199254740991.0) ||
+        end.to_u64().to_f64() != end || now.to_u64().to_f64() != now { return 0 }
+    if end < now { return 1 }
+    2
+}
+
+// Raw tokens, device keys and invitation secrets never enter the guest.
+// 0 unavailable, 1 allowed, 2 already done, 3 wrong state, 4 expired,
+// 5 self-invite, 6 only the original inviter may confirm.
+@export("aimp_friend_transition") pub fn aimp_friend_transition(action: [u8], state: [u8], inviter: u32, end: f64, now: f64) -> u32 {
+    let operation = std.text.from_utf8_slice(action) ?? return 0
+    let status = std.text.from_utf8_slice(state) ?? return 0
+    if operation == "accept" {
+        if status != "pending" { return 3 }
+        if aimp_invite_time(end,now) != 2 { return 4 }
+        if inviter != 0 { return 5 }
+        return 1
+    }
+    if operation == "confirm" {
+        if status == "active" { return 2 }
+        if status != "pending_inviter_confirm" { return 3 }
+        if inviter != 1 { return 6 }
+        return 1
+    }
+    if (operation == "agents" || operation == "remove") && (status == "active" || status == "pending_inviter_confirm") { return 1 }
+    if operation == "permissions" && status == "active" { return 1 }
+    0
+}
+
+// An invitation may initiate L1 sharing. Increasing either direction needs
+// the separate owner request flow. No input entry upgrades an existing ACL.
+@export("aimp_friend_tier") pub fn aimp_friend_tier(level: [u8], entries: [u8]) -> u32 {
+    for i in 0..entries.len() {
+        if entries[i] != 1 { return 3 }
+    }
+    let raw = std.text.from_utf8_slice(level) ?? return 2
+    let tier = tier_number(raw) ?? return 2
+    if tier == 1 { return 1 }
+    3
+}
+
+// Return a stable input index for invalid/inactive names. The host maps it
+// back into the existing diagnostic and only binds validated names to D1.
+@export("aimp_friend_acl") pub fn aimp_friend_acl(input: [u8], mut dst: [u8]) -> u32 {
+    let doc = strict(input) ?? return 0
+    let agents = doc.root().get("owned") ?? return 0
+    let items = doc.root().get("entries") ?? return 0
+    if !agents.is_array() || !items.is_array() { return 0 }
+    let owned = Set.new<str>()
+    let users = agents.elems()
+    loop {
+        let .Some(row) = users.next(agents) else { break }
+        let _ = owned.insert(row.as_str() ?? return 0)
+    }
+    let seen = Set.new<str>()
+    let ids = ""
+    let index: u32 = 0
+    let it = items.elems()
+    loop {
+        let .Some(entry) = it.next(items) else { break }
+        if !entry.is_object() { return emit_text("invalid_allowed_agent_entry",mut dst) }
+        let id = field(entry,"id")
+        let level = tier_number(field(entry,"tier")) ?? return emit_text("invalid_permission_tier",mut dst)
+        if !label(id,true) || !owned.contains(id) {
+            return emit_text("unknown_or_inactive_agent:$index",mut dst)
+        }
+        if level != 1 { return emit_text("permission_request_required",mut dst) }
+        if seen.insert(id.clone()) {
+            if !ids.is_empty() { ids.push(",") }
+            ids.push("\"$id\"")
+        }
+        index += 1
+    }
+    emit_text("[$ids]",mut dst)
+}
+
+// D1 binds each canonical key in the same order. Return the position of
+// the caller, so a grant can only update the opposite column. Valid handles
+// are ASCII. Unknown handles still preserve byte order for negative lookups.
+@export("aimp_friend_order") pub fn aimp_friend_order(a: [u8], b: [u8]) -> u32 {
+    let size = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..size {
+        if a[i] < b[i] { return 1 }
+        if a[i] > b[i] { return 2 }
+    }
+    if a.len() == b.len() { return 0 }
+    if a.len() < b.len() { return 1 }
+    2
+}
+
+@export("aimp_friend_side") pub fn aimp_friend_side(actor: [u8], first: [u8], second: [u8]) -> u32 {
+    let who = std.text.from_utf8_slice(actor) ?? return 0
+    let a = std.text.from_utf8_slice(first) ?? return 0
+    let b = std.text.from_utf8_slice(second) ?? return 0
+    if a == b || who.is_empty() { return 0 }
+    if who == a { return 1 }
+    if who == b { return 2 }
+    0
+}
+
+// The compatibility endpoint remains a one-way emergency reduction. A
+// malformed *supplied* agent must never become an account-wide downgrade.
+@export("aimp_friend_lower") pub fn aimp_friend_lower(tier: [u8], specified: u32, agent: [u8]) -> u32 {
+    let level = std.text.from_utf8_slice(tier) ?? return 0
+    if level != "L1" { return 3 }
+    if specified == 0 && agent.is_empty() { return 1 }
+    let normalized = std.text.from_utf8_slice(agent) ?? return 0
+    if specified == 1 && label(normalized,true) { return 2 }
+    0
+}
+
+@export("aimp_friend_window") pub fn aimp_friend_window(kind: [u8]) -> u32 {
+    let action = std.text.from_utf8_slice(kind) ?? return 0
+    if action == "owner" { return 600_000 }
+    if action == "directed" || action == "bilateral" { return 86_400_000 }
+    0
+}
+
+// Handle- and address-based confirmation select the same person on this
+// Relay. Never drop a conflicting selector or reinterpret another domain.
+@export("aimp_friend_target") pub fn aimp_friend_target(handle: [u8], address: [u8], domain: [u8], mut dst: [u8]) -> u32 {
+    let who = std.text.ascii_lower_str(js_trim(std.text.from_utf8_slice(handle) ?? return 0))
+    if !who.is_empty() && !label(who,false) { return emit_text("?",mut dst) }
+    if address.is_empty() {
+        if who.is_empty() { return emit_text("!",mut dst) }
+        return emit_text(who,mut dst)
+    }
+    let endpoint = parse_address(std.text.from_utf8_slice(address) ?? return 0) ?? return emit_text("?",mut dst)
+    let home = std.text.ascii_lower_str(std.text.from_utf8_slice(domain) ?? return 0)
+    if endpoint.domain != home || (!who.is_empty() && who != endpoint.handle) { return emit_text("?",mut dst) }
+    emit_text(endpoint.handle,mut dst)
+}
+
+// 1 new pair, 2 deliberately re-establish a removed pair, 3 reject an
+// existing pair, 0 reject a stale or ambiguous snapshot. Two
+// pending invites cannot swap the inviter, or reset active bilateral grants.
+// D1 binds this exact decision and prior revision in the conditional claim.
+@export("aimp_friend_connect") pub fn aimp_friend_connect(exists: u32, status: [u8], issued: f64, changed: f64) -> u32 {
+    if !(issued >= 0.0) { return 0 }
+    if exists == 0 && status.is_empty() { return 1 }
+    let state = std.text.from_utf8_slice(status) ?? return 0
+    if exists == 1 && (state == "active" || state == "pending_inviter_confirm") { return 3 }
+    if exists == 1 && state == "removed" &&
+        changed >= 0.0 && issued > changed { return 2 }
+    0
+}
+
+// A sharing batch must have a winning relationship mutation. The guest
+// chooses the remaining steps: 1 insert the L1 set, 2 drop omissions,
+// 4 project current grants, 8 only the guarded relationship mutation.
+@export("aimp_friend_batch") pub fn aimp_friend_batch(kind: [u8], steps: u32, supplied: u32, count: u32) -> u32 {
+    let action = std.text.from_utf8_slice(kind) ?? return 0
+    if supplied > 1 || (!cli_in(action,"accept,confirm,PUT,PATCH")) { return 0 }
+    if action == "accept" {
+        if steps != 2 { return 0 }
+    } else if steps != 1 { return 0 }
+    if supplied == 0 {
+        if count != 0 || action == "PUT" || action == "PATCH" { return 0 }
+        return 8
+    }
+    if count == 0 {
+        if action == "PATCH" { return 8 }
+        return 2
+    }
+    if action == "PATCH" { return 5 }
+    7
+}
+
+@export("aimp_friend_applied") pub fn aimp_friend_applied(plan: u32, changed: u32, wanted: u32, inserted: u32, granted: u32) -> u32 {
+    if changed != 1 { return 0 }
+    if (plan == 2 || plan == 8) && wanted == 0 && inserted == 0 && granted == 0 { return 1 }
+    if (plan == 5 || plan == 7) && wanted > 0 && inserted == wanted && granted == wanted { return 1 }
+    0
+}
+
+// Invitation status card. Access is restricted before revealing expiry.
+// An accepted token can refer to a relationship only until a later
+// acceptance in the same direction. Ambiguous simultaneous acceptances
+// do not represent either receipt. Pending invitations cannot supersede it.
+// 0 absent/private, 1 expired, 2 sealed, 3 inviter, 4 acceptor.
+@export("aimp_invite_view") pub fn aimp_invite_view(
+    state: [u8], pair: [u8], account: [u8], sender: [u8], recipient: [u8], end: f64, now: f64,
+    issued: f64, competing: u32
+) -> u32 {
+    let actor = std.text.from_utf8_slice(account) ?? return 0
+    let from = std.text.from_utf8_slice(sender) ?? return 0
+    let peer = std.text.from_utf8_slice(recipient) ?? return 0
+    let status = std.text.from_utf8_slice(state) ?? return 0
+    let relation = std.text.from_utf8_slice(pair) ?? return 0
+    if !label(actor,false) || !label(from,false) || peer == from || (actor != from && actor != peer) { return 0 }
+    let time = aimp_invite_time(end,now)
+    if time == 0 || competing != 0 || aimp_invite_time(end,issued) != 2 { return 0 }
+    if status == "pending" {
+        if !peer.is_empty() || !relation.is_empty() || actor != from { return 0 }
+        if time == 1 { return 1 }
+        return 2
+    }
+    if status != "accepted" || !label(peer,false) ||
+       (relation != "pending_inviter_confirm" && relation != "active") { return 0 }
+    if time == 1 { return 1 }
+    if actor == from { return 3 }
+    4
+}

@@ -203,3 +203,35 @@ it("reports transport failures without reflecting response contents or a capabil
   http.mockRejectedValueOnce(new DOMException("Timeout", "TimeoutError"));
   await expect(read()).rejects.toThrow(/^timeout$/);
 });
+
+const pinSender=(pinnedAt:string)=>b.pinPeer({address:sender.address,publicKeyB64:sender.publicKeyB64,
+  keyFingerprint:a.requireKeyPair().keyFingerprint,pinnedAt});
+
+it.each(["lost","replaced"])("withholds the deferred file ACK when a previously verified pin is %s",async(kind)=>{
+  await send();
+  pinSender("first");
+  pending=[item(mail)];
+  const notice=await read();
+  expect(notice).toMatchObject({token});
+  if(kind==="lost")rmSync(join(b.dataDir,"pins.json"));
+  else pinSender("new");
+  await expect(notice!.ack()).rejects.toThrow("identity_mismatch");
+  expect(http).toHaveBeenCalledTimes(2);
+});
+
+it("accepts a matching first pin from the concurrent WS receiver",async()=>{
+  await send();
+  pending=[item(mail)];
+  const notice=await read();
+  pinSender("from-live-connection");
+  await notice!.ack();
+  expect(http).toHaveBeenCalledTimes(3);
+});
+
+it("checks the account, target and device pair before looking in the private mailbox",async()=>{
+  for(const changed of [{address:"review@other.elsewhere.org"},{deviceId:receiver.deviceId},
+    {deviceId:""},{publicKeyB64:sender.publicKeyB64.slice(0,-3)}]){
+    await expect(findFileNotice(b,{...sender,...changed},id)).rejects.toThrow("identity_mismatch");
+  }
+  expect(http).not.toHaveBeenCalled();
+});

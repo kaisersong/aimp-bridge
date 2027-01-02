@@ -40,7 +40,7 @@ function authorized({ directory, profile, from, receiver, pins }) {
 
 function verifyFiles({ directory, pins }) {
   for (const [name, digest] of [[unit, pins.unit], ["bridge-receive", pins.launcher],
-    ["node_modules/aimp-bridge/dist/cli.js", pins.cli]]) {
+    [pins.native ? "aimp-bridge" : "node_modules/aimp-bridge/dist/cli.js", pins.native ?? pins.cli]]) {
     const path = join(directory, name);
     owned(path);
     check(hash(readFileSync(path)) === digest);

@@ -1,0 +1,99 @@
+namespace aimp
+
+priv const PREFLIGHT_USE:str="aimp-bridge preflight <address> --flow proposal-return [--json] [--data-dir <dir>]"
+priv const PREFLIGHT_WARNING:str="检查仅反映刚才读到的授权。它不验证收件设备，也不能确认对方启用了自动回复。降低权限可以阻止新的不合规发送，已排队或已送达的消息可能仍可见。"
+
+priv fn preflight_report(result:str,start:str,recipient:str="") -> str needs {std.sys.Clock} {
+    let base=patch(txt_preflight_frame(0,384),["recipient",maybe_text(recipient),"observed_from",q(start),
+        "observed_until",q(iso()),"warning",q(PREFLIGHT_WARNING)])
+    merge_json(base,result)
+}
+
+priv fn preflight_cli() -> u8 needs { Platform, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let start=iso()
+    let opts="{}"
+    let positional:Vec<str>=[]
+    let i:u64=1
+    let supported=true
+    loop {
+        let .Some(word)=std.sys.Env.arg(i) else {break}
+        i+=1
+        if word=="--help" && i==2 && std.sys.Env.arg(i) is .None {
+            print_line("$PREFLIGHT_USE\n只检查纯文本提案与原路交付的权限，不发送消息。")
+            return 0
+        }
+        if word=="--json" {opts=patch(opts,["json","true"]);continue}
+        if word.starts_with("--") {
+            let eq=std.bytes.find_byte(word,0,word.len(),61)
+            let k=word[2..eq].clone()
+            if !cli_in(k,"flow,data-dir") || has(opts,k) {supported=false;continue}
+            let v=""
+            if eq<word.len() {v=word[eq+1..word.len()].clone()} else {
+                v=std.sys.Env.arg(i) ?? ""
+                if v.starts_with("--") {supported=false;continue}
+                i+=1
+            }
+            opts=patch(opts,[k.clone(),q(v)])
+        } else {positional.push(word)}
+    }
+    let peer=norm(nth(positional,0))
+    let flag=j(opts,"data-dir")
+    let outcome=txt_preflight_frame(2,384)
+    if supported && !peer.is_empty() && aimp_preflight_options(positional.len().to_u32(),bit(has(opts,"flow")),j(opts,"flow"),
+        bit(has(opts,"data-dir")),bit(!js_trim(flag).is_empty()))==1 {
+        outcome=check_peer(profile_dir(flag)?,peer) ?? txt_preflight_frame(1,384)
+    }
+    let report=preflight_report(outcome,start)
+    if has(opts,"json") {print_line(report)} else {print_line(describe_preflight(report))}
+    aimp_preflight_exit(j(report,"outbound")).to_u8()
+}
+
+priv fn check_peer(dir:str,peer:str) -> str needs { Platform, std.sys.Env, std.sys.Clock, std.sys.Random } fails { BridgeFault } {
+    let s=session(dir)?
+    inspect_peer(s,peer)?
+}
+
+priv fn preflight_label(code:str) -> str {
+    if code=="tier_matched" {return "权限档位符合"}
+    if code=="tier_insufficient" {return "权限不足（需 L2 或以上）"}
+    if code=="return_not_shared" {return "当前发起 Agent 未向对方开放"}
+    if code=="unavailable" {return "目标不可用"}
+    if code=="unsupported" {return "不支持此预检"}
+    "权限未知"
+}
+
+priv fn advice_text(next:str) -> str {
+    if next=="check_usage" {return "仅支持同一 Relay 下两个不同 Agent 的纯文本提案和原路交付。用法 $PREFLIGHT_USE"}
+    if next=="check_enrollment" {return "无法核实权限。请检查当前设备的登录状态、Relay 配置和网络。"}
+    if next=="check_contact" {return "请核对收件地址和联系人共享设置。"}
+    if next=="request_access_to_peer_agent" {return "如需发提案，由你申请访问对方这个 Agent 的 L2 权限，由对方确认。"}
+    if next=="review_my_sharing" {return "如需原路交付，请先决定是否向对方账号开放当前发起 Agent，再由对方申请 L2。"}
+    if next=="peer_requests_access_to_my_agent" {return "如需原路交付，由对方申请访问你当前发起 Agent 的 L2 权限，由你确认。"}
+    if next=="request_bilateral" {return "可在本机发起双向协作申请。双方核对去程和回程后生效，保留已有更高等级。"}
+    if next=="await_decision" {return "已有涉及该 Agent 的权限申请，请先处理或等待对方确认。"}
+    "检查时两个方向的档位均符合，仍需本地评审。这不代表对方已接单。"
+}
+
+priv fn describe_preflight(r:str) -> str {
+    let start=j(r,"observed_from")
+    let end=j(r,"observed_until")
+    let out="检查时间 $start 至 $end\n"
+    let front=preflight_label(j(r,"outbound"))
+    let back=j(r,"return")
+    if !back.is_empty() {
+        let label=preflight_label(back)
+        let a=j(r,"outbound_tier")
+        let b=or_text(j(r,"return_tier"),"未共享")
+        let result=if raw(r,"proposal_round_trip")=="true" {"任务往返权限满足"} else {"任务暂不能完成往返"}
+        out.push("去程提案　$front\n原路交付　$label\n发任务 $a · 收结果 $b · $result\n权限按账号授予，覆盖获授权账号下的设备。")
+    } else {out.push(front)}
+    let next=j(r,"next")
+    out.push("\n")
+    out.push(advice_text(next))
+    if j(r,"outbound")=="tier_insufficient" && next=="request_access_to_peer_agent" {
+        if back=="return_not_shared" {out.push("\n");out.push(advice_text("review_my_sharing"))}
+        if back=="tier_insufficient" {out.push("\n");out.push(advice_text("peer_requests_access_to_my_agent"))}
+    }
+    out.push("\n$PREFLIGHT_WARNING")
+    out
+}

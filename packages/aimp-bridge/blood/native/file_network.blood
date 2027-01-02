@@ -1,0 +1,219 @@
+namespace aimp
+
+priv struct LinkAddress {name:str,ip:str,cidr:str,hardware:bool,unique:bool}
+priv struct FileTarget {host:str,source:str,port:u32,fp:str,path:str}
+
+priv fn ip_canon(text:str) -> str needs { Platform } {
+    if text.is_empty() || text.contains("%") || text.contains(":") && text.contains(".") {return ""}
+    take_text(Platform.ip(text)) ?? ""
+}
+
+priv fn ip_family(ip:str) -> u32 {
+    if ip.is_empty() {0} else if ip.contains(":") {6} else {4}
+}
+
+priv fn network_read(path:str,args:Vec<str>) -> str needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    let r=invoke(path,args,"","",4000,4194304,true)?
+    ensure(r.ok && !r.out.is_empty(),"unavailable")?
+    r.out
+}
+
+priv fn link_addresses() -> Vec<LinkAddress> needs { Platform } fails { BridgeFault } {
+    let text=take_text(Platform.interfaces(),"unavailable")?
+    let rows:Vec<LinkAddress>=[]
+    let all=Set.new<str>()
+    let duplicate=Set.new<str>()
+    for line in text.split("\n") {
+        let fields=line.split("\t")
+        if fields.len()!=4 {continue}
+        let address=ip_canon(fields[1])
+        if address.is_empty() {continue}
+        if !all.insert(address.clone()) {let _=duplicate.insert(address.clone())}
+        rows.push(LinkAddress {name:fields[0].clone(),ip:address.clone(),cidr:"$address/${fields[2]}",hardware:fields[3]=="1",unique:true})
+    }
+    for i in 0..rows.len() {
+        if duplicate.contains(rows[i].ip) {rows[i].unique=false}
+    }
+    rows
+}
+
+priv fn physical_lan(rows:Vec<LinkAddress>,peer:str="") -> Vec<LinkAddress> needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    let mac=TARGET.starts_with("macos")
+    let allowed=Set.new<str>()
+    if mac {
+        let ports=network_read("/usr/sbin/networksetup",["-listallhardwareports"])?
+        for line in ports.split("\n") {
+            if !line.starts_with("Device: en") {continue}
+            let name=js_trim(line[8..line.len()])
+            if name.len()>2 && (std.num.parse_u64(name[2..name.len()]) ?? 4294967296)<=4294967295 {let _=allowed.insert(name)}
+        }
+    }
+    let output:Vec<LinkAddress>=[]
+    for entry in rows {
+        if !entry.unique || aimp_file_onlink(entry.ip,or_text(peer,entry.ip),entry.cidr)!=1 {continue}
+        let ok=entry.hardware
+        if mac {ok=allowed.contains(entry.name)}
+        if TARGET.starts_with("linux") {
+            ok=!entry.name.contains("/") && !entry.name.contains(".") &&
+                Platform.kind("/sys/class/net/${entry.name}/device")!=0
+        }
+        if ok {output.push(entry.clone())}
+    }
+    output
+}
+
+priv fn tailscale_state() -> str needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    let paths:Vec<str>=if TARGET.starts_with("windows") {
+        [join_path(or_text(env("ProgramFiles"),"C:\\Program Files"),"Tailscale\\tailscale.exe")]
+    } else if TARGET.starts_with("macos") {
+        ["/Applications/Tailscale.app/Contents/MacOS/Tailscale","/opt/homebrew/bin/tailscale","/usr/local/bin/tailscale"]
+    } else {["/usr/bin/tailscale","/usr/local/bin/tailscale"]}
+    for exe in paths {
+        if Platform.executable(exe)!=1 {continue}
+        let state=network_read(exe,["status","--json"]) ?? continue
+        let data=checked_json(state,"tailscale_unavailable")?
+        ensure(!j(data,"BackendState").is_empty(),"tailscale_unavailable")?
+        return data
+    }
+    fail .Issue {why:"tailscale_unavailable"}
+}
+
+priv fn on_tailnet(state:str,rows:Vec<LinkAddress>) -> Vec<LinkAddress> needs { Platform } {
+    let out:Vec<LinkAddress>=[]
+    if j(state,"BackendState")!="Running" || raw(state,"TUN")=="false" {return out}
+    let mine=Set.new<str>()
+    for ip in items(raw(raw(state,"Self"),"TailscaleIPs")) {let _=mine.insert(ip_canon(text_of(ip)))}
+    for row in rows {
+        if row.unique && mine.contains(row.ip) && aimp_file_ip(row.ip,ip_family(row.ip))==2 {out.push(row.clone())}
+    }
+    out
+}
+
+priv fn listen_ips(mask:u32) -> str needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    let rows=link_addresses()?
+    let lan:Vec<str>=[]
+    let overlay:Vec<str>=[]
+    if mask&2!=0 {
+        let ports=physical_lan(rows) ?? []
+        for row in ports {if lan.len()<16 {lan.push(q(row.ip))}}
+    }
+    if mask&4!=0 {
+        let state=tailscale_state() ?? ""
+        for row in on_tailnet(state,rows) {if overlay.len()<16 {overlay.push(q(row.ip))}}
+    }
+    obj(["lan",arr(lan),"tailscale",arr(overlay)])
+}
+
+priv fn winning_route(target:str,physical:bool,ports:Vec<LinkAddress>) -> str needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    if ports.is_empty() {return ""}
+    let iface=""
+    let source=""
+    let up=true
+    let block=false
+    let gateway=false
+    let kind=""
+    if TARGET.starts_with("macos") {
+        let output=network_read("/sbin/route",["-n","get",if ip_family(target)==4 {"-inet"} else {"-inet6"},target.clone()])?
+        up=false
+        for item in output.split("\n") {
+            let row=js_trim(item)
+            if row.starts_with("interface:") {iface=js_trim(row[10..row.len()])}
+            if row.starts_with("flags: <") && row.ends_with(">") {
+                let flags=row[8..row.len()-1].clone()
+                up=cli_in("UP",flags)
+                block=cli_in("REJECT",flags) || cli_in("BLACKHOLE",flags)
+                gateway=cli_in("GATEWAY",flags)
+            }
+        }
+    } else if TARGET.starts_with("windows") {
+        let parts=take_text(Platform.best_route(target),"unavailable")?.split("\t")
+        ensure(parts.len()==3,"unavailable")?
+        iface=parts[0].clone()
+        source=ip_canon(parts[1])
+        ensure(!source.is_empty(),"unavailable")?
+        gateway=parts[2]!="0.0.0.0" && parts[2]!="::"
+    } else {
+        let data=""
+        for exe in ["/usr/sbin/ip","/sbin/ip","/usr/bin/ip","/bin/ip"] {
+            if Platform.executable(exe)==1 {data=network_read(exe,["-j","route","get",target.clone()])?;break}
+        }
+        let route=nth(items(data),0)
+        iface=j(route,"dev")
+        source=ip_canon(j(route,"prefsrc"))
+        gateway=has(route,"gateway") || has(route,"via")
+        kind=j(route,"type")
+        if has(route,"type") && kind.is_empty() {return ""}
+    }
+    if aimp_file_egress(kind,bit(physical),bit(up),bit(block),bit(gateway))==0 {return ""}
+    for port in ports {
+        if port.name==iface && ip_family(port.ip)==ip_family(target) && (source.is_empty() || port.ip==source) {return port.ip.clone()}
+    }
+    ""
+}
+
+priv fn endpoint_check(result:u32) fails { BridgeFault } {
+    if result==5 {fail .Issue {why:"lan_not_found"}}
+    if result==6 {fail .Issue {why:"peer_not_found"}}
+    if result==7 {fail .Issue {why:"tailscale_stopped"}}
+    ensure(result>0 && result<5,"tailscale_unavailable")?
+}
+
+priv fn file_endpoint(c:str,route:str,ip:str,receiving:bool=false) -> FileTarget needs { Platform, std.sys.Env, std.sys.Process } fails { BridgeFault } {
+    let facts=cert_info(j(c,"cert"))?
+    let port=num(c,"port").to_u32()
+    let rows=link_addresses()?
+    let host=ip_canon(ip)
+    if route=="local" {
+        let advertised=false
+        let found=false
+        for lane in ["lan","tailscale"] {
+            for candidate in items(raw(c,lane)) {
+                advertised=true
+                for r in rows {if text_of(candidate)==r.ip {found=true}}
+            }
+        }
+        ensure(!advertised || found,"not_local")?
+        return FileTarget {host:"127.0.0.1",source:"127.0.0.1",port,fp:facts.fp,path:""}
+    }
+    let allowed=receiving
+    for candidate in items(raw(c,route)) {if text_of(candidate)==ip {allowed=true}}
+    ensure(allowed && !host.is_empty(),"integrity_failed")?
+    let remote=true
+    for r in rows {if r.ip==host {remote=false}}
+    let kind=aimp_file_ip(host,ip_family(host))
+    let step=aimp_file_endpoint(route,0,kind,bit(remote),0,0,0,0)
+    endpoint_check(step)?
+    let candidates:Vec<LinkAddress>=[]
+    let path=""
+    let running:u32=0
+    let ready:u32=0
+    let matches:u32=0
+    if step==1 {
+        candidates=physical_lan(rows,host) ?? fail .Issue {why:"lan_not_found"}
+    } else {
+        let state=tailscale_state()?
+        let peers=raw(state,"Peer")
+        running=bit(j(state,"BackendState")=="Running")
+        ready=bit(peers.starts_with("{"))
+        for k in keys(peers) {
+            let p=raw(peers,k)
+            if raw(p,"InNetworkMap")=="false" {continue}
+            for address in items(raw(p,"TailscaleIPs")) {
+                if ip_canon(text_of(address))==host {
+                    matches+=1
+                    let hint=aimp_file_tail(bit(raw(p,"Active")=="true"),bit(!j(p,"CurAddr").is_empty()),
+                        bit(!j(p,"PeerRelay").is_empty()),bit(!j(p,"Relay").is_empty()))
+                    path=nth(["unknown","direct","peer-relay","derp"],hint.to_u64())
+                    break
+                }
+            }
+        }
+        endpoint_check(aimp_file_endpoint(route,1,kind,bit(remote),running,ready,matches,0))?
+        candidates=on_tailnet(state,rows)
+    }
+    let source=winning_route(host,step==1,candidates) ?? ""
+    let result=aimp_file_endpoint(route,2,kind,bit(remote),running,ready,matches,bit(!source.is_empty()))
+    endpoint_check(result)?
+    ensure(result==4 && !source.is_empty(),"unavailable")?
+    FileTarget {host,source,port,fp:facts.fp,path}
+}
