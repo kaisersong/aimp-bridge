@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { X509Certificate, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createServer, type Server } from "node:net";
+import { connect, createServer, type Server } from "node:net";
 import { request } from "node:https";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -133,9 +133,19 @@ it("separates TCP refusal from an accepted connection with no TLS response", asy
   await once(server, "listening");
   const dest = target(server);
   await expect(directRequest(dest, "probe", "{}", empty, AbortSignal.timeout(120))).rejects.toThrow("handshake_timeout");
-  server.close();
-  await once(server, "close");
-  await expect(directRequest(dest, "probe", "{}", empty, signal())).rejects.toThrow("refused");
+  // A released ephemeral port can be reassigned to a parallel test before
+  // connect(). Keep a client source port bound with no listener instead.
+  const client = connect({ host, port: dest.port, localAddress: host });
+  try {
+    await once(client, "connect");
+    const port = client.localPort;
+    if (!port) throw Error("missing client port");
+    await expect(directRequest({ ...dest, port }, "probe", "{}", empty, signal())).rejects.toThrow("refused");
+  } finally {
+    client.destroy();
+    server.close();
+    await once(server, "close");
+  }
 });
 
 it("keeps the original TLS peer while waiting for a connection",async()=>{
